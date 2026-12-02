@@ -9,11 +9,15 @@ the sensor-source labels.
 
 from __future__ import annotations
 
+import re
 import struct
+from pathlib import Path
 
 import pytest
 
 import gpu_observe
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ---------------------------------------------------------------------------
@@ -832,3 +836,34 @@ def test_amd_smi_is_inert_without_rocm():
     if not tool.exe:                 # the usual case: no ROCm installed
         assert tool.available is False
         assert tool.query(0) == {}
+
+
+# ---------------------------------------------------------------------------
+# Version hygiene - "the release says 1.0 but the files say 0.2.0" must fail CI
+# ---------------------------------------------------------------------------
+
+def test_every_version_string_matches_app_version():
+    """One bump, everywhere: EXE metadata, CHANGELOG, README and the installer.
+
+    ``APP_VERSION`` in gpu_observe.py is the single source of truth;
+    tools/version.py reads it for the build scripts, so a stale literal
+    anywhere else is a release bug.
+    """
+    version = gpu_observe.APP_VERSION
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
+
+    info = (REPO_ROOT / "version_info.txt").read_text(encoding="utf-8")
+    assert f"'FileVersion', '{version}.0'" in info
+    assert f"'ProductVersion', '{version}.0'" in info
+
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert re.search(rf"^## \[{re.escape(version)}\]", changelog, re.M), (
+        f"CHANGELOG.md has no '## [{version}]' section for the released version")
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"v{version}" in readme
+
+    installer = (REPO_ROOT / "install" / "install.ps1").read_text(encoding="utf-8")
+    for fallback in re.findall(r"\$version\s*=\s*'([\d.]+)'", installer):
+        assert fallback == version, (
+            f"install/install.ps1 still falls back to {fallback}, not {version}")

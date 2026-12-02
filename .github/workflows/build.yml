@@ -32,6 +32,18 @@ jobs:
           python-version: '3.13'
           architecture: 'x64'
 
+      - name: Tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          app="$(python tools/version.py)"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag=$tag APP_VERSION=$app"
+          if [ "$tag" != "$app" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match APP_VERSION=$app - bump gpu_observe.py, version_info.txt and CHANGELOG.md before tagging"
+            exit 1
+          fi
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip

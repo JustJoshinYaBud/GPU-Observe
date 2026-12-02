@@ -17,7 +17,7 @@ LibreHardwareMonitor assembly is PE32+.
   → one portable **x64** file, `dist\GPU-Observe.exe` (helper + licences embedded)
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
-* Tests: `py -3.13 -m pytest tests -q` — 80, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 81, none need a GPU
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
 and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
@@ -388,6 +388,15 @@ DATA {"time":ms,
   default is `JustJoshinYaBud/GPU-Observe` and is *not* rewritten by CI, so a fork must
   edit that line (or pass `-Repo owner/name`) — the Setup EXE has no such
   limitation because its updater slug is baked at build time.
+* **One version, four places.** `APP_VERSION` in `gpu_observe.py` is the source
+  of truth; `tools/version.py` reads it for the build scripts.
+  `test_every_version_string_matches_app_version` fails if `version_info.txt`,
+  the CHANGELOG section, the README chip or that value diverge, and the CI
+  `Tag matches APP_VERSION` step refuses to build a `v*` tag that does not
+  equal `APP_VERSION` — a release can no longer be published from a tree still
+  labelled with the previous version. Never hard-code a version fallback in a
+  script: read it from the binary or the release tag (that is how
+  `install/install.ps1` ended up writing `0.2.0` into *Apps & features*).
 * **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
   `GPU-Observe-<version>-Setup.exe`, `install/install.ps1`, `LICENSE`. The
   release body is the matching `## [<version>]` section of CHANGELOG.md
@@ -404,7 +413,7 @@ DATA {"time":ms,
 ## Verifying a change
 
 1. `py -3.13 -m pyflakes gpu_observe.py tests` — should be silent;
-   `py -3.13 -m pytest tests -q` — 80 tests, none of which need a GPU. Use the
+   `py -3.13 -m pytest tests -q` — 81 tests, none of which need a GPU. Use the
    64-bit interpreter: the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
    card, Info shows charts, VRAM Insights lists real processes, the dropdown switches
@@ -422,7 +431,7 @@ DATA {"time":ms,
 
 ### Before handing a build to a tester
 
-- [ ] pyflakes clean, 80 tests green
+- [ ] pyflakes clean, 81 tests green
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

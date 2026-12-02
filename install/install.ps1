@@ -27,6 +27,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $appName = 'GPU Observe'
+# Set when the EXE came from a GitHub release; only used if the binary has no
+# FileVersion resource, so the Apps & features entry can never show a stale
+# hard-coded version.
+$script:releaseTag = ''
 
 function Get-ReleaseExe {
     param([string]$Repo)
@@ -41,6 +45,7 @@ function Get-ReleaseExe {
     $target = Join-Path $env:TEMP 'GPU-Observe.exe'
     Write-Host "Downloading $($release.tag_name) ..."
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $target -UseBasicParsing
+    $script:releaseTag = [string]$release.tag_name
     return $target
 }
 
@@ -92,7 +97,8 @@ Set-Content -LiteralPath $uninstallPath -Value $uninstallScript -Encoding UTF8
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GPU-Observe'
 New-Item -Path $key -Force | Out-Null
 $version = (Get-Item -LiteralPath $target).VersionInfo.FileVersion
-if (-not $version) { $version = '0.2.0' }
+if (-not $version -and $script:releaseTag) { $version = $script:releaseTag.TrimStart('v') }
+if (-not $version) { $version = 'unknown' }
 Set-ItemProperty -Path $key -Name DisplayName     -Value $appName
 Set-ItemProperty -Path $key -Name DisplayVersion  -Value $version
 Set-ItemProperty -Path $key -Name Publisher       -Value 'GPU Observe contributors'

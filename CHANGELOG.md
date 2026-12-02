@@ -5,6 +5,21 @@ All notable changes to GPU-Observe will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `install/install.ps1` no longer carries a hard-coded version fallback. It used
+  to write `0.2.0` into *Apps & features* whenever the installed EXE did not
+  expose a `FileVersion`, which made a 1.0.0 install look like an old build; it
+  now falls back to the release tag it downloaded.
+
+### Changed
+- A release can no longer be published from a tree labelled with an older
+  version. A test asserts that `APP_VERSION`, `version_info.txt`, the top
+  CHANGELOG section, the README version chip and the installer script all agree,
+  and CI (`Tag matches APP_VERSION`) refuses to build a `v*` tag that does not
+  match `APP_VERSION`.
+
 ## [1.0.0] - 2026-12-01
 
 ### Added
