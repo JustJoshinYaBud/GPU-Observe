@@ -50,7 +50,7 @@ checklist to hand to whoever tests a build.
    `sensors` and `processes` must all be non-empty. That one command separates
    "the collector is broken" from "the UI is broken".
 4. `gpu-observe.log` next to the exe is the only evidence when something stops:
-   the first line names the build (`1.1.5 <when> (local)`), then any `update:`,
+   the first line names the build (`1.1.6 <when> (local)`), then any `update:`,
    `qt ...`, `thread crashed` or `sampler stopped` line.
 5. Edit, then **stop and report** - the user decides when to commit and when to
    build (rules above; `build.bat` refuses a dirty tree).
@@ -60,17 +60,20 @@ Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 
 ## Where things stand (2026-12-01)
 
-* **Published:** GitHub `main` = the single commit `GPU Observe 1.1`
-  (`4fa4122`). Two older releases (`v1.0.x`) exist from the previous scheme.
-* **Local, not published:** the push-approval rule, the model-server work
-  (families / listening ports / `/metrics`), the commit-before-build guard, and
-  anything currently uncommitted. `git log --oneline origin/main..HEAD` +
-  `git status --short` are the truth.
-* **Version:** release line `1.1`; last local build **1.1.5**
-  (`dist\GPU-Observe.exe` + `GPU-Observe-1.1.5-Setup.exe`).
-* **Verified here:** 2 adapters (RTX 4060 laptop + Intel UHD), 106 process rows,
-  all three tabs render, the updater detects a newer release, the installer
-  installs and uninstalls per-user.
+* **Published:** `main` = `9826977`, three commits on top of the `GPU Observe 1.1`
+  squash, and release **`v1.1.6`** (`GPU-Observe.exe`, the Setup EXE,
+  `install/install.ps1`, `LICENSE`). The release body is the `## [1.1]` section
+  of CHANGELOG.md.
+* **Nothing is local-only.** The push-approval rule, the model-server work
+  (families / listening ports / `/metrics`), the commit-before-build guard, the
+  chart fills, the spill-alarm move and the engine-load clipping are all on
+  GitHub. `git log --oneline origin/main..HEAD` should be empty.
+* **Version:** release line `1.1`; `v1.1.6` is the newest build
+  (`dist\GPU-Observe.exe` + `GPU-Observe-1.1.6-Setup.exe`, both report 1.1.6).
+* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 106 process rows, all
+  three tabs render - the screenshots in `docs/` were taken against a live,
+  spilling llama-server - the updater detects a newer release, the installer
+  installs and uninstalls per-user, and a tag build stamps the tag's own patch.
 * **Open threads:** no code signing (SmartScreen on first run), AMD still not
   validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
   (positional model id) is unparsed, the chosen GPU view is not persisted,
@@ -295,6 +298,13 @@ DATA {"time":ms,
 11. `--shot` grabs the window in-process (no focus stealing) — use it to verify
     UI changes while a game is running. Tab order: 0 Info, 1 VRAM Insights,
     2 LLM Insights.
+12. **A build dirties the tracked helper.** `build.bat` always runs
+    `tools\build-helper.bat`, and csc writes a fresh MVID/timestamp, so
+    `helper/sensor-host.exe` changes bytes even when the C# did not. Commit that
+    file after a build (it is the exact binary embedded in the EXE you just
+    produced), or `preflight --release` fails on a dirty tree. Do not "fix" it by
+    untracking the binary: `--once`, the tests and the PyInstaller bundle all
+    expect it to be there.
 
 ## Troubleshooting a blank window
 
@@ -512,6 +522,11 @@ look identical. Diagnose in this order; `--once` settles the first two:
   not `v<APP_VERSION>.<build>`. Never hard-code a version fallback in a script:
   read it from the binary or the release tag (that is how `install/install.ps1`
   ended up writing a year-old version into *Apps & features*).
+* **A tag build stamps the tag's patch.** CI's `Build number` step overrides
+  `GPU_OBSERVE_BUILD` with the last component of `v*` (`v1.1.6` -> build 6), so
+  the published EXE reports the version the tag promised; every other run keeps
+  `github.run_number`. A patch release therefore bumps nothing else - the tag
+  *is* the version.
 * **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
   `GPU-Observe-<version>.<build>-Setup.exe`, `install/install.ps1`, `LICENSE`. The
   release body is the matching `## [<version>]` section of CHANGELOG.md

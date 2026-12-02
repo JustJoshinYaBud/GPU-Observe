@@ -66,7 +66,7 @@ Desktop or a USB stick — and that never happens.
 ## What to send back
 
 The most useful thing is always **`gpu-observe.log`** — it names the build
-(`start ... build=1.1.5 2026-12-01 21:35 (local)`), every model server it saw, and any warning
+(`start ... build=1.1.6 2026-12-01 22:25 (local)`), every model server it saw, and any warning
 or crash. Along with it:
 
 - what you did and what you expected (a screenshot helps),
