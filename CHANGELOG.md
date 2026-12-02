@@ -212,7 +212,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (A workaround would be `PdhAddEnglishCounter` via P/Invoke.)
 - Not all cards broadcast every sensor; missing values now render as `--` instead of crashing.
 
-## [0.1.0] - 2026-XX-XX
+## [0.1.0] - 2026-11-28
 
 ### Added
 - Basic GPU monitoring: temperature, utilisation, clocks, power, fan.

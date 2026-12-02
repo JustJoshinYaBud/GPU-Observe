@@ -383,7 +383,10 @@ DATA {"time":ms,
   opens interactively.
 * **Script installer** (`install/install.ps1`) does the same without Inno for
   people who prefer a script: latest release or local EXE, shortcuts,
-  `uninstall.ps1` beside the app, `HKCU\…\Uninstall\GPU-Observe`.
+  `uninstall.ps1` beside the app, `HKCU\…\Uninstall\GPU-Observe`. Its `-Repo`
+  default is `zambo/gpu-observe` and is *not* rewritten by CI, so a fork must
+  edit that line (or pass `-Repo owner/name`) — the Setup EXE has no such
+  limitation because its updater slug is baked at build time.
 * **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
   `GPU-Observe-<version>-Setup.exe`, `install/install.ps1`, `LICENSE`. Bump
   `APP_VERSION`, `version_info.txt` and CHANGELOG before tagging.
