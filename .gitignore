@@ -1,0 +1,25 @@
+# Build output (PyInstaller writes these; never publish them)
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime state: created next to the exe by the app itself, per user/machine
+gpu-observe.ini
+gpu-observe.log
+_*.png
+
+# Local working notes - deliberately not part of the project
+context.md
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

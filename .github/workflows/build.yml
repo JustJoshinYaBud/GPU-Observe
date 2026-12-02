@@ -1,0 +1,139 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build portable x64 EXE
+    runs-on: windows-latest
+    env:
+      # build-app.bat uses %PYTHON% when set; setup-python puts this one first on PATH.
+      PYTHON: python
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: 'x64'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller pytest pyflakes
+
+      - name: Compile the sensor helper
+        shell: cmd
+        run: tools\build-helper.bat
+
+      - name: Lint
+        run: python -m pyflakes gpu_observe.py tests
+
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      - name: Build the portable EXE
+        shell: cmd
+        run: tools\build-app.bat
+
+      - name: Verify the EXE (x64 header + headless snapshot)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import struct
+          import subprocess
+          import sys
+
+          exe = os.path.join("dist", "GPU-Observe.exe")
+          if not os.path.exists(exe):
+              sys.exit("ERROR: %s was not produced" % exe)
+
+          with open(exe, "rb") as handle:
+              head = handle.read(0x400)
+          pe = struct.unpack_from("<I", head, 0x3C)[0]
+          machine = struct.unpack_from("<H", head, pe + 4)[0]
+          if machine != 0x8664:
+              sys.exit("ERROR: %s is not x64 (PE machine 0x%04x)" % (exe, machine))
+          print("OK: x64 PE, %.1f MB" % (os.path.getsize(exe) / 1048576.0))
+
+          # The helper must be x64 too: LibreHardwareMonitorLib is a 64-bit
+          # assembly, so a 32-bit helper would silently collect nothing.
+          with open(os.path.join("helper", "sensor-host.exe"), "rb") as handle:
+              helper = handle.read(0x400)
+          hpe = struct.unpack_from("<I", helper, 0x3C)[0]
+          hmachine = struct.unpack_from("<H", helper, hpe + 4)[0]
+          if hmachine != 0x8664:
+              sys.exit("ERROR: sensor-host.exe is not x64 (PE machine 0x%04x)"
+                       % hmachine)
+          print("OK: helper is x64")
+
+          snap = os.path.join(os.environ.get("RUNNER_TEMP", "."), "snap.json")
+          result = subprocess.run([exe, "--once", "--out", snap], timeout=180)
+          if result.returncode != 0:
+              sys.exit("ERROR: --once exited with %d" % result.returncode)
+
+          with open(snap, encoding="utf-8") as handle:
+              payload = json.load(handle)
+          missing = {"gpus", "adapters", "processes", "system"} - set(payload)
+          if missing:
+              sys.exit("ERROR: snapshot is missing keys: %s" % sorted(missing))
+          # CI runners have no GPU: adapters/sensors may be empty, but the host
+          # must still have produced a usable sample of the machine itself.
+          if not payload["system"].get("ram_total"):
+              sys.exit("ERROR: system sample is empty")
+          print("OK: snapshot with %d gpu(s), %d process row(s)"
+                % (len(payload["gpus"]), sum(len(v) for v in payload["processes"].values())))
+          PY
+
+      - name: Upload portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-observe-x64
+          path: dist/GPU-Observe.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach EXE to release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (installer + licence travel with the release)
+        uses: actions/checkout@v4
+
+      - name: Download built EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-observe-x64
+          path: dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/GPU-Observe.exe
+            install/install.ps1
+            LICENSE
+          generate_release_notes: true
+          fail_on_unmatched_files: true

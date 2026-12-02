@@ -1,0 +1,821 @@
+"""Tests for GPU-Observe's pure logic.
+
+Everything here runs without a GPU, a driver, or a running LLM server:
+formatting, name normalisation, the GGUF header reader, KV-cache maths and
+the sensor-source labels.
+
+    python -m pytest tests -q
+"""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+import gpu_observe
+
+
+# ---------------------------------------------------------------------------
+# GGUF helpers - build real v3 headers in memory
+# ---------------------------------------------------------------------------
+
+def _s(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _kv(key: str, kind: int, payload: bytes) -> bytes:
+    return _s(key) + struct.pack("<I", kind) + payload
+
+
+def _kv_str(key: str, value: str) -> bytes:
+    return _kv(key, 8, _s(value))
+
+
+def _kv_u32(key: str, value: int) -> bytes:
+    return _kv(key, 4, struct.pack("<I", value))
+
+
+def _kv_arr_str(key: str, values: list[str]) -> bytes:
+    payload = struct.pack("<I", 8) + struct.pack("<Q", len(values))
+    payload += b"".join(_s(value) for value in values)
+    return _kv(key, 9, payload)
+
+
+def _gguf(entries: list[bytes], tensors=()) -> bytes:
+    data = b"GGUF" + struct.pack("<I", 3)
+    data += struct.pack("<Q", len(tensors)) + struct.pack("<Q", len(entries))
+    data += b"".join(entries)
+    for name, dims, tensor_type in tensors:
+        data += _s(name) + struct.pack("<I", len(dims))
+        data += b"".join(struct.pack("<Q", dim) for dim in dims)
+        data += struct.pack("<I", tensor_type) + struct.pack("<Q", 0)
+    return data
+
+
+def _write(tmp_path, content: bytes):
+    path = tmp_path / "model.gguf"
+    path.write_bytes(content)
+    return str(path)
+
+
+def _base_entries() -> list[bytes]:
+    return [
+        _kv_str("general.architecture", "llama"),
+        _kv_str("general.name", "Test Model"),
+        _kv_u32("llama.block_count", 4),
+        _kv_u32("llama.context_length", 8192),
+        _kv_u32("llama.embedding_length", 256),
+        _kv_u32("llama.attention.head_count", 8),
+        _kv_u32("llama.attention.head_count_kv", 2),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# CLI + formatting
+# ---------------------------------------------------------------------------
+
+def test_cli_parsing():
+    args = gpu_observe.parse_args(["--gpu", "1", "--interval", "0.25"])
+    assert args.gpu == 1 and args.interval == 0.25
+
+    args = gpu_observe.parse_args(["--once", "--out", "snap.json"])
+    assert args.once is True and args.out == "snap.json"
+
+    args = gpu_observe.parse_args(["--shot", "t.png", "--tab", "2"])
+    assert args.shot == "t.png" and args.tab == 2
+
+    args = gpu_observe.parse_args([])
+    assert args.gpu is None and args.interval is None and args.once is False
+
+
+def test_interval_persistence(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_observe, "app_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gpu_observe, "_SETTINGS", None)
+    assert gpu_observe.load_saved_interval() is None
+    gpu_observe.save_interval(0.25)
+    assert gpu_observe.load_saved_interval() == 0.25
+
+
+def test_formatting():
+    assert gpu_observe.gb(1 << 30) == "1.00 GB"
+    assert gpu_observe.gb(None) == "--"
+    assert gpu_observe.mib(1 << 20) == "1.0 MB"
+    assert gpu_observe.pct(75.0) == "75%"
+    assert gpu_observe.pct(None) == "--"
+    assert gpu_observe.mbps(9_600) == "9.38 GB/s"
+    assert gpu_observe.mbps(100) == "100 MB/s"
+    assert gpu_observe.human_mem(1 << 30) == "1.00 GB"
+    assert gpu_observe.mhz(1500.0) == "1500"
+    assert gpu_observe.watts(150.5) == "150.5"
+    assert gpu_observe.celsius(78) == "78 °C"
+    assert gpu_observe.celsius(None) == "--"
+
+
+def test_norm_name():
+    assert gpu_observe.norm_name("NVIDIA GeForce RTX 4090") == "rtx4090"
+    assert gpu_observe.norm_name("GeForce RTX 4090") == "rtx4090"
+    assert gpu_observe.norm_name("NVIDIA GeForce RTX 4080") != "rtx4090"
+
+
+def test_adapter_vendor():
+    assert gpu_observe.adapter_vendor(0x10DE) == "nvidia"
+    assert gpu_observe.adapter_vendor(0x1002) == "amd"
+    assert gpu_observe.adapter_vendor(0x8086) == "intel"
+    assert gpu_observe.adapter_vendor(9999) == ""
+
+
+def test_short_label():
+    assert gpu_observe.short_label("NVIDIA GeForce RTX 4090") == "RTX 4090"
+    assert gpu_observe.short_label("AMD Radeon RX 7900 XTX") == "RX 7900 XTX"
+    assert gpu_observe.short_label("Intel(R) Arc A770 Graphics") == "Arc A770"
+
+
+def test_helper_source_name():
+    assert gpu_observe.helper_source_name({"prefix": "/gpu-nvidia/0"}) == "NVAPI"
+    assert gpu_observe.helper_source_name({"prefix": "/gpu-amd/0"}) == "ADL"
+    assert gpu_observe.helper_source_name({"prefix": "/gpu-intel/0"}) == "IGCL"
+    assert gpu_observe.helper_source_name({"name": "Radeon RX 7800"}) == "ADL"
+    assert gpu_observe.helper_source_name({}) == "vendor driver"
+
+
+# ---------------------------------------------------------------------------
+# GGUF parsing
+# ---------------------------------------------------------------------------
+
+def test_read_gguf_metadata(tmp_path):
+    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(_base_entries())))
+    assert model["arch"] == "llama"
+    assert model["name"] == "Test Model"
+    assert model["layers"] == 4
+    assert model["ctx_train"] == 8192
+    assert model["embedding"] == 256
+    assert model["heads"] == 8
+    assert model["kv_heads"] == 2
+
+
+def test_read_gguf_params_and_quant(tmp_path):
+    tensors = [
+        ("blk.0.attn_q.weight", [256, 64], 12),   # Q4_K
+        ("blk.0.attn_k.weight", [256, 64], 12),   # Q4_K
+        ("output_norm.weight", [256], 1),          # F16
+    ]
+    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(_base_entries(), tensors)))
+    assert model["params"] == 256 * 64 + 256 * 64 + 256
+    assert model["quant"] == "Q4_K"
+
+
+def test_read_gguf_large_token_array(tmp_path):
+    """Regression: big tokenizer arrays must be consumed, not truncated at 64."""
+    entries = _base_entries()
+    tokens = [f"tok{i}" for i in range(5000)]
+    # the array sits *before* the remaining metadata that we care about
+    entries.insert(2, _kv_arr_str("tokenizer.ggml.tokens", tokens))
+    entries.append(_kv_u32("llama.attention.key_length", 32))
+
+    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(entries)))
+    assert model["arch"] == "llama"
+    assert model["key_length"] == 32
+
+
+def test_read_gguf_missing_file():
+    assert gpu_observe.read_gguf("does-not-exist.gguf") == {}
+
+
+def test_read_gguf_not_gguf(tmp_path):
+    assert gpu_observe.read_gguf(_write(tmp_path, b"NOPE" + b"\x00" * 32)) == {}
+
+
+def test_read_gguf_is_cached(tmp_path):
+    path = _write(tmp_path, _gguf(_base_entries()))
+    first = gpu_observe.read_gguf(path)
+    second = gpu_observe.read_gguf(path)
+    assert first == second
+    # mutating the returned dict must not poison the cache
+    second["arch"] = "mutated"
+    assert gpu_observe.read_gguf(path)["arch"] == "llama"
+
+
+# ---------------------------------------------------------------------------
+# KV-cache estimate
+# ---------------------------------------------------------------------------
+
+def _model(layers=33, kv_heads=4, embedding=4096, heads=16, key_len=256, value_len=256):
+    return {"layers": layers, "kv_heads": kv_heads, "embedding": embedding,
+            "heads": heads, "key_length": key_len, "value_length": value_len}
+
+
+def test_kv_element_bytes():
+    assert gpu_observe._kv_element_bytes(None) == 2.0
+    assert gpu_observe._kv_element_bytes("f16") == 2.0
+    assert gpu_observe._kv_element_bytes("q8_0") == 34 / 32
+    assert gpu_observe._kv_element_bytes("q4_0") == 18 / 32
+
+
+def test_estimate_kv_fp16():
+    # K+V, one element each: 33 layers * 4 heads * 2 * 256 * 2 bytes
+    assert gpu_observe.estimate_kv_bytes_per_token(_model(), {}) == 33 * 4 * 512 * 2
+
+
+def test_estimate_kv_q8():
+    flags = {"ctk": "q8_0", "ctv": "q8_0"}
+    expected = 33 * 4 * 512 * (34 / 32)
+    assert gpu_observe.estimate_kv_bytes_per_token(_model(), flags) == pytest.approx(expected)
+
+
+def test_estimate_kv_needs_geometry():
+    assert gpu_observe.estimate_kv_bytes_per_token({}, {}) is None
+
+
+# ---------------------------------------------------------------------------
+# LLM segment colours (Model tab / LLM Insights)
+# ---------------------------------------------------------------------------
+
+def _luminance(hex_colour: str) -> float:
+    raw = hex_colour.lstrip("#")
+    channels = [int(raw[index:index + 2], 16) / 255.0 for index in (0, 2, 4)]
+    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+              for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _contrast(a: str, b: str) -> float:
+    first, second = _luminance(a), _luminance(b)
+    hi, lo = max(first, second), min(first, second)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_segment_colours_are_distinct():
+    colours = gpu_observe.SEGMENT_COLORS
+    assert set(colours) == {"weights", "weights_cpu", "kv", "kv_host",
+                            "activation", "unknown"}
+    assert len(set(colours.values())) == len(colours)
+
+
+def test_segment_colour_by_kind_and_by_label():
+    assert gpu_observe.segment_color({"kind": "weights"}) == gpu_observe.SEG_WEIGHTS
+    assert gpu_observe.segment_color({"kind": "kv"}) == gpu_observe.SEG_KV
+    # segments without a kind still get the KV colour from the label
+    assert gpu_observe.segment_color({"label": "KV cache"}) == gpu_observe.SEG_KV
+    assert gpu_observe.segment_color({"label": "KV in system RAM"}) == gpu_observe.SEG_KV_HOST
+    assert gpu_observe.segment_color({"label": "weights on CPU"}) == gpu_observe.SEG_CPU
+    assert gpu_observe.segment_color({"kind": "weights_cpu"}) == gpu_observe.SEG_CPU
+    assert gpu_observe.segment_color({}) == gpu_observe.SEG_UNKNOWN
+
+
+def test_segment_colours_readable_on_panel():
+    """Regression: the old pastel tints / dark slate were hard to tell apart."""
+    for colour in gpu_observe.SEGMENT_COLORS.values():
+        assert _contrast(colour, "#131418") >= 4.5, colour
+
+
+# ---------------------------------------------------------------------------
+# 64-bit-only guard
+# ---------------------------------------------------------------------------
+
+def test_require_64bit_passes_without_a_gui():
+    assert gpu_observe.require_64bit(show_dialog=False) is True
+
+
+# ---------------------------------------------------------------------------
+# Adaptive Info-tab grid
+# ---------------------------------------------------------------------------
+
+def test_grid_columns_never_overflows_the_height():
+    """A row shorter than a chart's minimum height lets Qt paint over it."""
+    spacing = gpu_observe.AdaptiveGrid.SPACING
+    min_height = gpu_observe.AdaptiveGrid.MIN_HEIGHT
+    for height in (300, 360, 500, 577, 900):
+        capacity = max(1, (height + spacing) // (min_height + spacing))
+        for count in range(1, 14):
+            columns = gpu_observe.grid_columns(count, 1393, height)
+            rows = -(-count // columns)
+            assert rows <= capacity, (count, height, columns)
+
+
+def test_grid_columns_uses_fewer_columns_on_tall_windows():
+    short = gpu_observe.grid_columns(10, 1393, 360)
+    tall = gpu_observe.grid_columns(10, 1393, 900)
+    assert tall < short
+
+
+def test_grid_columns_prefers_width_over_odd_aspects():
+    # a wide, short strip must stack into more columns rather than scroll
+    assert gpu_observe.grid_columns(10, 2000, 300) >= 5
+    assert gpu_observe.grid_columns(1, 1200, 600) == 1
+    assert gpu_observe.grid_columns(2, 1200, 600) == 2
+
+
+def test_grid_columns_survives_zero_size():
+    assert gpu_observe.grid_columns(5, 0, 0) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Per-engine compute activity (Windows GPU Engine counters)
+# ---------------------------------------------------------------------------
+
+def _gpu_with(sensors):
+    return gpu_observe.map_gpu_payload({"name": "GPU", "prefix": "/gpu-nvidia/0",
+                                        "sensors": sensors})
+
+
+def _load(name, value):
+    return {"type": "Load", "name": name, "value": value}
+
+
+def test_compute_load_takes_the_busiest_compute_engine():
+    gpu = _gpu_with([_load("D3D Compute_0", 12.0), _load("D3D Compute_1", 40.0),
+                     _load("D3D Cuda", 5.0), _load("D3D Copy", 3.0)])
+    assert gpu["compute_load"] == 40.0
+    assert gpu["copy_load"] == 3.0
+
+
+def test_compute_load_falls_back_to_the_cuda_engine():
+    gpu = _gpu_with([_load("D3D Cuda", 77.0)])
+    assert gpu["compute_load"] == 77.0
+    assert gpu["copy_load"] is None
+
+
+def test_compute_load_absent_without_compute_counters():
+    gpu = _gpu_with([_load("D3D 3D", 20.0), _load("GPU Core", 25.0)])
+    assert gpu["compute_load"] is None
+    assert gpu["gpu_util"] == 25.0
+
+
+# ---------------------------------------------------------------------------
+# Brand colours + CPU offload split
+# ---------------------------------------------------------------------------
+
+def test_brand_of_reads_the_card_name():
+    assert gpu_observe.brand_of("NVIDIA GeForce RTX 4060 Laptop GPU") == "nvidia"
+    assert gpu_observe.brand_of("AMD Radeon RX 7900 XTX") == "amd"
+    assert gpu_observe.brand_of("Intel(R) Arc(TM) A770 Graphics") == "intel"
+    assert gpu_observe.brand_of("Intel(R) UHD Graphics") == "intel"
+
+
+def test_brand_colours_are_distinct_and_readable():
+    colours = gpu_observe.BRAND_COLORS
+    assert set(colours) == {"nvidia", "amd", "intel"}
+    assert len(set(colours.values())) == 3
+    for colour in colours.values():
+        assert _contrast(colour, "#131418") >= 4.5, colour
+    assert _contrast(gpu_observe.BRAND_NEUTRAL, "#131418") >= 4.5
+
+
+def test_offload_split_all_layers_on_gpu():
+    split = gpu_observe.offload_split({"n_gpu_layers": "999999"}, 33)
+    assert split == {"total": 33, "gpu": 33, "cpu": 0, "known": True, "estimated": False}
+
+
+def test_offload_split_partial_offload():
+    split = gpu_observe.offload_split({"n_gpu_layers": "20"}, 33)
+    assert split["gpu"] == 20
+    assert split["cpu"] == 13
+    assert split["known"] is True
+
+
+def test_offload_split_unknown_without_flag_or_layers():
+    assert gpu_observe.offload_split({}, 33)["known"] is False
+    assert gpu_observe.offload_split({"n_gpu_layers": "10"}, 0)["known"] is False
+    assert gpu_observe.offload_split({"n_gpu_layers": "abc"}, 33)["cpu"] == 0
+
+
+def test_offload_split_estimates_when_auto_fit_passes_no_flag():
+    """LM Studio's --fit passes no -ngl; estimate from VRAM residency."""
+    split = gpu_observe.offload_split({}, 24, weights_bytes=16 * 2**30,
+                                      vram_bytes=8 * 2**30, overhead_bytes=0)
+    assert split["known"] is True and split["estimated"] is True
+    assert split["gpu"] == 12 and split["cpu"] == 12
+
+
+def test_offload_split_estimate_needs_a_ready_server():
+    split = gpu_observe.offload_split({}, 24, weights_bytes=16 * 2**30,
+                                      vram_bytes=8 * 2**30, ready=False)
+    assert split["known"] is False
+
+
+def test_kv_usage_counts_the_pool_once_with_parallel_slots():
+    """Every /slots entry reports the whole unified n_ctx, not its own slice."""
+    slots = [
+        {"n_ctx": 150784, "n_prompt_tokens": 31723, "next_token": [{"n_decoded": 0}]},
+        {"n_ctx": 150784, "n_prompt_tokens": None, "next_token": [{}]},
+        {"n_ctx": 150784},
+        {"n_ctx": 150784},
+    ]
+    usage = gpu_observe.kv_usage_percent(slots)
+    assert usage is not None
+    assert abs(usage - 21.04) < 0.01          # not 5.26 (divided by 4 slots)
+    assert usage <= 100.0
+
+
+def test_kv_usage_sums_slots_that_share_one_pool():
+    slots = [{"n_ctx": 8192, "n_prompt_tokens": 4096},
+             {"n_ctx": 8192, "n_prompt_tokens": 2048}]
+    assert abs(gpu_observe.kv_usage_percent(slots) - 75.0) < 1e-6
+
+
+def test_kv_usage_none_without_a_pool():
+    assert gpu_observe.kv_usage_percent([]) is None
+    assert gpu_observe.kv_usage_percent([{"n_prompt_tokens": 5}]) is None
+
+
+def test_kv_placement_fits_entirely_in_vram():
+    place = gpu_observe.kv_placement(2 * 2**30, 4 * 2**30, 8 * 2**30)
+    assert place["known"] is True
+    assert place["host"] == 0
+    assert place["vram_kv"] == 2 * 2**30
+
+
+def test_kv_placement_reports_what_does_not_fit():
+    """RTX 4060 8 GB, 5.24 GB of weights, 18.4 GB pool for a 150k context."""
+    place = gpu_observe.kv_placement(18.4 * 2**30, 5.24 * 2**30, 7.76 * 2**30)
+    assert abs(place["headroom"] - 2.52 * 2**30) < 2
+    assert abs(place["host"] - (18.4 - 2.52) * 2**30) < 2
+    assert place["vram_kv"] == place["headroom"]
+    assert place["host"] < place["pool"]
+
+
+def test_kv_placement_unknown_without_pool_or_vram():
+    assert gpu_observe.kv_placement(None, 1, 1)["known"] is False
+    assert gpu_observe.kv_placement(5, 1, None)["known"] is False
+
+
+def test_memory_map_tiles_cut_the_kv_block_at_capacity():
+    """RTX 4060 8 GB, 5.24 GB of weights, 6.92 GB of an 18.4 GB pool in use."""
+    t = gpu_observe.memory_map_tiles(weights_total=5.24, kv_used=6.92,
+                                     kv_pool=18.40, vram_total=8.00)
+    assert t["weights_vram"] == 5.24
+    assert abs(t["kv_vram"] - 2.76) < 1e-9      # whatever the card has left
+    assert abs(t["kv_host"] - 4.16) < 1e-9      # beyond the capacity line
+    assert t["free_vram"] == 0
+    assert abs(t["kv_reserved"] - 11.48) < 1e-9
+    assert abs(t["content"] - 12.16) < 1e-9
+
+
+def test_memory_map_tiles_fit_inside_the_card():
+    t = gpu_observe.memory_map_tiles(weights_total=2.0, kv_used=1.0,
+                                     kv_pool=1.0, vram_total=8.0)
+    assert t["kv_host"] == 0
+    assert t["free_vram"] == 5.0
+    assert t["content"] == 3.0
+
+
+def test_memory_map_tiles_put_offloaded_weights_past_the_line():
+    t = gpu_observe.memory_map_tiles(weights_total=5.24, weights_cpu=1.96,
+                                     kv_used=6.92, kv_pool=18.40, vram_total=8.0)
+    assert abs(t["weights_vram"] - 3.28) < 1e-9
+    assert abs(t["kv_vram"] - 4.72) < 1e-9
+    assert abs(t["kv_host"] - 2.20) < 1e-9
+    assert abs(t["weights_cpu"] - 1.96) < 1e-9
+
+
+def test_memory_map_tiles_without_a_known_capacity():
+    t = gpu_observe.memory_map_tiles(weights_total=5.0, kv_used=2.0, kv_pool=9.0)
+    assert t["boundary"] is None
+    assert t["kv_vram"] == 2.0 and t["kv_host"] == 0
+
+
+def test_memory_map_tiles_weights_that_alone_exceed_the_card():
+    t = gpu_observe.memory_map_tiles(weights_total=9.0, kv_used=0.0,
+                                     kv_pool=0.0, vram_total=8.0)
+    assert t["weights_vram"] == 8.0
+    assert abs(t["weights_cpu"] - 1.0) < 1e-9
+
+
+def test_memory_map_tiles_split_ram_between_model_and_other_apps():
+    """The RAM row is scaled to total system memory, not to the model."""
+    t = gpu_observe.memory_map_tiles(weights_total=5.24, kv_used=6.92,
+                                     kv_pool=18.40, vram_total=8.0,
+                                     kv_host=3.46, ram_used=18.0, ram_total=32.0)
+    assert t["ram_kv"] == 3.46
+    assert t["ram_weights"] == 0
+    assert abs(t["ram_other"] - 14.54) < 1e-9
+    assert abs(t["ram_free"] - 14.0) < 1e-9
+
+
+def test_memory_map_tiles_ram_row_counts_cpu_weights():
+    t = gpu_observe.memory_map_tiles(weights_total=5.24, weights_cpu=1.96,
+                                     kv_used=6.92, kv_pool=18.4, vram_total=8.0,
+                                     kv_host=3.46, ram_used=18.0, ram_total=32.0)
+    assert abs(t["ram_weights"] - 1.96) < 1e-9
+    assert abs(t["ram_other"] - 12.58) < 1e-9
+
+
+def test_memory_map_tiles_ram_row_falls_back_to_the_schematic_spill():
+    t = gpu_observe.memory_map_tiles(weights_total=5.24, kv_used=6.92,
+                                     kv_pool=18.4, vram_total=8.0)
+    assert t["ram_kv"] == t["kv_host"]
+    assert t["ram_used"] == 0.0 and t["ram_free"] == 0.0
+
+
+def test_memory_map_tiles_vram_row_leaves_real_free_space():
+    """A 96%-full card must show a free sliver, not a forced-full row."""
+    t = gpu_observe.memory_map_tiles(weights_total=5.24, kv_used=8.07, kv_pool=18.4,
+                                     vram_total=8.12, vram_used=7.76)
+    assert abs(t["kv_vram"] - 2.52) < 1e-9
+    assert abs(t["free_vram"] - 0.36) < 1e-9
+    assert t["vram_used"] == 7.76
+
+
+def test_version_ordering_for_the_updater():
+    assert gpu_observe.version_tuple("v0.3.1") == (0, 3, 1)
+    assert gpu_observe.version_tuple("0.3") == (0, 3)
+    assert gpu_observe.version_tuple("") == (0,)
+    assert gpu_observe.is_newer("v0.3.0", "0.2.0") is True
+    assert gpu_observe.is_newer("v0.2.0", "0.2.0") is False
+    assert gpu_observe.is_newer("0.1.9", "0.2.0") is False
+
+
+def test_download_asset_refuses_a_tiny_payload(tmp_path):
+    big = tmp_path / "big.exe"
+    big.write_bytes(b"\0" * (6 * 1024 * 1024))
+    target = tmp_path / "out.exe"
+    gpu_observe.download_asset(big.as_uri(), str(target))
+    assert target.stat().st_size == big.stat().st_size
+
+    small = tmp_path / "small.exe"
+    small.write_bytes(b"\0" * 1024)
+    try:
+        gpu_observe.download_asset(small.as_uri(), str(target))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a 1 KB download must be rejected")
+
+
+def test_update_asset_is_the_release_exe():
+    release = {"tag_name": "v0.3.0", "assets": [
+        {"name": "source.zip", "browser_download_url": "x"},
+        {"name": gpu_observe.UPDATE_ASSET, "browser_download_url": "y"}]}
+    asset = gpu_observe.pick_update_asset(release)
+    assert asset is not None and asset["browser_download_url"] == "y"
+    assert gpu_observe.pick_update_asset({"assets": []}) is None
+    assert gpu_observe.pick_update_asset({}) is None
+
+
+def test_memory_map_tiles_report_unattributed_vram():
+    """Other processes' VRAM is whatever the driver used minus our subject."""
+    t = gpu_observe.memory_map_tiles(weights_total=6.0, vram_total=8.0,
+                                     vram_used=7.5)
+    assert abs(t["vram_other"] - 1.5) < 1e-9
+
+
+def test_memory_map_tiles_carry_labels_for_the_generic_map():
+    t = gpu_observe.memory_map_tiles(weights_total=6.0, kv_host=2.0, vram_total=8.0,
+                                     vram_used=7.5, main_label="game.exe",
+                                     spill_label="shared", main_legend="VRAM used")
+    assert t["main_label"] == "game.exe"
+    assert t["main_legend"] == "VRAM used"
+    assert t["spill_legend"] == "shared in system RAM"
+
+
+def test_memory_map_tiles_ram_row_clamps_to_reported_usage():
+    t = gpu_observe.memory_map_tiles(weights_total=2.0, kv_used=1.0, vram_total=8.0,
+                                     kv_host=10.0, ram_used=6.0, ram_total=32.0)
+    assert t["ram_kv"] == 6.0
+    assert t["ram_other"] == 0.0
+    assert t["ram_free"] == 26.0
+
+
+def _qwen_llm(**flags):
+    """Qwen3.5-9B as LM Studio launches it: 32 layers, 128 KiB/token, 150k ctx."""
+    model = {"name": "Qwen_Qwen3.5 9B", "size_bytes": int(5.24 * 2**30),
+             "layers": 32, "quant": "Q4_K"}
+    return {"flags": {"n_gpu_layers": 999999, **flags}, "n_ctx": 150712,
+            "kv_bytes_per_token": 131072, "models": [model]}
+
+
+def test_llm_segments_split_kv_between_vram_and_system_ram():
+    llm = _qwen_llm()
+    used = int(6.92 * 2**30)
+    shared = int(3.46 * 2**30)
+    segs = gpu_observe.llm_segments(llm, int(7.76 * 2**30), shared, kv_used_bytes=used)
+    by_label = {seg["label"]: seg for seg in segs}
+    pool = llm["n_ctx"] * llm["kv_bytes_per_token"]
+    assert not any(seg["kind"] == "weights_cpu" for seg in segs)   # -ngl 999999
+    assert by_label["weights"]["bytes"] == llm["models"][0]["size_bytes"]
+    assert by_label["KV in system RAM"]["bytes"] == shared
+    assert by_label["KV in VRAM"]["bytes"] == used - shared
+    reserved = by_label["KV reserved"]
+    assert reserved["bytes"] == pool - used
+    assert reserved.get("alpha")               # drawn as capacity, not occupancy
+    assert sum(seg["bytes"] for seg in segs) == by_label["weights"]["bytes"] + pool
+
+
+def test_llm_segments_mark_cpu_layers_amber():
+    llm = _qwen_llm(n_gpu_layers=16)
+    segs = gpu_observe.llm_segments(llm, None)
+    cpu = next(seg for seg in segs if seg["kind"] == "weights_cpu")
+    assert "16/32" in cpu["label"]
+    assert cpu["bytes"] == llm["models"][0]["size_bytes"] / 2
+    assert gpu_observe.segment_color(cpu) == gpu_observe.SEG_CPU
+
+
+def test_llm_segments_without_live_data_treat_the_pool_as_used():
+    segs = gpu_observe.llm_segments(_qwen_llm(), 8 * 2**30, 0)
+    assert not any(seg["label"] == "KV reserved" for seg in segs)
+    assert sum(seg["bytes"] for seg in segs if seg["kind"] == "kv") > 0
+
+
+# ---------------------------------------------------------------------------
+# GGUF metadata that is legally an array (regression: Inkling-2-Mini)
+# ---------------------------------------------------------------------------
+
+def _kv_arr_i32(key: str, values: list[int]) -> bytes:
+    payload = struct.pack("<I", 5) + struct.pack("<Q", len(values))
+    payload += b"".join(struct.pack("<i", value) for value in values)
+    return _kv(key, 9, payload)
+
+
+def test_scalar_int_normalises_arrays():
+    assert gpu_observe._scalar_int([4, 8, 2]) == 8
+    assert gpu_observe._scalar_int([]) == 0
+    assert gpu_observe._scalar_int(None) == 0
+    assert gpu_observe._scalar_int("12") == 12
+    assert gpu_observe._scalar_int(True) == 1
+
+
+def test_read_gguf_per_layer_head_count(tmp_path):
+    """Some architectures store head_count per layer; it must not stay a list."""
+    entries = [
+        _kv_str("general.architecture", "inkling2_loop"),
+        _kv_u32("inkling2_loop.block_count", 24),
+        _kv_u32("inkling2_loop.embedding_length", 2304),
+        _kv_arr_i32("inkling2_loop.attention.head_count", [16, 24, 24]),
+        _kv_arr_i32("inkling2_loop.attention.head_count_kv", [8, 8, 8]),
+    ]
+    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(entries)))
+    assert model["heads"] == 24
+    assert model["kv_heads"] == 8
+    assert gpu_observe.estimate_kv_bytes_per_token(model, {}) > 0
+
+
+def test_kv_estimate_survives_list_fields():
+    model = {"layers": 24, "heads": [16, 24], "kv_heads": [8], "embedding": 2304}
+    assert gpu_observe.estimate_kv_bytes_per_token(model, {}) > 0
+
+
+# ---------------------------------------------------------------------------
+# Default view: the primary discrete GPU, never the iGPU
+# ---------------------------------------------------------------------------
+
+def _group(gid, name, vram, vendor="", shape="vram"):
+    card = {"name": name, "vendor": vendor}
+    if shape == "sensors":
+        card["sensors"] = {"mem_total": vram}      # what the worker really sends
+    else:
+        card["vram"] = vram
+    return {"id": gid, "name": name, "vendor": vendor, "label": name, "cards": [card]}
+
+
+def test_gpu_kind_identifies_integrated_parts():
+    assert gpu_observe.gpu_kind("AMD Radeon(TM) Graphics") == "integrated"
+    assert gpu_observe.gpu_kind("AMD Radeon(TM) 890M Graphics") == "integrated"
+    assert gpu_observe.gpu_kind("AMD Radeon Vega 8 Graphics") == "integrated"
+    assert gpu_observe.gpu_kind("Intel(R) UHD Graphics 620") == "integrated"
+    assert gpu_observe.gpu_kind("Intel(R) Iris(R) Xe Graphics") == "integrated"
+    # Core Ultra ships an integrated Arc called just "Arc(TM) Graphics"
+    assert gpu_observe.gpu_kind("Intel(R) Arc(TM) Graphics") == "integrated"
+    assert gpu_observe.gpu_kind("Microsoft Basic Render Driver") == "integrated"
+
+
+def test_gpu_kind_identifies_discrete_cards():
+    assert gpu_observe.gpu_kind("NVIDIA GeForce RTX 4060 Laptop GPU") == "discrete"
+    assert gpu_observe.gpu_kind("AMD Radeon RX 7800 XT") == "discrete"
+    assert gpu_observe.gpu_kind("AMD Radeon Pro W7900") == "discrete"
+    assert gpu_observe.gpu_kind("Intel(R) Arc(TM) A770 Graphics") == "discrete"
+    assert gpu_observe.gpu_kind("Intel(R) Arc(TM) B580 Graphics") == "discrete"
+
+
+def test_default_view_amd_apu_plus_radeon_picks_the_card():
+    """An APU reports a BIOS carve-out as dedicated VRAM - identity wins."""
+    groups = [_group(0, "AMD Radeon(TM) Graphics", 2 * 2**30, "amd"),
+              _group(1, "AMD Radeon RX 7800 XT", 16 * 2**30, "amd")]
+    assert gpu_observe.default_view(groups) == 1
+
+
+def test_default_view_intel_arc_igpu_plus_nvidia_picks_nvidia():
+    groups = [_group(0, "Intel(R) Arc(TM) Graphics", 2 * 2**30, "intel"),
+              _group(1, "NVIDIA GeForce RTX 4070", 12 * 2**30, "nvidia")]
+    assert gpu_observe.default_view(groups) == 1
+
+
+def test_default_view_laptop_igpu_plus_dgpu_picks_the_dgpu():
+    groups = [_group(0, "NVIDIA GeForce RTX 4060 Laptop GPU", 8 * 2**30, "nvidia"),
+              _group(1, "Intel(R) UHD Graphics", 128 * 2**20, "intel")]
+    assert gpu_observe.default_view(groups) == 0
+    # the worker puts the total in sensors.mem_total, not on the card
+    sensor_groups = [_group(0, "NVIDIA GeForce RTX 4060 Laptop GPU", 8 * 2**30,
+                            "nvidia", shape="sensors"),
+                     _group(1, "Intel(R) UHD Graphics", 128 * 2**20, "intel",
+                            shape="sensors")]
+    assert gpu_observe.default_view(sensor_groups) == 0
+
+
+def test_default_view_picks_the_bigger_of_two_discrete_cards():
+    groups = [_group(0, "NVIDIA GeForce RTX 3060", 12 * 2**30, "nvidia"),
+              _group(1, "NVIDIA GeForce RTX 4090", 24 * 2**30, "nvidia")]
+    assert gpu_observe.default_view(groups) == 1
+
+
+def test_default_view_none_when_nothing_is_discrete():
+    assert gpu_observe.default_view([]) is None
+    assert gpu_observe.default_view(
+        [_group(0, "Intel(R) UHD Graphics", 128 * 2**20, "intel")]) is None
+    groups = [_group(0, "Intel(R) UHD Graphics", 128 * 2**20, "intel"),
+              _group(1, "Microsoft Basic Render Driver", 0)]
+    assert gpu_observe.default_view(groups) is None
+
+
+# ---------------------------------------------------------------------------
+# Driver version fallback (AMD/Intel have no nvidia-smi)
+# ---------------------------------------------------------------------------
+
+def test_match_driver_version_prefers_an_exact_match():
+    entries = [("AMD Radeon(TM) Graphics", "31.0.1"),
+               ("AMD Radeon RX 7800 XT", "31.0.24033.1003")]
+    assert (gpu_observe.match_driver_version("AMD Radeon RX 7800 XT", entries)
+            == "31.0.24033.1003")
+
+
+def test_match_driver_version_falls_back_to_a_substring():
+    entries = [("NVIDIA GeForce RTX 4060 Laptop GPU", "32.0.16.2140")]
+    assert (gpu_observe.match_driver_version("NVIDIA GeForce RTX 4060 Laptop GPU",
+                                             entries) == "32.0.16.2140")
+
+
+def test_match_driver_version_refuses_to_guess():
+    assert gpu_observe.match_driver_version("AMD Radeon RX 7800 XT", []) == ""
+    assert gpu_observe.match_driver_version("", [("anything", "1")]) == ""
+    assert (gpu_observe.match_driver_version("Mystery GPU",
+                                             [("AMD Radeon RX 7800 XT", "1")]) == "")
+
+
+def test_windows_driver_version_never_raises():
+    assert isinstance(gpu_observe.windows_driver_version("Not A Real GPU"), str)
+
+
+# ---------------------------------------------------------------------------
+# Driver version from the exact PnP device (gputaskman idea)
+# ---------------------------------------------------------------------------
+
+def test_resource_desc_unwraps_inf_strings():
+    assert (gpu_observe._resource_desc("@oem1.inf,%x%;NVIDIA GeForce RTX 4090")
+            == "NVIDIA GeForce RTX 4090")
+    assert gpu_observe._resource_desc("Intel(R) UHD Graphics") == "Intel(R) UHD Graphics"
+    assert gpu_observe._resource_desc(None) == ""
+
+
+def test_driver_version_matches_pnp_descriptions():
+    rows = [("@oem107.inf,%nvidia_dev.28e0%;NVIDIA GeForce RTX 4060 Laptop GPU",
+             "32.0.16.2140"),
+            ("Intel(R) UHD Graphics", "32.0.101.6790")]
+    assert (gpu_observe.match_driver_version("NVIDIA GeForce RTX 4060 Laptop GPU", rows)
+            == "32.0.16.2140")
+    assert (gpu_observe.match_driver_version("Intel(R) UHD Graphics", rows)
+            == "32.0.101.6790")
+    assert gpu_observe.match_driver_version("AMD Radeon RX 7800 XT", rows) == ""
+
+
+# ---------------------------------------------------------------------------
+# Optional amd-smi fallback (ROCm installs only)
+# ---------------------------------------------------------------------------
+
+def test_parse_amd_smi_reads_the_common_sections():
+    payload = {"gpu_data": [{
+        "gpu": 0,
+        "usage": {"gfx_activity": 37, "mem_activity": 12},
+        "power": {"socket_power": 92.5},
+        "temperature": {"edge": 61, "hotspot": 74},
+        "clock": {"gfx_0": {"clk": 2100, "min": 500, "max": 2600}},
+        "fan": {"fan_speed": 48},
+    }]}
+    assert gpu_observe.parse_amd_smi(payload, 0) == {
+        "gpu_util": 37.0, "mem_util": 12.0, "power": 92.5,
+        "temp": 61.0, "hot_spot": 74.0, "sm_clock": 2100.0, "fan": 48.0}
+
+
+def test_parse_amd_smi_tolerates_schema_drift():
+    assert gpu_observe.parse_amd_smi({}, 0) == {}
+    assert gpu_observe.parse_amd_smi({"gpu_data": []}, 0) == {}
+    assert gpu_observe.parse_amd_smi("nope", 0) == {}
+    assert gpu_observe.parse_amd_smi({"gpu_data": [{"gpu": 0}]}, 0) == {}
+    # older layouts: a list root, "gfx" instead of "gfx_activity"
+    assert (gpu_observe.parse_amd_smi([{"gpu": 0, "usage": {"gfx": 5}}], 0)
+            == {"gpu_util": 5.0})
+
+
+def test_parse_amd_smi_picks_the_requested_gpu():
+    payload = {"gpu_data": [{"gpu": 0, "usage": {"gfx_activity": 10}},
+                            {"gpu": 1, "usage": {"gfx_activity": 90}}]}
+    assert gpu_observe.parse_amd_smi(payload, 1)["gpu_util"] == 90.0
+    # an unknown index falls back to the first row rather than nothing
+    assert gpu_observe.parse_amd_smi(payload, 7)["gpu_util"] == 10.0
+
+
+def test_amd_smi_is_inert_without_rocm():
+    tool = gpu_observe.AmdSmi()
+    if not tool.exe:                 # the usual case: no ROCm installed
+        assert tool.available is False
+        assert tool.query(0) == {}

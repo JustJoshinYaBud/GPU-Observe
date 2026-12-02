@@ -1,0 +1,211 @@
+# Changelog
+
+All notable changes to GPU-Observe will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **The Processes tab is now "VRAM Insights", with a live memory map above the
+  table.** The map works without a model, so the tab is never blank: it picks
+  the process holding the most GPU memory, draws it against the card's capacity
+  and shows any system-backed (shared) memory in red on a SYSTEM RAM row scaled
+  to real RAM, next to every other app.
+- **The model details moved to the bottom of LLM Insights**, under a splitter
+  that keeps the KV/throughput charts at their height. The single
+  weights/KV/runtime bar and its legend are gone - the two capacity bars show
+  placement more clearly, so the bar only duplicated them.
+- **The system-memory strip under the tabs is gone.** It repeated the memory
+  map's RAM row and the Info tab's system chart; the status bar still carries
+  `RAM x / y · CPU n%`.
+- **VRAM spills are called out on the Info tab.** The VRAM chart plots
+  system-backed GPU memory as a second, red (`#f87171`) series. Once more than
+  256 MiB spills the VRAM line itself turns red, the axis grows to fit the spill
+  if it is larger than the card, and a "⚠ Warning: VRAM capacity exceeded" chip
+  appears in the plot's top-right corner, solid until the spill clears. The
+  MEMORY card adds `+X shared` under the total.
+- Optional **amd-smi fallback** for AMD machines with ROCm installed: when the
+  tool is on `PATH` it fills what ADL leaves blank (gfx/memory activity, edge and
+  hotspot temperature, socket power, GFX clock, fan) without overriding the
+  helper's values, cached 5 s, 2 s timeout, auto-disabled after three failures.
+  The Info caption then reads `source: amd-smi + ADL`.
+- `TESTING.md`: a tester-facing checklist (what to exercise, what to send back)
+  plus a refreshed `AGENTS.md` covering the diagnostics in `gpu-observe.log`,
+  the default-view rules and a pre-handoff checklist.
+- The app opens on the **primary discrete GPU** whenever an integrated adapter is
+  also present (Intel UHD/Iris, AMD APU Radeon, Core Ultra Arc) - including AMD
+  APU + Radeon RX machines, where the APU's BIOS carve-out makes its memory look
+  "dedicated". With two discrete cards the one with the most VRAM wins, and
+  *All GPUs* stays one click away in the dropdown.
+- The header badge, the GPU-load readout and (single-card view) the utilisation
+  chart now wear the card maker's colour - green NVIDIA, red AMD, blue Intel,
+  neutral for a mixed "All GPUs" view. The brand colours are lightened just
+  enough to clear 4.5:1 contrast on the dark panels, and a test enforces it.
+- LLM Insights shows how much of the model is *not* on the GPU: the per-layer
+  histogram draws CPU-resident layers in amber, the caption reports
+  "N/M layers on CPU (~X GB in system RAM)", and a ⚠ warning appears in the
+  notes when llama.cpp's `-ngl` leaves layers behind or when the process has
+  more than 512 MiB of VRAM backed by system memory.
+- The **Model tab's memory bar is placement-aware** (`llm_segments()`): it splits
+  into weights / *weights on CPU (N/M layers)* (amber, from `-ngl` only - a
+  residency estimate would paint a confident block the Insights tab labels `≈`),
+  *KV in VRAM* (violet) / *KV in system RAM* (red, the measured shared bytes,
+  capped at the live occupancy from `/slots`) / *KV reserved* (dim - allocated
+  pool not touched yet) / runtime. The legend quotes bytes and percentage per
+  segment, and a ⚠ note appears when either spill exceeds 512 MiB.
+- A **Compute activity** chart on the Info tab: CUDA kernels (NVIDIA) and the
+  compute queues on AMD/Intel, plus the DMA copy engine, read from the Windows
+  GPU Engine counters (`D3D Compute_N` / `D3D Cuda` / `D3D Copy`) that the helper
+  already collected but discarded. Measured at 94% while generating with
+  llama.cpp on an RTX 4060. The axis is 0-100% but grows past it, because the
+  counters sum every queue (144% peak observed).
+- Single-file portable build (`dist/GPU-Observe.exe`): the sensor helper, Qt,
+  Python and the licence texts are embedded and unpacked at run time.
+- The sampling interval is remembered between launches (`gpu-observe.ini`
+  next to the EXE, or the per-user store when the folder is read-only).
+- Support for Intel GPU sensors via IGCL (Intel Graphics Command Center)
+- AMD GPU sensor support via ADL libraries (untested on retail hardware)
+- GGUF model metadata parsing from header only (no weights read)
+- LLM server detection and model introspection (llama.cpp `/slots`, LM Studio, vLLM, etc.)
+
+### Changed
+- The app is now **64-bit only**, enforced in three places: `tools\build-helper.bat`
+  compiles the helper with `/platform:x64` (matching LibreHardwareMonitorLib,
+  which only ships as a 64-bit assembly), `tools\build-app.bat` aborts unless the
+  interpreter is 64-bit, and a packaged build that somehow ends up 32-bit refuses
+  to start (`require_64bit()`, `--once` exits with status 2). Source runs on a
+  32-bit Python only warn, since they simply get no sensors.
+- Migrated the GUI from **PyQt5 to PyQt6 / Qt 6**: scoped enums, `QShortcut`
+  moved to `QtGui`, `QFontMetrics.horizontalAdvance`, `QSettings.Format`,
+  table modes from `QAbstractItemView`, and the removed high-DPI attributes
+  dropped (Qt 6 scales by default). Qt 6 is the maintained line and, like
+  PyQt5, GPLv3 — the licence texts now ship in `licenses/pyqt6` and
+  `licenses/pyqt6-sip`. The Processes table also keeps a readable width for the
+  process-name column, which Qt 6 had started eliding.
+- Brighter, higher-chroma colours for the weights / KV-cache / runtime split in
+  the Model tab and LLM Insights. The old pastel blue and violet and the dark
+  slate grey washed together on the `#131418` panels; the Model legend now also
+  colours each swatch and label to match its segment, and every segment colour
+  is checked for WCAG contrast in the test suite.
+- Replaced `gputaskman` dependency with native Windows APIs: DXGI for adapter info,
+  Windows GPU performance counters (`GPU Process Memory`, `GPU Engine`, `GPU Adapter Memory`)
+  for per-process VRAM and utilization.
+- The sensor-source label now names the vendor API actually used
+  (`NVAPI` / `ADL` / `IGCL`, with `nvidia-smi` when it contributes) instead of
+  the linked library, which is only an implementation detail.
+- Sensor helper rewritten in C# 5 (no string interpolation, no expression-bodied members)
+  to ensure compatibility with Windows' `csc.exe` from the .NET Framework 4.x runtime.
+
+### Fixed
+- **KV-cache occupancy is no longer divided by the slot count.** Every llama.cpp
+  `/slots` entry reports the *whole* (unified) `n_ctx`, so with `--parallel 4`
+  the four 150k figures were summed into a 600k denominator and a 21% cache
+  showed as 5%. Occupancy now uses the largest capacity and the summed tokens,
+  which matches the driver's own `shared_bytes` column.
+- **The per-layer histogram is now a memory map: two capacity bars.** Thirty-two
+  identical bars said almost nothing - every layer has the same weights and the
+  same KV slice - and a large context can exceed the VRAM left after the weights,
+  which WDDM then backs with system RAM even though every weight layer is on the
+  GPU; the old chart drew that case exactly like a perfectly resident model. LLM
+  Insights now draws a **VRAM** bar (weights blue / the KV it holds violet / free)
+  and a **SYSTEM RAM** bar scaled to total memory (the model's spill - KV in red,
+  CPU-resident weights in amber - then *other apps* and free), each labelled with
+  its capacity and fill percentage. So you can see at a glance that only ~2.5 GB
+  of KV fits on the card after the weights, that ~3.5 GB of it is parked in RAM,
+  and how that compares with everything else running.
+  The tiling is `memory_map_tiles()` (pure, unit-tested; RAM uses the measured
+  shared bytes and `system.ram_used`, VRAM the driver's dedicated usage); a ⚠
+  warning appears when either spill happens, and the auto-fit layer estimate
+  counts only the *resident* KV instead of subtracting the whole pool, which used
+  to claim every layer was on the CPU.
+- The driver version works on every vendor and now comes from the **exact PnP
+  device**: `nvidia-smi` still wins on NVIDIA; otherwise the present display
+  devices under `Enum\PCI` are read through each device's `Driver` pointer (the
+  PCI instance itself rarely carries `DriverVersion`), with the display-class
+  name scan as the fallback. Present-only means a removed card's stale driver
+  can no longer answer, and only if both lookups miss does the header say
+  `Driver --`. NVIDIA keeps its familiar `nvidia-smi` form (`621.40`).
+- The app no longer stops while an LLM is loading. Some GGUFs store metadata we
+  assumed was scalar as *arrays* - Inkling-2-Mini keeps
+  `attention.head_count` per layer - which raised inside the sampler's KV maths
+  (`embedding // heads` on a list) and killed collection. `_scalar_int()` now
+  normalises those fields, one unreadable process is skipped and logged instead
+  of stopping the worker, and a sampler failure writes its traceback to
+  `gpu-observe.log` (the packaged build has no console to print to).
+- Quantisation comes from the dominant tensor type by *element count*, so MoE
+  checkpoints no longer report `F32` for a `Q4_K` file.
+- LM Studio's `--fit-ctx` is read as the running context, so a model whose
+  trained context is 1M no longer produces a 96 GB KV-pool estimate.
+- LLM Insights: with auto-fit servers (which pass no `-ngl`) the CPU-layer split
+  is estimated from VRAM residency and labelled `≈… (estimated from VRAM)`
+  rather than staying blank.
+- Silent deaths are a thing of the past: Qt warnings/criticals and uncaught
+  thread exceptions are appended to `gpu-observe.log`, an `LLM view:` line
+  records which model servers the Model tab picked up, and the start line
+  carries the executable's build time so two builds can be told apart.
+- The Model-tab picker could render a stale server when several appeared at
+  once: `setCurrentIndex()` was called with signals unblocked while
+  `_llm_procs` still held the previous list.
+- The Info tab no longer needs scrolling. Cards broadcast anything from four to
+  a dozen values, and the old fixed 2x6 grid pushed the last rows below the
+  fold. Charts now re-flow into 1-5 columns based on the window size (rows never
+  shorter than 104 px, cells aimed at a 2:1 aspect), so every chart stays on
+  screen when you resize - including at the 980x640 minimum window size.
+- Chart headers no longer paint over each other in narrow columns: the legend
+  moves to a second line when it doesn't fit beside the title, and drops to
+  values only when even that is too wide.
+- The driver version and sensor-source label no longer flash: an inventory
+  refresh used to drop the `nvidia-smi` index for one tick, and a failed
+  `nvidia-smi` call blanked the cached values.
+- High refresh rates no longer make the UI stutter: the process table updates
+  cells in place instead of rebuilding every row, and unchanged labels/bars are
+  no longer repainted on every tick.
+- GGUF header parsing no longer desynchronises on large metadata arrays
+  (tokenizer vocabularies and merge tables have 100k+ entries). Previously the
+  whole parse was abandoned, leaving the Model tab with dashes for
+  architecture, quantisation, parameters, layers and KV size.
+- GGUF headers are now memoised per file (path + mtime + size), so the live
+  poller no longer re-reads a multi-GB model header every few seconds.
+- KV-cache size estimates honour `--cache-type-k/-v` (for example `q8_0`)
+  instead of always assuming an fp16 cache.
+- The Model tab notes when a GGUF header cannot be read, instead of silently
+  showing only the file name and size.
+
+### Removed
+- `gputaskman` as a Python dependency — its collectors were replaced by native APIs.
+- The LibreHardwareMonitor GUI application (no longer needed; only the library is used).
+
+## [0.2.0] - 2026-11-29
+
+### Added
+- **LLM Insights tab**: KV-cache occupancy, token throughput (decode/prefill), slot utilization,
+  prefix cache hit rate, per-layer weight/KV footprint estimate.
+- **Model tab**: GGUF model metadata — architecture, quantisation, parameters, layers, heads,
+  context size, KV bytes-per-token, server port and runtime flags.
+- **Processes tab**: Per-process VRAM breakdown (dedicated + shared), kind detection (LLM/game/browser/app).
+- **Info tab**: Rolling charts for every sensor value the GPU broadcasts — temperature (GPU/hot spot/memory),
+  utilisation, clocks, power, voltage, fan, PCIe RX/TX.
+- Multi-GPU "combined" view: one chart series per card, merged process list, server-wide LLM view.
+- CLI flags: `--gpu N` (isolate one adapter), `--once --out file.json` (debug snapshot),
+  `--shot PATH --tab N` (save a screenshot of the UI).
+- Portable build support via PyInstaller (`dist/GPU-Observe.exe`) — runs without Python installed.
+
+### Changed
+- Default polling interval: **0.5 s** (configurable 0.1–5 s via `--interval`).
+- Sensor sampling floor: **100 ms** (the helper never goes below this, even if the UI requests faster).
+- Combined-by-default multi-GPU mode; SLI/NVLink cards are grouped by normalised model name.
+
+### Fixed
+- Shutdown ordering: worker thread stops *before* the sensor helper to prevent zombie processes.
+- Performance counter categories are English-only — on localised Windows, the Processes table may stay empty.
+  (A workaround would be `PdhAddEnglishCounter` via P/Invoke.)
+- Not all cards broadcast every sensor; missing values now render as `--` instead of crashing.
+
+## [0.1.0] - 2026-XX-XX
+
+### Added
+- Basic GPU monitoring: temperature, utilisation, clocks, power, fan.
+- NVIDIA-only via `nvidia-smi`; AMD/Intel support added in 0.2.0.
+- Single-file portable EXE build.

@@ -1,0 +1,4 @@
+# GPU-Observe - source-run requirements (64-bit Python 3.13)
+# (the portable build in GPU-Observe/ needs none of this)
+PyQt6>=6.6
+psutil>=5.9
