@@ -553,6 +553,9 @@ def check_git_state(g: Gate) -> None:
             g.check(f"in sync with {upstream} (not behind)", behind == 0,
                     f"{behind} commit(s) behind - pull before pushing",
                     detail=f"{ahead} to push" if ahead else "up to date")
+            if ahead:
+                g.warn(f"{ahead} commit(s) are local only",
+                       "nothing is published until the user says push")
     else:
         g.warn("no upstream branch", "git push -u origin main")
 

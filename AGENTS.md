@@ -24,7 +24,9 @@ LibreHardwareMonitor assembly is PE32+.
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
-  `GPU_OBSERVE_PUSH_APPROVED=1`; local commits are always fine
+  `GPU_OBSERVE_PUSH_APPROVED=1`; local commits are always fine.
+  "Build locally", "squash the history", "fix that" and "commit it" are NOT
+  permission to push. Only an explicit "push"/"upload"/"release" is.
 * Smoke-testing an older build: `GPU_OBSERVE_NO_UPDATE=1` stops it updating itself
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
@@ -503,7 +505,20 @@ untested code guarding tested code.
 
 ## Known gaps / natural next steps
 
-* vLLM publishes Prometheus `/metrics`; only llama.cpp `/slots` is parsed today.
+* **Only llama.cpp-family servers expose live model data.** `/slots` is the only
+  live source, so LM Studio, `llama-server`, `llama-swap` and `llamafile` fill
+  LLM Insights completely; Ollama / KoboldCpp / TGI / vLLM are recognised by
+  name (`LLM_EXE_HINTS`) and get the GGUF/VRAM estimate at best (vLLM serves
+  safetensors, so it is process-level only).
+* **The server-port fallback is dead code.** `proc.get("ports")` is read in
+  three places (`_update_llm`, the process tooltip, the model panel) but the
+  worker never fills the key, so a server that does not pass `--port` (Ollama's
+  runner, for one) is never probed. Populate it from
+  `psutil.Process(pid).net_connections()` (and cache it with the process row).
+* Other families use other flag names: KoboldCpp (`--contextsize`,
+  `--gpulayers`), TGI (`--model-id`, `--max-total-tokens`), vLLM
+  (`--max-model-len` is handled). `llm_process_info` only knows the llama.cpp
+  spellings today.
 * Per-process engine attribution: the Processes table has per-process GPU %, the
   Compute activity chart is adapter-wide.
 * The chosen view is not persisted — only the interval is.
