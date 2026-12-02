@@ -68,20 +68,21 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) and `6e961e5` (rebuilt helper). `git log --oneline
-  origin/main..HEAD` shows exactly those two; `preflight` reports "2 commits are
-  local only". The user asked for a local build - do not push without an
+  single-instance guard), `6e961e5` (rebuilt helper), `0408e03` (docs catch-up),
+  `74162f7` (generic memory-map legend) and the helper rebuild that followed.
+  `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
+  local only. The user asked for a local build - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.7` (build 7)** from
-  `55b44be` + `6e961e5`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.7-Setup.exe` both report 1.1.7. `.build-number` is 7,
-  so the next local build is 8. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.8` (build 8)** from
+  `74162f7`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.8-Setup.exe` both report 1.1.8. `.build-number` is 8,
+  so the next local build is 9. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
-* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 94/8/28 process rows
-  on the last `--once`, 16 sensors, all three tabs render from the built EXE;
-  the single-instance mutex and kill-on-close helper job were tested; `preflight
-  --artifacts` 60 passed (144 tests).
+* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 133 process rows on
+  the last `--once` (a 27B Q4 in 8 GB, so the extreme-spill case), all three
+  tabs render from the built EXE; the single-instance mutex and kill-on-close
+  helper job were tested; `preflight --artifacts` 59 passed (145 tests).
 * **Open threads:** no code signing (SmartScreen on first run), AMD still not
   validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
   (positional model id) is unparsed, the chosen GPU view is not persisted,
