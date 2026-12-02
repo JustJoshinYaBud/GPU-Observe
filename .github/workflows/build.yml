@@ -48,6 +48,10 @@ jobs:
       - name: Run tests
         run: python -m pytest tests -q
 
+      - name: Bake the repository slug (auto-update target)
+        shell: bash
+        run: printf 'GITHUB_REPO = "%s"\n' "${{ github.repository }}" > _build_info.py
+
       - name: Build the portable EXE
         shell: cmd
         run: tools\build-app.bat

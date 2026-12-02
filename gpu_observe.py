@@ -62,10 +62,14 @@ except ImportError as exc:  # pragma: no cover - dependency hint
 APP_NAME = "GPU-Observe"
 APP_VERSION = "1.0.0"
 
-# Auto-update source. The release workflow (.github/workflows/build.yml) attaches
-# GPU-Observe.exe to every ``v*`` tag, so the updater only needs this slug; set
-# GPU_OBSERVE_REPO to point a fork or a rename somewhere else.
-GITHUB_REPO = os.environ.get("GPU_OBSERVE_REPO", "zambo/gpu-observe")
+# Auto-update source. CI rewrites _build_info.py with the real ``owner/name``
+# before building, so a released EXE always checks its own repository; local
+# builds use the default there. GPU_OBSERVE_REPO overrides at run time.
+try:
+    from _build_info import GITHUB_REPO as _BUILT_REPO
+except Exception:                      # pragma: no cover - file is in the repo
+    _BUILT_REPO = "zambo/gpu-observe"
+GITHUB_REPO = os.environ.get("GPU_OBSERVE_REPO") or _BUILT_REPO
 UPDATE_ASSET = "GPU-Observe.exe"
 UPDATE_API = "https://api.github.com/repos/{repo}/releases/latest"
 
@@ -4934,6 +4938,7 @@ class UpdateCheck(QThread):
     nothing = pyqtSignal(str)
 
     def run(self) -> None:  # noqa: D401
+        log_event(f"update: checking {GITHUB_REPO}")
         try:
             release = fetch_latest_release()
         except Exception as exc:

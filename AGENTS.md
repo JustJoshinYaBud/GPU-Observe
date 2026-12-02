@@ -359,12 +359,16 @@ DATA {"time":ms,
 
 * **Auto-update** (`UpdateCheck` / `UpdateDownload` / `install_update`) checks
   `api.github.com/repos/<GITHUB_REPO>/releases/latest` once, 5 s after start, in
-  frozen builds only. A newer tag prompts; the EXE is streamed to
-  `%TEMP%\GPU-Observe-update.exe`, then a detached `gpu-observe-update.ps1`
-  waits for our PID, copies over `sys.executable`, relaunches and deletes
-  itself. Every step logs `update: …`. `--shot` runs set `window.headless`.
-  `GITHUB_REPO` defaults to `zambo/gpu-observe`; override with the
-  `GPU_OBSERVE_REPO` env var. Source runs skip the check (nothing to replace).
+  frozen builds only. A newer tag shows a Yes / No / *Skip this version* prompt
+  (the skip is stored as `skip_update` in the ini), then a modal
+  `QProgressDialog` streams the EXE to `%TEMP%\GPU-Observe-update.exe` with a
+  working Cancel, then a detached `gpu-observe-update.ps1` waits for our PID,
+  copies over `sys.executable`, relaunches and deletes itself. Every step logs
+  `update: …`, including the repository slug. `--shot` runs set
+  `window.headless`. **`GITHUB_REPO` comes from `_build_info.py`, which CI
+  rewrites with the real `github.repository` before building**, so forks and
+  renames self-target; local builds keep the committed default and
+  `GPU_OBSERVE_REPO` overrides at run time. Source runs skip the check.
 * **Installer (EXE, Inno Setup)** `install/gpu-observe.iss`, built by
   `tools\build-installer.bat` → `dist\GPU-Observe-<version>-Setup.exe`.
   Per-user by default (`PrivilegesRequired=lowest`,

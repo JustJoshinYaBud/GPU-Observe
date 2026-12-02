@@ -149,8 +149,15 @@ GET api.github.com/repos/<GITHUB_REPO>/releases/latest
           relaunches it and deletes itself
 ```
 
-`GITHUB_REPO` defaults to `zambo/gpu-observe` and can be overridden with the
-`GPU_OBSERVE_REPO` environment variable (useful for forks). Every step is
+`GITHUB_REPO` is baked in at build time: CI writes `_build_info.py` from
+`${{ github.repository }}` before PyInstaller runs, so a released EXE always
+checks the repository it came from (forks included). Local builds use the
+default in the committed `_build_info.py`, and `GPU_OBSERVE_REPO` overrides at
+run time.
+
+The prompt offers **Yes / No / Skip this version** (`skip_update` is stored in
+the ini and only suppresses that tag). Downloads run in a modal
+`QProgressDialog` with a Cancel button that aborts mid-stream. Every step is
 written to `gpu-observe.log` (`update: …`), so a failed check is diagnosable
 without a debugger. Network failures are silent unless the user asked for the
 check.
