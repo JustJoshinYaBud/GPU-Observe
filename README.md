@@ -1,128 +1,106 @@
-# GPU-Observe
+# GPU Observe
 
-Live observability for one or more GPUs on Windows: **every value the cards
-broadcast** as a rolling chart, per-process VRAM (dedicated **and** shared),
-PCIe traffic, and a view *inside* a running LLM — KV-cache occupancy, token
-throughput, GGUF metadata, weights/KV footprint.
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
+![Version](https://img.shields.io/badge/version-1.0.0-2f8fe0)
+![Licence](https://img.shields.io/badge/licence-GPL--3.0--or--later-3da639)
+
+A Windows app that shows **everything your GPU is doing** — every sensor the
+card broadcasts, where the VRAM actually went, and what a running LLM is doing
+inside it. One portable EXE, no installer required, no administrator rights, no
+kernel driver, no telemetry.
 
 ![Info tab](docs/info-tab.png)
 
-**Status:** 1.0.0 · Windows 10 1903+ / 11 · NVIDIA tested · AMD implemented via
-the same code paths but not yet exercised on retail Radeon hardware · not
-affiliated with TechPowerUp (GPU-Z), LibreHardwareMonitor or LM Studio.
+It is built for the questions Task Manager can't answer: *which process is
+holding my VRAM — and is it spilling into system RAM?* and *why is my model so
+slow — how much of it is on the CPU?*
+
+## Screens
+
+**VRAM Insights** — a memory map of the biggest VRAM user against everything
+else, plus every process on the card.
+
+![VRAM Insights](docs/vram-insights.png)
+
+**LLM Insights** — live KV-cache occupancy and throughput from the model
+server, the model's memory map, and its GGUF details.
+
+![LLM Insights](docs/llm-insights.png)
+
+## Highlights
+
+- **Every sensor, charted.** Utilisation, VRAM, GPU / hot-spot / memory-junction
+  temperatures, engine loads, CUDA or compute-queue activity, clocks, board
+  power, voltage, fan, PCIe throughput. Values your card doesn't expose simply
+  have no chart.
+- **Per-process VRAM, including system-backed memory.** Dedicated and shared
+  bytes per process, and a VRAM chart that turns red with a warning when
+  anything starts paging out of the card.
+- **A memory map, not a number.** Two capacity-scaled bars — the card and system
+  RAM — show what the model (or the biggest game) occupies, what is spilled, and
+  what everything else is using. Works with or without a model loaded.
+- **Inside the LLM.** KV-cache occupancy, tokens cached, prompt/decode tok/s,
+  slots and prefix-cache hits from llama.cpp's `/slots`; GGUF metadata
+  (architecture, quantisation, layers, context, KV per token); per-layer
+  placement with CPU-resident layers and spills called out.
+- **Multi-GPU that behaves.** Opens on the primary discrete card on any mix of
+  integrated and discrete graphics (Intel UHD + NVIDIA, AMD APU + Radeon,
+  Core Ultra Arc, …). *All GPUs* merges everything into one set of charts;
+  identical cards (SLI/NVLink) collapse into one series.
+- **Quiet by design.** The sensor helper is a child process with no window, no
+  tray icon, no elevation and no driver; it exits with the app.
 
 ## Install
 
-**Setup EXE (recommended).** Download `GPU-Observe-<version>-Setup.exe` from
-the latest release and run it. It installs per-user by default (no admin) to
-`%LOCALAPPDATA%\Programs\GPU-Observe`, adds a Start Menu shortcut (Desktop
-optional), and registers a normal uninstaller in *Apps & features*.
-Administrators can choose an all-users install in the wizard.
+**Setup EXE (recommended).** Download `GPU-Observe-<version>-Setup.exe` from the
+latest release and run it. Per-user by default (no admin) into
+`%LOCALAPPDATA%\Programs\GPU-Observe`, with a Start Menu shortcut, optional
+Desktop shortcut, and a normal uninstaller in *Apps & features*. Administrators
+can choose an all-users install in the wizard.
 
-Build it yourself with `tools\build-installer.bat` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php);
-CI installs it automatically).
+**Portable.** Download `GPU-Observe.exe` and run it — Python, Qt, psutil and the
+sensor helper are embedded. Copy it anywhere; settings live in
+`gpu-observe.ini` next to it.
 
-**Portable.** Grab `GPU-Observe.exe` from the latest release and run it.
-Nothing to install — Python, Qt, psutil and the sensor helper are embedded in
-the EXE; copy it anywhere. Settings live in `gpu-observe.ini` next to it.
-
-**Script installer (no EXE).** For a per-user install without downloading the
-Setup EXE:
+**Script installer (no EXE).**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install\install.ps1
 ```
 
-It uses `GPU-Observe.exe` if it sits next to the script, otherwise downloads the
-latest release. Same result as the Setup EXE: shortcuts plus an *Apps & features*
-entry. `-NoDesktopShortcut`, `-InstallDir` and `-Repo` are available.
+Uses a local `GPU-Observe.exe` when present, otherwise downloads the latest
+release. `-NoDesktopShortcut`, `-InstallDir` and `-Repo` are available.
 
-**From source:**
+**Requirements:** Windows 10 (1903+) or Windows 11, 64-bit. The EXE needs
+nothing else installed. No code signing, so SmartScreen may ask for
+*More info → Run anyway* on first launch.
+
+**From source** (64-bit Python 3.13):
 
 ```bat
 pip install -r requirements.txt
 Run GPU-Observe.bat
 ```
 
-Needs 64-bit Python 3.13 (Qt 6 no longer supports 32-bit Windows builds).
-
 ## Updates
 
 The installed build checks GitHub Releases about five seconds after launch and,
-if a newer `v*` release exists, offers to download and restart into it. The
-version chip in the header (`v1.0.0`) runs the same check on demand. Forks can
-set `GPU_OBSERVE_REPO=owner/name` to point at their own releases. Every step is
-logged as `update: …` in `gpu-observe.log`.
+if a newer `v*` release exists, offers **Yes / No / Skip this version**; the
+download runs in a progress dialog with a Cancel button, then the app swaps the
+EXE and restarts itself. The version chip in the header (`v1.0.0`) runs the
+same check on demand. Override the target with `GPU_OBSERVE_REPO=owner/name`.
+Every step is logged as `update: …` in `gpu-observe.log`.
 
-## Documentation
-
-- [ARCHITECTURE.md](ARCHITECTURE.md) — how the pieces fit: threads, payload,
-tabs, build, release and update flow
-- [AGENTS.md](AGENTS.md) — working rules, invariants and the trap list
-- [TESTING.md](TESTING.md) — the manual checklist for a build
-- [CHANGELOG.md](CHANGELOG.md) — what changed per version
-
-## Build
-
-```bat
-tools\build-helper.bat    :: compiles helper\sensor_host.cs (needs Windows' csc)
-tools\build-app.bat       :: PyInstaller one-file EXE (helper + licences embedded)
-```
-
-The app is shipped as **x64 only**: the helper is compiled with
-`/platform:x64` (LibreHardwareMonitorLib is a 64-bit assembly) and the UI runs on
-64-bit Python + **PyQt6/Qt 6**. `build-app.bat` needs a 64-bit Python 3.13 with
-PyQt6, `psutil` and `PyInstaller`, and refuses to build with a 32-bit
-interpreter. It uses `py -3.13` by default; point it elsewhere with
-`set PYTHON=C:\Python313\python.exe`.
-
-```bat
-pip install PyQt6 psutil pyinstaller pytest pyflakes
-```
-
-Both scripts are idempotent. Close any running GPU-Observe.exe / sensor-host.exe
-first — Windows locks the binaries.
-
-Tests (no GPU needed — use the same 64-bit interpreter that can import PyQt6):
-
-```bat
-py -3.13 -m pytest tests -q
-```
-
-## Testing a build
-
-What to exercise and what to send back is in [TESTING.md](TESTING.md). Short
-version: run the EXE, and if anything looks wrong attach the `gpu-observe.log`
-that sits next to it — it names the build, the model servers it saw and any
-warning or crash.
-
-## What it shows
+## What the tabs show
 
 | Tab | Contents |
 |---|---|
-| **Info** | One rolling chart per broadcast value — utilisation, VRAM, temperatures (GPU / hot spot / memory junction), engine loads, compute activity (CUDA / compute queue, plus DMA copy), clocks, board power, voltage, fan, system memory, PCIe RX/TX. Values the card doesn't report have no chart, and the grid re-flows to fit the window, so nothing needs scrolling |
-| **VRAM Insights** | Where the VRAM went: a live memory map (the biggest VRAM user against every other process, VRAM bar above a system-RAM bar) and every process on the GPU — click a row for details, double-click an LLM row for its model |
-| **LLM Insights** | KV-cache occupancy, tokens cached, gen/prefill tok/s, slots, prefix-cache hit rate, the model's memory map (weights / KV in VRAM / KV in system RAM against the card and against total RAM), and the loaded model's details at the bottom: architecture, quantisation, params, layers, context, KV bytes per token |
+| **Info** | One rolling chart per broadcast value: utilisation, VRAM (+ system-backed memory and the spill warning), temperatures, engine loads, compute activity, clocks, board power, voltage, fan, system memory, PCIe RX/TX. Hover for a crosshair with exact numbers. |
+| **VRAM Insights** | The always-on memory map and every process on the GPU: dedicated VRAM, shared memory, GPU %, and the model attached to an LLM process. Click a row for details; double-click an LLM row to open its model. |
+| **LLM Insights** | KV-cache occupancy, tokens cached, prompt/decode throughput, slots, prefix-cache hit rate, the model's memory map (weights / KV in VRAM / KV in system RAM against the card and against total RAM), and the model's GGUF details. |
 
-![LLM Insights: KV-cache occupancy and the VRAM / system-RAM memory map](docs/llm-insights.png)
-
-The header badge and the GPU-load readout wear the card maker's colour (green
-NVIDIA, red AMD, blue Intel; neutral for "All GPUs").
-
-`Alt+1…4` switches tabs; hover any chart for a crosshair with the exact value.
-Polling: **0.5 s by default**, 0.1–5 s selectable; your choice is remembered
-for the next launch.
-
-## Multiple GPUs
-
-All adapters are sampled at once. On any mix of integrated and discrete
-graphics — Intel UHD + NVIDIA, an AMD APU + a Radeon RX, Intel Arc graphics +
-anything — the app opens on the **primary discrete card** (the one with the most
-dedicated VRAM). *All GPUs* in the header dropdown merges everything into one
-set of charts (one series per card), one process list and one server-wide LLM
-view, while picking a single card gives its rich sensor breakdown. Identical
-cards (SLI / NVLink) are grouped into one entry and one series. `--gpu N` starts
-on a single adapter.
+`Alt+1…3` switches tabs. Polling is **0.5 s by default** (0.1–5 s selectable) and
+the choice is remembered between launches.
 
 ## Where the numbers come from
 
@@ -130,29 +108,71 @@ on a single adapter.
 |---|---|
 | Device sensors (temps, clocks, loads, power, voltage, fan, engine loads, PCIe throughput) | `helper/sensor-host.exe` → LibreHardwareMonitorLib → NVAPI / ADL / IGCL |
 | Adapters, VRAM totals, per-process dedicated + shared VRAM, GPU % | `helper/sensor-host.exe` → DXGI + Windows GPU performance counters |
-| CUDA / compute-queue and copy-engine activity | `helper/sensor-host.exe` → Windows GPU Engine counters (`D3D Compute_*`, `D3D Cuda`, `D3D Copy`) — the same per-engine graph Task Manager draws, so it works for NVIDIA, AMD and Intel |
-| Driver | `nvidia-smi` on NVIDIA; the Windows display-class registry on AMD/Intel |
-| Power limit, PCIe link, PCIe RX/TX | `nvidia-smi` / `nvidia-smi dmon` (NVIDIA only — the PCIe byte chart hides elsewhere) |
+| CUDA / compute-queue and copy-engine activity | Windows GPU Engine counters (`D3D Compute_*`, `D3D Cuda`, `D3D Copy`) — the same per-engine data Task Manager draws, for NVIDIA, AMD and Intel |
+| Driver version | `nvidia-smi` on NVIDIA; the display-class registry on AMD/Intel |
+| Power limit, PCIe link, PCIe byte counters | `nvidia-smi` / `nvidia-smi dmon` (NVIDIA only; those charts hide elsewhere) |
 | RAM / CPU | psutil |
 | KV cache, tok/s, slots | llama.cpp `/slots` |
-| Model metadata | GGUF header parsed in-process |
+| Model metadata | the GGUF header, parsed in-process (tensor data is never read) |
 
-The helper is silent: no window, no tray icon, no administrator rights, no
-kernel driver — and it exits with the app.
+The LLM data is **vendor-neutral**: command line + GGUF header + Windows
+counters + `/slots`, so an AMD card running a ROCm/Vulkan llama-server fills the
+same panels as an NVIDIA one.
+
+## Privacy
+
+No telemetry, no accounts, no analytics. The only network traffic is the release
+check (one unauthenticated GitHub API call, unless you ask for it), the model
+server's local `/slots` endpoint, and the download itself when you accept an
+update. Everything runs locally.
+
+## Building from source
+
+```bat
+tools\build-helper.bat     :: C# helper -> helper\sensor-host.exe
+tools\build-app.bat        :: PyInstaller one-file -> dist\GPU-Observe.exe
+tools\build-installer.bat  :: Inno Setup -> dist\GPU-Observe-<version>-Setup.exe
+```
+
+x64 only, deliberately: Qt 6 has no 32-bit Windows builds and
+LibreHardwareMonitorLib is a 64-bit assembly, so `build-app.bat` refuses a
+32-bit interpreter. Dependencies: PyQt6, psutil, PyInstaller (and Inno Setup 6
+for the installer).
+
+```bat
+pip install PyQt6 psutil pyinstaller pytest pyflakes
+py -3.13 -m pytest tests -q
+```
+
+Close any running `GPU-Observe.exe` / `sensor-host.exe` first — Windows locks
+the binaries.
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — threads, payload, tabs, build, release and
+  update flow
+- [AGENTS.md](AGENTS.md) — working rules, invariants and the trap list
+- [TESTING.md](TESTING.md) — the manual checklist for a build
+- [CHANGELOG.md](CHANGELOG.md) — what changed per version
+- [CREDITS.md](CREDITS.md) — bundling and attribution
+
+## Known limits
+
+- GPU sensors only — motherboard/CPU sensors need a kernel driver, which this
+  project deliberately avoids.
+- Windows performance-counter *categories* are English-only, so on a non-English
+  Windows the process list can stay empty (device sensors are unaffected).
+- vLLM's Prometheus metrics are not parsed; only llama.cpp `/slots`.
+- The memory map's capacity line is exact, but the split it implies is a
+  schematic: the driver pages some of the spill without itemising it, so the red
+  slice can differ slightly from the measured "backed by system RAM" figure in
+  the caption.
+- AMD support shares the same code paths as NVIDIA but has not yet been exercised
+  on retail Radeon hardware; the log line `vendor tools: …` records what was
+  found.
 
 ## Licence & credits
 
 GPL-3.0-or-later — see [LICENSE](LICENSE). Bundled components and the projects
-this owes its ideas to are listed in [CREDITS.md](CREDITS.md).
-
-## Known limits
-
-* GPU sensors only — motherboard/CPU sensors would need a kernel driver, which
-  this project deliberately avoids.
-* The Windows performance-counter *categories* are English-only, so on a
-  non-English Windows the Processes table can stay empty (sensors unaffected).
-* vLLM's Prometheus metrics are not parsed (llama.cpp `/slots` is).
-* The memory map's capacity line is exact, but the split it implies is a
-  schematic: the driver pages some of the spill without itemising it, so the
-  red slice can differ from the measured "backed by system RAM" figure in the
-  caption.
+this owes its ideas to are listed in [CREDITS.md](CREDITS.md). Not affiliated
+with TechPowerUp (GPU-Z), LibreHardwareMonitor, LM Studio or any GPU vendor.
