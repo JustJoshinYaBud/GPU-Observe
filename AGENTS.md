@@ -39,6 +39,7 @@ checklist to hand to whoever tests a build.
 | `install/install.ps1` | script installer (no EXE): latest release or local EXE, shortcuts, HKCU uninstall entry, uninstaller beside the app |
 | `tools/build-installer.bat` | runs ISCC with the version read from `tools/version.py` |
 | `tools/version.py` | prints `APP_VERSION` for the build scripts |
+| `tools/publish.ps1` | adds `origin`, pushes `main` + tags, prints the Actions/releases URLs |
 | `assets/gpu-observe.svg` | icon source (editable vector) |
 | `assets/gpu-observe.ico` | multi-size icon (16–256 px) used by PyInstaller, Inno Setup and source runs |
 | `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
@@ -388,8 +389,14 @@ DATA {"time":ms,
   edit that line (or pass `-Repo owner/name`) — the Setup EXE has no such
   limitation because its updater slug is baked at build time.
 * **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
-  `GPU-Observe-<version>-Setup.exe`, `install/install.ps1`, `LICENSE`. Bump
-  `APP_VERSION`, `version_info.txt` and CHANGELOG before tagging.
+  `GPU-Observe-<version>-Setup.exe`, `install/install.ps1`, `LICENSE`. The
+  release body is the matching `## [<version>]` section of CHANGELOG.md
+  (extracted by a workflow step into `release-notes.md`), and the title is
+  `GPU Observe <tag>`. Bump `APP_VERSION`, `version_info.txt` and CHANGELOG
+  before tagging.
+* **Publishing** is `tools/publish.ps1 -Repo owner/GPU-Observe` after creating
+  the empty repo: it adds `origin`, pushes `main` and the tags. The first push
+  is where Git Credential Manager asks for the GitHub sign-in.
 * **.gitignore policy:** `build/`, `dist/`, `*.spec`, caches, runtime state
   (`gpu-observe.ini`, `gpu-observe.log`, `_*.png`) and **`context.md`** are
   never published. `docs/*.png` are part of the repo.

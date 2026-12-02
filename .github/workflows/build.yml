@@ -154,13 +154,28 @@ jobs:
           name: gpu-observe-setup
           path: dist
 
+      - name: Extract this version's CHANGELOG section
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          match = re.search(pattern, text, re.M | re.S)
+          body = match.group(1).strip() if match else f"Release {tag}"
+          pathlib.Path("release-notes.md").write_text(body + "\n", encoding="utf-8")
+          print(f"release notes: {len(body)} chars")
+          PY
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
+          name: GPU Observe ${{ github.ref_name }}
+          body_path: release-notes.md
           files: |
             dist/GPU-Observe.exe
             dist/GPU-Observe-*-Setup.exe
             install/install.ps1
             LICENSE
-          generate_release_notes: true
           fail_on_unmatched_files: true
