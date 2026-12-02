@@ -527,6 +527,19 @@ def test_version_ordering_for_the_updater():
     assert gpu_observe.is_newer("0.1.9", "0.2.0") is False
 
 
+def test_download_asset_honours_cancellation(tmp_path):
+    big = tmp_path / "big.exe"
+    big.write_bytes(b"\0" * (6 * 1024 * 1024))
+    target = tmp_path / "out.exe"
+    try:
+        gpu_observe.download_asset(big.as_uri(), str(target),
+                                   cancelled=lambda: True)
+    except gpu_observe.UpdateCancelled:
+        pass
+    else:
+        raise AssertionError("cancellation must abort the download")
+
+
 def test_download_asset_refuses_a_tiny_payload(tmp_path):
     big = tmp_path / "big.exe"
     big.write_bytes(b"\0" * (6 * 1024 * 1024))

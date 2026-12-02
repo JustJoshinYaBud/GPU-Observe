@@ -47,7 +47,8 @@ try:
                              QBrush, QShortcut)
     from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
                                  QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-                                 QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea,
+                                 QLabel, QMainWindow, QMessageBox, QProgressDialog,
+                                 QPushButton, QScrollArea,
                                  QSizePolicy, QStatusBar, QTabWidget, QTableWidget,
                                  QTableWidgetItem, QVBoxLayout, QWidget,
                                  QSplitter)
@@ -59,7 +60,7 @@ except ImportError as exc:  # pragma: no cover - dependency hint
     )
 
 APP_NAME = "GPU-Observe"
-APP_VERSION = "0.2.0"
+APP_VERSION = "1.0.0"
 
 # Auto-update source. The release workflow (.github/workflows/build.yml) attaches
 # GPU-Observe.exe to every ``v*`` tag, so the updater only needs this slug; set
@@ -140,6 +141,23 @@ def save_interval(value: float) -> None:
     try:
         store = settings_store()
         store.setValue("interval", float(value))
+        store.sync()
+    except Exception:
+        pass
+
+
+def load_skipped_update() -> str:
+    """Release tag the user asked not to be reminded about."""
+    try:
+        return str(settings_store().value("skip_update") or "")
+    except Exception:
+        return ""
+
+
+def save_skipped_update(tag: str) -> None:
+    try:
+        store = settings_store()
+        store.setValue("skip_update", str(tag))
         store.sync()
     except Exception:
         pass
@@ -3764,6 +3782,8 @@ class MainWindow(QMainWindow):
 
     def _offer_update(self, release: dict) -> None:
         tag = str(release.get("tag_name") or "a new version")
+        if tag == load_skipped_update() and not getattr(self, "_update_manual", False):
+            return
         asset = pick_update_asset(release)
         if asset is None:
             QMessageBox.information(
@@ -3771,26 +3791,73 @@ class MainWindow(QMainWindow):
                 f"{tag} is available, but that release has no {UPDATE_ASSET} "
                 "asset. See the release page on GitHub.")
             return
-        if QMessageBox.question(
-                self, "Update available",
-                f"GPU Observe {tag} is available (you have {APP_VERSION}).\n\n"
-                "Download it now? The app will restart when the download "
-                "finishes.") != QMessageBox.StandardButton.Yes:
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"GPU Observe {tag} is available (you have {APP_VERSION}).")
+        box.setInformativeText("Download it now? The app restarts when the "
+                               "download finishes.")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes
+                               | QMessageBox.StandardButton.No)
+        skip = box.addButton("Skip this version", QMessageBox.ButtonRole.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is skip:
+            save_skipped_update(tag)
+            log_event(f"update: {tag} skipped until a newer release")
             return
+        if box.clickedButton() is not box.button(QMessageBox.StandardButton.Yes):
+            return
+        self._start_download(tag, asset)
+
+    def _start_download(self, tag: str, asset: dict) -> None:
+        self._update_dialog = QProgressDialog(
+            f"Downloading GPU Observe {tag}…", "Cancel", 0, 100, self)
+        self._update_dialog.setWindowTitle("Update")
+        self._update_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._update_dialog.setMinimumDuration(0)
+        self._update_dialog.setAutoClose(False)
+        self._update_dialog.setAutoReset(False)
+        self._update_dialog.setValue(0)
+        self._update_dialog.canceled.connect(self._cancel_download)
+        self._update_dialog.show()
+
         self._update_download = UpdateDownload(asset.get("browser_download_url"), self)
         self._update_download.progress.connect(self._update_progress)
         self._update_download.done.connect(self._apply_update)
         self._update_download.failed.connect(self._update_failed)
+        self._update_download.cancelled.connect(self._download_cancelled)
         self._update_download.start()
 
+    def _close_update_dialog(self) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        if dialog is not None:
+            dialog.close()
+            self._update_dialog = None
+
     def _update_progress(self, percent: int) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        if dialog is not None:
+            dialog.setValue(int(percent))
         set_label_text(self.status_left, f"Downloading update… {percent}%")
 
+    def _cancel_download(self) -> None:
+        download = getattr(self, "_update_download", None)
+        if download is not None and download.isRunning():
+            download.cancel()
+        self._close_update_dialog()
+
+    def _download_cancelled(self) -> None:
+        self._close_update_dialog()
+        set_label_text(self.status_left, "Update cancelled")
+
     def _update_failed(self, message: str) -> None:
+        self._close_update_dialog()
         QMessageBox.warning(self, "Update failed",
                             "Could not download the update:\n" + message)
 
     def _apply_update(self, path: str) -> None:
+        self._close_update_dialog()
         if not install_update(path):
             QMessageBox.information(self, "Update downloaded",
                                     "The new build is at:\n" + path)
@@ -4678,6 +4745,10 @@ class MainWindow(QMainWindow):
         """Stop threads *and* the sensor helper: the collector's teardown can
         take seconds, so the helper is stopped directly, not via the worker."""
         log_event("window closing")
+        download = getattr(self, "_update_download", None)
+        if download is not None and download.isRunning():
+            download.cancel()
+            download.wait(3000)
         try:
             self.worker.stop()
             self.worker.stop_helper()
@@ -4825,8 +4896,17 @@ def fetch_latest_release(repo: str = GITHUB_REPO, timeout: float = 6.0) -> dict:
         return json.loads(response.read().decode("utf-8", "replace"))
 
 
-def download_asset(url: str, target: str, progress=None, timeout: float = 30.0) -> None:
-    """Stream a release asset to *target*; refuses anything that is not the app."""
+class UpdateCancelled(Exception):
+    """Raised when the user cancels a download."""
+
+
+def download_asset(url: str, target: str, progress=None, timeout: float = 30.0,
+                   cancelled=None) -> None:
+    """Stream a release asset to *target*; refuses anything that is not the app.
+
+    ``cancelled`` is polled between chunks so the progress dialog's Cancel
+    button can stop a slow download instead of waiting it out.
+    """
     request = urllib.request.Request(
         url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -4834,6 +4914,8 @@ def download_asset(url: str, target: str, progress=None, timeout: float = 30.0) 
         done = 0
         with open(target, "wb") as handle:
             while True:
+                if cancelled is not None and cancelled():
+                    raise UpdateCancelled()
                 chunk = response.read(256 * 1024)
                 if not chunk:
                     break
@@ -4873,15 +4955,29 @@ class UpdateDownload(QThread):
     progress = pyqtSignal(int)
     done = pyqtSignal(str)
     failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
 
     def __init__(self, url: str, parent=None) -> None:
         super().__init__(parent)
         self.url = url
+        self._stop = threading.Event()
+
+    def cancel(self) -> None:
+        self._stop.set()
 
     def run(self) -> None:  # noqa: D401
         target = os.path.join(tempfile.gettempdir(), "GPU-Observe-update.exe")
         try:
-            download_asset(self.url, target, self.progress.emit)
+            download_asset(self.url, target, self.progress.emit,
+                           cancelled=self._stop.is_set)
+        except UpdateCancelled:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            log_event("update: download cancelled")
+            self.cancelled.emit()
+            return
         except Exception as exc:
             log_event(f"update: download failed ({type(exc).__name__}: {exc})")
             self.failed.emit(str(exc))

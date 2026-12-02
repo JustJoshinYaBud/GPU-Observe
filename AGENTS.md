@@ -5,7 +5,7 @@ If something here contradicts the code, the code wins — then fix this file.
 
 ## TL;DR
 
-A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.0k lines, v0.2.0) plus a
+A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.0k lines, v1.0.0) plus a
 tiny C# helper (`helper/sensor_host.cs`) that does all the measuring. The helper
 prints one JSON line per sample on stdout; Python reads it and feeds the UI.
 No Python dependencies beyond **PyQt6** and **psutil**, no kernel driver.
@@ -17,7 +17,7 @@ LibreHardwareMonitor assembly is PE32+.
   → one portable **x64** file, `dist\GPU-Observe.exe` (helper + licences embedded)
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
-* Tests: `py -3.13 -m pytest tests -q` — 78, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 80, none need a GPU
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
 and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
@@ -390,7 +390,7 @@ DATA {"time":ms,
 ## Verifying a change
 
 1. `py -3.13 -m pyflakes gpu_observe.py tests` — should be silent;
-   `py -3.13 -m pytest tests -q` — 78 tests, none of which need a GPU. Use the
+   `py -3.13 -m pytest tests -q` — 80 tests, none of which need a GPU. Use the
    64-bit interpreter: the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
    card, Info shows charts, VRAM Insights lists real processes, the dropdown switches
@@ -408,7 +408,7 @@ DATA {"time":ms,
 
 ### Before handing a build to a tester
 
-- [ ] pyflakes clean, 78 tests green
+- [ ] pyflakes clean, 80 tests green
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

@@ -1,13 +1,13 @@
 ; GPU Observe - Inno Setup script (produces dist\GPU-Observe-<version>-Setup.exe)
 ;
 ; Build with:  tools\build-installer.bat
-; or directly: ISCC.exe /DAppVersion=0.2.0 install\gpu-observe.iss
+; or directly: ISCC.exe /DAppVersion=1.0.0 install\gpu-observe.iss
 ;
 ; Per-user install by default (no admin): %LOCALAPPDATA%\Programs\GPU-Observe.
 ; An administrator can still choose an all-users install from the wizard.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "1.0.0"
 #endif
 
 #define AppName "GPU Observe"

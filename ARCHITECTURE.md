@@ -137,7 +137,7 @@ Release.
 
 The app checks GitHub Releases **once, ~5 s after start** (frozen builds only;
 `--shot` runs are marked headless and skip it). The version button in the header
-(`v0.2.0`) triggers the same check manually.
+(`v1.0.0`) triggers the same check manually.
 
 ```
 GET api.github.com/repos/<GITHUB_REPO>/releases/latest

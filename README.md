@@ -7,7 +7,7 @@ throughput, GGUF metadata, weights/KV footprint.
 
 ![Info tab](docs/info-tab.png)
 
-**Status:** 0.2.0 · Windows 10 1903+ / 11 · NVIDIA tested · AMD implemented via
+**Status:** 1.0.0 · Windows 10 1903+ / 11 · NVIDIA tested · AMD implemented via
 the same code paths but not yet exercised on retail Radeon hardware · not
 affiliated with TechPowerUp (GPU-Z), LibreHardwareMonitor or LM Studio.
 
@@ -50,7 +50,7 @@ Needs 64-bit Python 3.13 (Qt 6 no longer supports 32-bit Windows builds).
 
 The installed build checks GitHub Releases about five seconds after launch and,
 if a newer `v*` release exists, offers to download and restart into it. The
-version chip in the header (`v0.2.0`) runs the same check on demand. Forks can
+version chip in the header (`v1.0.0`) runs the same check on demand. Forks can
 set `GPU_OBSERVE_REPO=owner/name` to point at their own releases. Every step is
 logged as `update: …` in `gpu-observe.log`.
 
