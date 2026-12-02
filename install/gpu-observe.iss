@@ -26,6 +26,7 @@ AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}/releases
 VersionInfoVersion={#AppVersion}
+SetupIconFile=..\assets\gpu-observe.ico
 DefaultDirName={localappdata}\Programs\GPU-Observe
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The system-memory strip under the tabs is gone.** It repeated the memory
   map's RAM row and the Info tab's system chart; the status bar still carries
   `RAM x / y · CPU n%`.
+- **App icon.** `assets/gpu-observe.svg` (blue tile, card, fan, PCIe fingers)
+  renders to a multi-size `assets/gpu-observe.ico` used by PyInstaller
+  (`--icon`), by Inno Setup (`SetupIconFile`) and by source runs
+  (`icon_path()` + `setWindowIcon`).
 - **Windows installer.** `install/gpu-observe.iss` builds a proper Setup EXE
   with Inno Setup (`tools\build-installer.bat`): per-user by default, Start Menu
   and optional Desktop shortcuts, a normal *Apps & features* uninstaller, and

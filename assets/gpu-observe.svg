@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f5f99"/>
+      <stop offset="1" stop-color="#123c61"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef3fa"/>
+      <stop offset="1" stop-color="#c9d6e8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- tile -->
+  <rect x="4" y="4" width="248" height="248" rx="52" fill="url(#tile)"/>
+  <rect x="4" y="4" width="248" height="248" rx="52" fill="none" stroke="#3b86c4" stroke-width="3"/>
+
+  <!-- card bracket -->
+  <rect x="18" y="62" width="14" height="132" rx="5" fill="#0f2f4d"/>
+  <circle cx="25" cy="84" r="3.6" fill="#7fb6e0"/>
+  <circle cx="25" cy="172" r="3.6" fill="#7fb6e0"/>
+
+  <!-- card body -->
+  <rect x="32" y="70" width="200" height="116" rx="18" fill="url(#body)"/>
+
+  <!-- heatsink vents -->
+  <rect x="148" y="100" width="66" height="12" rx="6" fill="#7d90ab"/>
+  <rect x="148" y="122" width="66" height="12" rx="6" fill="#7d90ab"/>
+  <rect x="148" y="144" width="66" height="12" rx="6" fill="#7d90ab"/>
+
+  <!-- status LED -->
+  <rect x="196" y="84" width="24" height="7" rx="3.5" fill="#2f8fe0"/>
+
+  <!-- fan -->
+  <circle cx="92" cy="128" r="42" fill="#123c61"/>
+  <g fill="#5b96cf">
+    <rect x="88.5" y="94" width="7" height="42" rx="3.5" transform="rotate(0 92 128)"/>
+    <rect x="88.5" y="94" width="7" height="42" rx="3.5" transform="rotate(72 92 128)"/>
+    <rect x="88.5" y="94" width="7" height="42" rx="3.5" transform="rotate(144 92 128)"/>
+    <rect x="88.5" y="94" width="7" height="42" rx="3.5" transform="rotate(216 92 128)"/>
+    <rect x="88.5" y="94" width="7" height="42" rx="3.5" transform="rotate(288 92 128)"/>
+  </g>
+  <circle cx="92" cy="128" r="10" fill="#dff0ff"/>
+
+  <!-- PCIe fingers -->
+  <g fill="#e8bd5f">
+    <rect x="48" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="66" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="84" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="102" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="120" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="138" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="156" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="174" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="192" y="186" width="12" height="11" rx="2.5"/>
+    <rect x="210" y="186" width="12" height="11" rx="2.5"/>
+  </g>
+</svg>

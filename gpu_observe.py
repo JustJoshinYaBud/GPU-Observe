@@ -42,7 +42,7 @@ import urllib.request
 try:
     from PyQt6.QtCore import (Qt, QPointF, QRectF, QSettings, QSize, QThread,
                               QTimer, pyqtSignal)
-    from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QKeySequence,
+    from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QKeySequence,
                              QLinearGradient, QPainter, QPainterPath, QPen,
                              QBrush, QShortcut)
     from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
@@ -489,6 +489,17 @@ def app_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def icon_path() -> str | None:
+    """Window icon for source runs; the frozen EXE carries its own."""
+    for root in (getattr(sys, "_MEIPASS", None), app_dir()):
+        if not root:
+            continue
+        candidate = os.path.join(root, "assets", "gpu-observe.ico")
+        if os.path.exists(candidate):
+            return candidate
+    return None
 
 
 def norm_name(text: str) -> str:
@@ -4937,6 +4948,9 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
+    icon = icon_path()
+    if icon:
+        app.setWindowIcon(QIcon(icon))
     app.setFont(QFont("Segoe UI", 9))
     window = MainWindow(args.gpu, args.interval)
     window.headless = bool(args.shot)      # no update prompt in screenshot runs

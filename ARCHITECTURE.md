@@ -107,7 +107,10 @@ tools\build-installer.bat  :: Inno Setup -> dist\GPU-Observe-<version>-Setup.exe
 
 `build-installer.bat` reads `APP_VERSION` (via `tools/version.py`), needs Inno
 Setup 6 (`ISCC.exe` on PATH or in Program Files; override with `ISCC=…`) and
-refuses to run until the portable EXE exists.
+refuses to run until the portable EXE exists. Both builds take the icon from
+`assets/gpu-observe.ico` (`--icon` for PyInstaller, `SetupIconFile` for Inno).
+Edit `assets/gpu-observe.svg` and re-export the ICO (16/24/32/48/64/128/256
+frames) if you change it.
 
 `build-app.bat` refuses a 32-bit interpreter: Qt 6 has no 32-bit Windows builds
 and LibreHardwareMonitorLib is a PE32+ assembly. The EXE embeds the helper, Qt,

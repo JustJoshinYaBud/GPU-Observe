@@ -38,6 +38,7 @@ if not exist "helper\sensor-host.exe" (
 
 %PY% -m PyInstaller --noconfirm --clean --windowed --onefile --name GPU-Observe ^
     --version-file version_info.txt ^
+    --icon "assets\gpu-observe.ico" ^
     --add-data "helper;helper" ^
     --add-data "licenses;licenses" ^
     --add-data "LICENSE;." ^

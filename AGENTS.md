@@ -39,6 +39,8 @@ checklist to hand to whoever tests a build.
 | `install/install.ps1` | script installer (no EXE): latest release or local EXE, shortcuts, HKCU uninstall entry, uninstaller beside the app |
 | `tools/build-installer.bat` | runs ISCC with the version read from `tools/version.py` |
 | `tools/version.py` | prints `APP_VERSION` for the build scripts |
+| `assets/gpu-observe.svg` | icon source (editable vector) |
+| `assets/gpu-observe.ico` | multi-size icon (16–256 px) used by PyInstaller, Inno Setup and source runs |
 | `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
 | `dist/` | build output (gitignored) — `GPU-Observe.exe` plus its ini/log |
 | `docs/` | screenshots used by the README |
@@ -368,7 +370,8 @@ DATA {"time":ms,
   Per-user by default (`PrivilegesRequired=lowest`,
   `{localappdata}\Programs\GPU-Observe`), Start Menu + optional Desktop icon,
   `[UninstallDelete]` removes
-  `gpu-observe.ini` / `gpu-observe.log`. `AppId` is a fixed GUID
+  `gpu-observe.ini` / `gpu-observe.log`; `SetupIconFile` reuses
+  `assets/gpu-observe.ico`. `AppId` is a fixed GUID
   `{B7E3B6A2-…}` so upgrades replace instead of stacking. Verified silent
   install → uninstall (files, shortcuts, HKCU key) on this machine.
   **Gotcha:** from Git Bash, prefix `/VERYSILENT`-style args with
