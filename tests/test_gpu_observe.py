@@ -9,6 +9,7 @@ the sensor-source labels.
 
 from __future__ import annotations
 
+import collections
 import re
 import struct
 from pathlib import Path
@@ -867,3 +868,93 @@ def test_every_version_string_matches_app_version():
     for fallback in re.findall(r"\$version\s*=\s*'([\d.]+)'", installer):
         assert fallback == version, (
             f"install/install.ps1 still falls back to {fallback}, not {version}")
+
+
+# ---------------------------------------------------------------------------
+# Model servers: other families' command lines, vLLM metrics, listening ports
+# ---------------------------------------------------------------------------
+
+def test_parse_server_flags_llama_cpp():
+    flags = gpu_observe.parse_server_flags(
+        ["llama-server.exe", "-m", r"C:\models\qwen.gguf", "-ngl", "999",
+         "-c", "8192", "--port", "1234", "--host", "0.0.0.0"])
+    assert flags["model_path"] == r"C:\models\qwen.gguf"
+    assert flags["n_gpu_layers"] == 999
+    assert flags["ctx"] == 8192
+    assert flags["port"] == 1234
+    assert flags["host"] == "0.0.0.0"
+
+
+def test_parse_server_flags_koboldcpp_positional_model():
+    flags = gpu_observe.parse_server_flags(
+        ["koboldcpp.exe", r"C:\models\llama.gguf", "--contextsize", "4096",
+         "--gpulayers", "20", "--port", "5001"])
+    assert flags["model_path"] == r"C:\models\llama.gguf"
+    assert flags["ctx"] == 4096
+    assert flags["n_gpu_layers"] == 20
+    assert flags["port"] == 5001
+
+
+def test_parse_server_flags_tgi_and_vllm():
+    tgi = gpu_observe.parse_server_flags(
+        ["text-generation-launcher", "--model-id", "meta-llama/Llama-3-8B",
+         "--max-total-tokens", "6000", "--port", "8080"])
+    assert tgi["model_path"] == "meta-llama/Llama-3-8B"
+    assert tgi["ctx"] == 6000
+    assert tgi["port"] == 8080
+
+    vllm = gpu_observe.parse_server_flags(
+        ["python", "-m", "vllm.entrypoints.openai.api_server",
+         "--model", "meta-llama/Llama-3-8B", "--max-model-len", "8192"])
+    assert vllm["model_path"] == "meta-llama/Llama-3-8B"
+    assert vllm["ctx"] == 8192
+    assert "port" not in vllm          # found from the listening socket instead
+
+
+def test_ports_from_connections_keeps_only_listeners():
+    conn = collections.namedtuple("Conn", "status laddr")
+    addr = collections.namedtuple("Addr", "ip port")
+    connections = [conn("LISTEN", addr("127.0.0.1", 1234)),
+                   conn("ESTABLISHED", addr("127.0.0.1", 5000)),
+                   conn("LISTEN", addr("0.0.0.0", 8080)),
+                   conn("LISTEN", None)]
+    assert gpu_observe.ports_from_connections(connections) == [1234, 8080]
+
+
+VLLM_METRICS = """# HELP vllm:kv_cache_usage_perc KV-cache usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model_name="llama"} 0.42
+vllm:num_requests_running{model_name="llama"} 3.0
+vllm:num_requests_waiting{model_name="llama"} 1.0
+vllm:generation_tokens_total{model_name="llama"} 100.0
+vllm:prompt_tokens_total{model_name="llama"} 500.0
+"""
+
+
+def test_prometheus_values_parses_labels_and_comments():
+    values = gpu_observe.prometheus_values(VLLM_METRICS)
+    assert values["vllm:kv_cache_usage_perc"] == [0.42]
+    assert values["vllm:generation_tokens_total"] == [100.0]
+    assert len(values) == 5
+
+
+def test_metrics_sample_reports_kv_and_rates():
+    latest, state = gpu_observe.metrics_sample(
+        gpu_observe.prometheus_values(VLLM_METRICS), None, now=10.0)
+    assert latest["source"] == "/metrics"
+    assert abs(latest["kv_usage_pct"] - 42.0) < 1e-9
+    assert latest["requests_running"] == 3
+    assert latest["slots_total"] is None      # vLLM publishes no slot count
+    assert latest["gen_tok_s"] is None        # one sample: no rate yet
+
+    later = VLLM_METRICS.replace("100.0", "300.0").replace("500.0", "900.0")
+    second, _ = gpu_observe.metrics_sample(
+        gpu_observe.prometheus_values(later), state, now=12.0)
+    assert abs(second["gen_tok_s"] - 100.0) < 1e-9       # 200 tokens in 2 s
+    assert abs(second["prompt_tok_s"] - 200.0) < 1e-9
+
+
+def test_metrics_sample_accepts_percent_scaled_usage():
+    latest, _ = gpu_observe.metrics_sample(
+        {"vllm:kv_cache_usage_perc": [42.0]}, None, now=1.0)
+    assert abs(latest["kv_usage_pct"] - 42.0) < 1e-9

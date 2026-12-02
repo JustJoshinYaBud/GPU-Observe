@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allowlisted), so a release can no longer go out with an old number still
   sitting in `AGENTS.md`, in `ARCHITECTURE.md` or in the Inno Setup header. It
   runs in every mode, including `--release`.
+- **Other local LLM servers are understood now, not just LM Studio.** One
+  command-line parser covers llama.cpp (`-ngl`, `-c`, `-m`), KoboldCpp
+  (`--gpulayers`, `--contextsize`, a positional `model.gguf`), TGI
+  (`--model-id`, `--max-total-tokens`) and vLLM (`--model`,
+  `--max-model-len`). The worker reads the ports the server is **listening
+  on** (it used to read a `ports` key nobody filled), so a server that never
+  passes `--port` - Ollama's runner, for one - is probed instead of guessing
+  8080. The probe speaks two protocols: llama.cpp `/slots` (slots, tokens, KV
+  occupancy) and, when that is absent, vLLM's `/metrics` (KV-cache %, running
+  requests, tok/s from the counters), so LLM Insights fills in on a vLLM box.
 
 ### Removed
 - The GPU-Z credit in `CREDITS.md`, the non-affiliation note in the README and
@@ -47,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previous release number in prose and in the ISCC example; they now follow the
   current one, and the build-stamp examples read `<version>.<n>` so a bump does
   not strand them.
+- The listening-port fallback for the model server was dead code (`ports` was
+  read in three places, written nowhere); it works now.
 
 ### Changed
 - **`build.bat` is the whole build.** One portable script finds a 64-bit

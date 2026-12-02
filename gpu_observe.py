@@ -1021,6 +1021,183 @@ def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
     return segments
 
 
+# ---------------------------------------------------------------------------
+# Model servers: command lines, listening ports, Prometheus metrics
+# ---------------------------------------------------------------------------
+
+# The same concept, spelled four ways: llama.cpp / LM Studio, KoboldCpp, TGI and
+# vLLM each invented their own flag names. The UI only cares about the values.
+_MODEL_FLAGS = {"--model", "-m", "--hf", "--repo", "--model-id", "--model-path",
+                "--gguf", "--gguf-file"}
+_CTX_FLAGS = {"--ctx-size", "-c", "--contextsize", "--context-size", "--ctx",
+              "--max-model-len", "--fit-ctx", "--max-total-tokens", "--num-ctx"}
+_LAYER_FLAGS = {"--n-gpu-layers", "-ngl", "--gpu-layers", "--gpulayers",
+                "--n_gpu_layers"}
+_PORT_FLAGS = {"--port", "-p"}
+_HOST_FLAGS = {"--host", "--listen", "--listen-host"}
+_BATCH_FLAGS = {"--batch-size", "-b", "--n-batch"}
+_SPLIT_FLAGS = {"--tensor-split", "-ts"}
+
+
+def is_gguf(path: str) -> bool:
+    """True when the file starts with the GGUF magic (extension is irrelevant)."""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def parse_server_flags(cmd: list[str]) -> dict:
+    """A model server's command line -> the values the UI shows.
+
+    One parser for the whole family. llama.cpp (LM Studio, llama-server,
+    llama-swap, llamafile): ``-ngl`` / ``--ctx-size`` / ``-m``. KoboldCpp:
+    ``--gpulayers`` / ``--contextsize`` and a *positional* ``model.gguf``. TGI:
+    ``--model-id`` / ``--max-total-tokens``. vLLM: ``--model`` (an HF id or a
+    directory) / ``--max-model-len``.
+
+    Returns only the keys that were present: ``model_path``, ``host``, ``port``,
+    ``ctx``, ``n_gpu_layers``, ``n_batch``, ``flash_attn``, ``tensor_split``,
+    ``ctk``, ``ctv``.
+    """
+    out: dict = {}
+    for index, arg in enumerate(cmd):
+        low = arg.lower()
+        following = cmd[index + 1] if index + 1 < len(cmd) else None
+        if low in _MODEL_FLAGS and following:
+            out["model_path"] = following
+        elif low in _PORT_FLAGS:
+            port = _int_or_none(following)
+            if port:
+                out["port"] = port
+        elif low in _HOST_FLAGS and following:
+            out["host"] = following
+        elif low in _CTX_FLAGS:
+            ctx = _int_or_none(following)
+            if ctx:
+                out["ctx"] = ctx
+        elif low in _LAYER_FLAGS:
+            value = _int_or_none(following)
+            if value is not None:
+                out["n_gpu_layers"] = value
+        elif low in _BATCH_FLAGS:
+            value = _int_or_none(following)
+            if value is not None:
+                out["n_batch"] = value
+        elif low in ("--flash-attn", "-fa"):
+            out["flash_attn"] = (following if following and not following.startswith("-")
+                                 else "on")
+        elif low in _SPLIT_FLAGS and following:
+            out["tensor_split"] = following
+        elif low in ("--cache-type-k", "-ctk") and following:
+            out["ctk"] = following
+        elif low in ("--cache-type-v", "-ctv") and following:
+            out["ctv"] = following
+
+    if "model_path" not in out:
+        # KoboldCpp and `llama-server model.gguf` pass the file positionally.
+        for arg in cmd:
+            if arg.startswith("-"):
+                continue
+            if arg.lower().endswith(".gguf") or is_gguf(arg):
+                out["model_path"] = arg
+                break
+    return out
+
+
+def ports_from_connections(connections) -> list[int]:
+    """LISTEN ports out of psutil connection objects (pure, so it can be tested)."""
+    ports = set()
+    for conn in connections or []:
+        try:
+            if str(getattr(conn, "status", "")).upper() != "LISTEN":
+                continue
+            port = getattr(getattr(conn, "laddr", None), "port", None)
+            if port:
+                ports.add(int(port))
+        except (TypeError, ValueError):
+            continue
+    return sorted(ports)
+
+
+def listening_ports(pid: int) -> list[int]:
+    """TCP ports the process listens on; [] when we are not allowed to look."""
+    if not pid:
+        return []
+    try:
+        return ports_from_connections(psutil.Process(pid).net_connections(kind="inet"))
+    except Exception:
+        return []
+
+
+def prometheus_values(text: str) -> dict:
+    """Parse the text exposition format: metric name -> every sample value."""
+    values: dict = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, rest = line.partition(" ")
+        parts = rest.split()
+        if not name or not parts:
+            continue
+        try:
+            value = float(parts[0])
+        except ValueError:
+            continue
+        values.setdefault(name.split("{", 1)[0], []).append(value)
+    return values
+
+
+def first_metric(values: dict, *names: str):
+    """The largest sample of the first metric that exists (vLLM renames things)."""
+    for name in names:
+        samples = values.get(name)
+        if samples:
+            return max(samples)
+    return None
+
+
+def metrics_sample(values: dict, previous=None, now: float = 0.0):
+    """vLLM's ``/metrics`` -> the same shape ``/slots`` produces, plus next state.
+
+    ``previous`` is the tuple this returned last time, so the monotonic
+    ``*_tokens_total`` counters can be turned into tok/s.
+    """
+    usage = first_metric(values, "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
+    if usage is not None and usage > 1.0:      # some builds report percent already
+        usage = usage / 100.0
+    running = first_metric(values, "vllm:num_requests_running")
+    waiting = first_metric(values, "vllm:num_requests_waiting")
+    gen_total = sum(values.get("vllm:generation_tokens_total") or []) or None
+    prompt_total = sum(values.get("vllm:prompt_tokens_total") or []) or None
+
+    gen_rate = prompt_rate = None
+    if previous and gen_total is not None:
+        prev_time, prev_gen, prev_prompt = previous
+        span = max(1e-3, now - prev_time)
+        if gen_total >= prev_gen:
+            gen_rate = (gen_total - prev_gen) / span
+        if prompt_total is not None and prompt_total >= prev_prompt:
+            prompt_rate = (prompt_total - prev_prompt) / span
+
+    latest = {
+        "source": "/metrics",
+        "error": None,
+        "slots_total": None,            # vLLM does not publish a slot count
+        "slots_busy": int(running) if running is not None else None,
+        "requests_running": int(running) if running is not None else None,
+        "requests_waiting": int(waiting) if waiting is not None else None,
+        "tokens_cached": None,
+        "kv_usage_pct": usage * 100.0 if usage is not None else None,
+        "gen_tok_s": gen_rate if gen_rate and gen_rate > 0.05 else None,
+        "prompt_tok_s": prompt_rate if prompt_rate and prompt_rate > 0.05 else None,
+        "prefix_cache_pct": None,
+    }
+    return latest, (now, gen_total or 0, prompt_total or 0)
+
+
 def llm_process_info(pid: int) -> dict:
     """What we can learn about a model server from its command line + GGUF."""
     try:
@@ -1034,40 +1211,13 @@ def llm_process_info(pid: int) -> dict:
     if not any(hint in blob for hint in LLM_EXE_HINTS):
         return {}
 
-    model_path = None
-    host, port, ctx = "127.0.0.1", None, None
-    flags = {}
-    for index, arg in enumerate(cmd):
-        low = arg.lower()
-        following = cmd[index + 1] if index + 1 < len(cmd) else None
-        if low in ("--model", "-m", "--hf", "--repo"):
-            model_path = following
-        elif low in ("--port", "-p"):
-            port = _int_or_none(following)
-            if port:
-                flags["port"] = port
-        elif low == "--host" and following:
-            host = following
-        elif low in ("--ctx-size", "-c", "--max-model-len", "--fit-ctx", "--ctx"):
-            ctx = _int_or_none(following)
-            if ctx:
-                flags["ctx"] = ctx
-        elif low in ("--n-gpu-layers", "-ngl", "--gpu-layers", "--n_gpu_layers"):
-            value = _int_or_none(following)
-            if value is not None:
-                flags["n_gpu_layers"] = value
-        elif low in ("--batch-size", "-b", "--n-batch"):
-            value = _int_or_none(following)
-            if value is not None:
-                flags["n_batch"] = value
-        elif low in ("--flash-attn", "-fa"):
-            flags["flash_attn"] = following if following and not following.startswith("-") else "on"
-        elif low in ("--tensor-split", "-ts") and following:
-            flags["tensor_split"] = following
-        elif low in ("--cache-type-k", "-ctk") and following:
-            flags["ctk"] = following
-        elif low in ("--cache-type-v", "-ctv") and following:
-            flags["ctv"] = following
+    parsed = parse_server_flags(cmd)
+    model_path = parsed.get("model_path")
+    host = parsed.get("host") or "127.0.0.1"
+    port = parsed.get("port")
+    ctx = parsed.get("ctx")
+    flags = {key: value for key, value in parsed.items()
+             if key not in ("model_path", "host")}
 
     if model_path and not os.path.isfile(model_path):
         model_path = None
@@ -1087,9 +1237,11 @@ def llm_process_info(pid: int) -> dict:
 
     return {
         "flags": flags,
-        "server": {"url": f"http://{host}:{port or 8080}", "port": port or 8080,
+        # The port can be unknown (Ollama's runner is given a random one): the
+        # worker then falls back to whatever the process is listening on.
+        "server": {"url": f"http://{host}:{port}" if port else None, "port": port,
                    "host": host, "n_ctx": n_ctx},
-        "server_source": "command line",
+        "server_source": "command line" if port else "process scan",
         "n_ctx": n_ctx,
         "models": [model] if model else [],
         "kv_bytes_per_token": kv_per_token,
@@ -1716,24 +1868,37 @@ def find_api_key(pid) -> str | None:
 
 
 class LlmProbe(QThread):
-    """Polls llama.cpp's /slots for metrics the server does not publish as gauges.
+    """Polls a local model server for live state, whatever it speaks.
 
-    LM Studio's llama-server requires the `--api-key` token it was started with
-    (everything except /health answers 401 without it) and returns 501 for
-    /metrics, so /slots is the only source of live per-slot state: prompt tokens,
-    generated tokens, prefix-cache hits and busy slots. Token rates are derived
-    from the deltas between two samples.
+    Two protocols cover the field:
+
+    * llama.cpp family (LM Studio, llama-server, llama-swap, llamafile, and
+      Ollama's runner, which is llama.cpp underneath): ``/slots`` - per-slot
+      tokens, KV occupancy, busy slots.
+    * Prometheus-shaped servers (vLLM): ``/metrics`` - KV cache usage, running
+      requests, and the ``*_tokens_total`` counters the tok/s rates come from.
+
+    The base URL is discovered too: the command line's ``--port`` first, then
+    whatever the process is listening on, so a server that never passes
+    ``--port`` is still probed. ``/slots`` wins over ``/metrics`` on each base,
+    and the winner is kept until it stops answering.
     """
 
-    def __init__(self, url: str, api_key: str | None = None,
+    ENDPOINTS = (("slots", "/slots"), ("metrics", "/metrics"))
+
+    def __init__(self, urls, api_key: str | None = None,
                  interval: float = 0.8, parent=None) -> None:
         super().__init__(parent)
-        self.base = url.rstrip("/")
+        if isinstance(urls, str):
+            urls = [urls]
+        self.bases = [str(url).rstrip("/") for url in urls if url]
+        self.base = self.bases[0] if self.bases else ""
         self.api_key = api_key
         self.interval = max(0.1, float(interval))
         self.latest: dict = {}
+        self.mode: str | None = None
         self._stop = threading.Event()
-        self._previous = None  # (monotonic, decoded_total, processed_total)
+        self._previous = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -1742,68 +1907,104 @@ class LlmProbe(QThread):
     def source(self):
         return self.latest.get("source")
 
-    def _fetch(self) -> list:
-        request = urllib.request.Request(self.base + "/slots")
+    def _get(self, base: str, path: str) -> str:
+        request = urllib.request.Request(base + path)
         if self.api_key:
             request.add_header("Authorization", "Bearer " + self.api_key)
         with urllib.request.urlopen(request, timeout=1.5) as response:
-            return json.loads(response.read().decode("utf-8", "replace"))
+            return response.read().decode("utf-8", "replace")
+
+    def _discover(self) -> bool:
+        for base in self.bases:
+            for mode, path in self.ENDPOINTS:
+                try:
+                    body = self._get(base, path)
+                except Exception:
+                    continue
+                if mode == "slots" and body.lstrip().startswith("["):
+                    self.base, self.mode = base, mode
+                    return True
+                # llama.cpp's own /metrics is a different beast, so only accept
+                # a Prometheus endpoint that actually speaks vLLM.
+                if mode == "metrics" and "vllm:" in body:
+                    self.base, self.mode = base, mode
+                    return True
+        return False
+
+    def _slots_sample(self, slots: list, now: float) -> dict:
+        busy = [slot for slot in slots if slot.get("is_processing")]
+        decoded = sum(int((slot.get("next_token") or [{}])[0].get("n_decoded") or 0)
+                      for slot in busy)
+        processed = sum(int(slot.get("n_prompt_tokens_processed") or 0) for slot in busy)
+
+        gen_rate = prompt_rate = None
+        if self._previous is not None:
+            prev_t, prev_decoded, prev_processed = self._previous
+            span = max(1e-3, now - prev_t)
+            if decoded >= prev_decoded:
+                gen_rate = (decoded - prev_decoded) / span
+            if processed >= prev_processed:
+                prompt_rate = (processed - prev_processed) / span
+        self._previous = (now, decoded, processed)
+
+        tokens = [int(slot.get("n_prompt_tokens") or 0)
+                  + int((slot.get("next_token") or [{}])[0].get("n_decoded") or 0)
+                  for slot in slots]
+        # n_ctx is the whole (often unified) pool on every slot - see
+        # kv_usage_percent(); summing it would divide by the slot count.
+        usage = kv_usage_percent(slots)
+        cached_hits = sum(int(slot.get("n_prompt_tokens_cache") or 0) for slot in slots)
+        prompt_total = sum(int(slot.get("n_prompt_tokens") or 0) for slot in slots)
+
+        return {
+            "source": "/slots",
+            "error": None,
+            "slots_total": len(slots),
+            "slots_busy": len(busy),
+            "requests_running": len(busy),
+            "tokens_cached": sum(tokens),
+            "kv_usage_pct": usage,
+            "gen_tok_s": gen_rate if gen_rate and gen_rate > 0.05 else None,
+            "prompt_tok_s": prompt_rate if prompt_rate and prompt_rate > 0.05 else None,
+            "prefix_cache_pct": (cached_hits / prompt_total * 100.0) if prompt_total else None,
+        }
 
     def run(self) -> None:
         while not self._stop.is_set():
             started = time.monotonic()
             try:
-                slots = self._fetch()
-                if not isinstance(slots, list):
-                    raise ValueError("unexpected /slots payload")
+                if self.mode is None and not self._discover():
+                    self.latest = {
+                        "source": None,
+                        "error": ("no /slots or /metrics answered on "
+                                  + ", ".join(self.bases)),
+                    }
+                    self._stop.wait(self.interval)
+                    continue
+                body = self._get(self.base,
+                                 "/slots" if self.mode == "slots" else "/metrics")
                 now = time.monotonic()
-                busy = [slot for slot in slots if slot.get("is_processing")]
-                decoded = sum(int((slot.get("next_token") or [{}])[0].get("n_decoded") or 0)
-                              for slot in busy)
-                processed = sum(int(slot.get("n_prompt_tokens_processed") or 0)
-                                for slot in busy)
-
-                gen_rate = prompt_rate = None
-                if self._previous is not None:
-                    prev_t, prev_decoded, prev_processed = self._previous
-                    span = max(1e-3, now - prev_t)
-                    if decoded >= prev_decoded:
-                        gen_rate = (decoded - prev_decoded) / span
-                    if processed >= prev_processed:
-                        prompt_rate = (processed - prev_processed) / span
-                self._previous = (now, decoded, processed)
-
-                tokens = [int(slot.get("n_prompt_tokens") or 0)
-                          + int((slot.get("next_token") or [{}])[0].get("n_decoded") or 0)
-                          for slot in slots]
-                # n_ctx is the whole (often unified) pool on every slot - see
-                # kv_usage_percent(); summing it would divide by the slot count.
-                usage = kv_usage_percent(slots)
-
-                cached_hits = sum(int(slot.get("n_prompt_tokens_cache") or 0)
-                                  for slot in slots)
-                prompt_total = sum(int(slot.get("n_prompt_tokens") or 0) for slot in slots)
-
-                self.latest = {
-                    "source": "/slots",
-                    "error": None,
-                    "slots_total": len(slots),
-                    "slots_busy": len(busy),
-                    "requests_running": len(busy),
-                    "tokens_cached": sum(tokens),
-                    "kv_usage_pct": usage,
-                    "gen_tok_s": gen_rate if gen_rate and gen_rate > 0.05 else None,
-                    "prompt_tok_s": prompt_rate if prompt_rate and prompt_rate > 0.05 else None,
-                    "prefix_cache_pct": (cached_hits / prompt_total * 100.0) if prompt_total else None,
-                }
+                if self.mode == "slots":
+                    slots = json.loads(body)
+                    if not isinstance(slots, list):
+                        raise ValueError("unexpected /slots payload")
+                    self.latest = self._slots_sample(slots, now)
+                else:
+                    self.latest, self._previous = metrics_sample(
+                        prometheus_values(body), self._previous, now)
             except urllib.error.HTTPError as exc:
-                self.latest = {"source": "/slots",
-                               "error": f"HTTP {exc.code} from {self.base}/slots"}
                 if exc.code in (401, 403):
+                    self.latest = {
+                        "source": "/" + self.mode if self.mode else None,
+                        "error": f"HTTP {exc.code} - the server needs an API key",
+                    }
                     self._stop.set()
+                    break
+                self.mode, self._previous = None, None
+                self.latest = {"source": None, "error": f"HTTP {exc.code}"}
             except Exception as exc:
-                self.latest = {"source": "/slots",
-                               "error": f"{type(exc).__name__}: {exc}"}
+                self.mode, self._previous = None, None
+                self.latest = {"source": None, "error": f"{type(exc).__name__}: {exc}"}
 
             self._stop.wait(max(0.1, self.interval - (time.monotonic() - started)))
 
@@ -2132,16 +2333,29 @@ class MonitorWorker(QThread):
 
     @staticmethod
     def _llm_target(cards: list):
-        """Busiest LLM server across all adapters - LLM metrics are server-wide."""
+        """Busiest LLM server across all adapters - LLM metrics are server-wide.
+
+        Returns ``(urls, pid)`` with the command line's port first and then
+        whatever the process is listening on, so a server that never passes
+        ``--port`` (Ollama's runner) is still probed.
+        """
         target, best = None, -1
         for card in cards:
             for proc in (card.get("snap") or {}).get("processes") or []:
-                url = ((proc.get("llm") or {}).get("server") or {}).get("url")
-                if not url:
+                server = (proc.get("llm") or {}).get("server") or {}
+                host = server.get("host") or "127.0.0.1"
+                urls = []
+                if server.get("port"):
+                    urls.append("http://" + host + ":" + str(server["port"]))
+                for extra in proc.get("ports") or []:
+                    url = "http://" + host + ":" + str(extra)
+                    if url not in urls:
+                        urls.append(url)
+                if not urls:
                     continue
                 weight = proc.get("vram_bytes") or 0
                 if weight > best:
-                    target, best = (url, proc.get("pid")), weight
+                    target, best = (urls, proc.get("pid")), weight
         return target
 
     # -- snapshots from the helper ----------------------------------------
@@ -2178,14 +2392,17 @@ class MonitorWorker(QThread):
             except Exception:
                 name = ""
             llm = llm_process_info(pid) if name else {}
-            info = (now, name, process_kind(pid, name), llm)
+            ports = listening_ports(pid) if llm else []
+            info = (now, name, process_kind(pid, name), llm, ports)
             self._proc_cache[pid] = info
-        _stamp, name, kind, llm = info
+        _stamp, name, kind, llm, ports = info
         if not name or name.lower() in self.POLLER_NAMES:
             return {}
         row = {"pid": pid, "name": name, "kind": kind,
                "vram_bytes": max(0, int(dedicated)), "shared_bytes": max(0, int(shared)),
                "gpu_pct": float(gpu_pct or 0.0)}
+        if ports:
+            row["ports"] = ports
         if llm:
             row["kind"] = "llm"
             row["llm"] = self._describe_llm(llm, row["vram_bytes"], row["shared_bytes"])
@@ -2352,12 +2569,12 @@ class MonitorWorker(QThread):
                         probe.wait(1200)
                         probe = None
                 else:
-                    url, pid = target
-                    if probe is None or probe.base != url.rstrip("/") or not probe.isRunning():
+                    urls, pid = target
+                    if probe is None or probe.bases != urls or not probe.isRunning():
                         if probe is not None:
                             probe.stop()
                             probe.wait(1200)
-                        probe = LlmProbe(url, find_api_key(pid))
+                        probe = LlmProbe(urls, find_api_key(pid))
                         probe.start()
 
                 self.data_ready.emit({
@@ -4839,6 +5056,9 @@ def print_once(gpu_index: int = 0, out_path: str | None = None) -> int:
         for row in rows:
             info = llm_process_info(row.get("pid") or 0)
             url = (info.get("server") or {}).get("url")
+            if not url:
+                ports = listening_ports(row.get("pid") or 0)
+                url = "http://127.0.0.1:" + str(ports[0]) if ports else None
             if not url:
                 continue
             probe = LlmProbe(url, find_api_key(row["pid"]))

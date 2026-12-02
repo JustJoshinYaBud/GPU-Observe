@@ -62,7 +62,8 @@ The helper is a child process and dies with the app.
    - walks the per-process GPU counters into process rows (dedicated/shared
      bytes, GPU %), including the LLM process detection (`llama-server`,
      `vllm`, LM Studio's runtime),
-   - asks **LlmProbe** for live `llama.cpp` gauges over HTTP (`/slots`),
+   - asks **LlmProbe** for live server gauges over HTTP (`/slots`, else vLLM's
+     `/metrics`),
    - emits **one payload** – see the contract in [AGENTS.md](AGENTS.md).
 4. **MainWindow.on_data** groups identical adapters (SLI/NVLink), applies the
    selected view (`All GPUs` or one card), and updates the three tabs.
@@ -245,7 +246,8 @@ project ships no `.ico`; point `[Setup] SetupIconFile` at one if you add it.
 - **PyQt6 only**, and no dependencies beyond PyQt6 + psutil (the helper carries
   the rest).
 - **Vendor-neutral LLM data.** LLM Insights comes from the server's command
-  line, the GGUF header, WDDM counters and `/slots` — never from a vendor SDK.
+  line, the GGUF header, WDDM counters and `/slots` or `/metrics` — never from a
+  vendor SDK.
 - **Diagnostics are a feature.** Anything that stops silently must leave a line
   in `gpu-observe.log`.
 - **Pure functions are tested.** Parsing, tiling, version comparison and colour

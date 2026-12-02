@@ -48,6 +48,9 @@ if errorlevel 1 exit /b 1
 "%ISCC%" /Qp /DAppVersion=%VER% /DAppBuild=%BUILD% install\gpu-observe.iss
 if errorlevel 1 exit /b 1
 
+rem keep dist tidy: only this build's installer survives
+for %%f in ("dist\GPU-Observe-*-Setup.exe") do if /i not "%%~nxf"=="GPU-Observe-%VER%.%BUILD%-Setup.exe" del "%%f" >nul 2>nul
+
 echo.
 echo built dist\GPU-Observe-%VER%.%BUILD%-Setup.exe
 exit /b 0

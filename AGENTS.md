@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 119, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 126, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -73,7 +73,7 @@ helper/sensor-host.exe  ──stdout: "DATA {json}" every interval──▶  Sen
       ▼                                                                 ▼
 nvidia-smi / dmon (NvidiaSmi, PcieDmon)  ─────────────────────▶  MonitorWorker (QThread)
 psutil (SystemSampler)                                            builds per-adapter cards,
-llama.cpp /slots (LlmProbe, QThread)                              emits one payload per tick
+LlmProbe /slots | /metrics (QThread)                             emits one payload per tick
                                                                         │ pyqtSignal(object)
                                                                         ▼
                                                              MainWindow.on_data → charts/cards/
@@ -184,7 +184,8 @@ DATA {"time":ms,
 * The card strip is hidden on the Info tab (it would duplicate the charts).
 * LLM Insights and the VRAM-Insights model section are **server-wide** (merged
   across adapters) and **vendor-neutral**: they come from the server's command line (psutil), the GGUF
-  header on disk, the WDDM per-process counters and llama.cpp's `/slots` over
+  header on disk, the WDDM per-process counters and the server's own `/slots`
+  (llama.cpp family) or `/metrics` (vLLM) over
   HTTP. No vendor tool or driver library is involved, so an AMD card running a
   ROCm/Vulkan/CUDA llama-server fills them in identically; only the Info tab's
   device sensors (LHM → ADL/IGCL/NVAPI) are vendor-dependent.
@@ -382,6 +383,18 @@ DATA {"time":ms,
   slot (see gotcha 7). The Model tab's stacked bar tells the same story through
   `llm_segments()` with the same palette - including an amber *weights on CPU
   (N/M layers)* segment - so the two tabs never disagree.
+* **Model servers are discovered, not assumed.** `parse_server_flags()` reads one
+  command line for the whole family - llama.cpp (`-ngl`, `-c`, `-m`), KoboldCpp
+  (`--gpulayers`, `--contextsize`, a *positional* `model.gguf`), TGI
+  (`--model-id`, `--max-total-tokens`) and vLLM (`--model`, `--max-model-len`).
+  `listening_ports()` fills the row's `ports` from
+  `psutil.Process(pid).net_connections()`, so a server that never passes
+  `--port` (Ollama's runner) is still reachable, and `LlmProbe` walks bases x
+  endpoints: `/slots` first (llama.cpp: slots, tokens, KV occupancy), then
+  `/metrics` (vLLM: `kv_cache_usage_perc`, `num_requests_running`, and tok/s
+  from the `*_tokens_total` deltas). The winner is cached until it stops
+  answering, so a dead server re-discovers on the next tick. vLLM has no slot
+  count (`slots_total` stays None); a `/slots` answer must be a JSON *list*.
 * **Segment colours are shared.** `SEG_WEIGHTS` / `SEG_KV` / `SEG_KV_HOST` /
   `SEG_CPU` / `SEG_ACTIVATION` / `SEG_UNKNOWN` (with `segment_color()`) drive the
   Model tab bar and legend and the LLM-Insights memory map. They are deliberately
@@ -476,7 +489,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 119 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 126 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -495,7 +508,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 119 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 126 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)
@@ -505,20 +518,13 @@ untested code guarding tested code.
 
 ## Known gaps / natural next steps
 
-* **Only llama.cpp-family servers expose live model data.** `/slots` is the only
-  live source, so LM Studio, `llama-server`, `llama-swap` and `llamafile` fill
-  LLM Insights completely; Ollama / KoboldCpp / TGI / vLLM are recognised by
-  name (`LLM_EXE_HINTS`) and get the GGUF/VRAM estimate at best (vLLM serves
-  safetensors, so it is process-level only).
-* **The server-port fallback is dead code.** `proc.get("ports")` is read in
-  three places (`_update_llm`, the process tooltip, the model panel) but the
-  worker never fills the key, so a server that does not pass `--port` (Ollama's
-  runner, for one) is never probed. Populate it from
-  `psutil.Process(pid).net_connections()` (and cache it with the process row).
-* Other families use other flag names: KoboldCpp (`--contextsize`,
-  `--gpulayers`), TGI (`--model-id`, `--max-total-tokens`), vLLM
-  (`--max-model-len` is handled). `llm_process_info` only knows the llama.cpp
-  spellings today.
+* **Coverage is not equal across servers.** LM Studio / llama-server /
+  llama-swap / llamafile fill everything (`/slots`). vLLM fills KV%, running
+  requests and tok/s (`/metrics`) but has no slot count. Ollama's runner and
+  KoboldCpp are found by process + listening port; whether `/slots` answers
+  depends on the build, and without it they fall back to the GGUF/VRAM
+  estimate. `vllm serve <repo>` (model as a positional argument) is not
+  parsed - only `--model` / `--model-id` are.
 * Per-process engine attribution: the Processes table has per-process GPU %, the
   Compute activity chart is adapter-wide.
 * The chosen view is not persisted — only the interval is.
