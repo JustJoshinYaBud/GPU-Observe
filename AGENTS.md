@@ -34,6 +34,10 @@ LibreHardwareMonitor assembly is PE32+.
   uncommitted changes (`GPU_OBSERVE_ALLOW_DIRTY=1` overrides for a throwaway
   local build), because an artefact must be reproducible from a commit.
 * Smoke-testing an older build: `GPU_OBSERVE_NO_UPDATE=1` stops it updating itself
+* **One window, one helper.** A named mutex (`Local\GPU-Observe-single-instance`)
+  refuses a second GUI launch; `--once` bypasses it and `--shot` refuses
+  non-modally. The helper runs in a Windows job with `KILL_ON_JOB_CLOSE`, so a
+  crash or hard `os._exit` kills it too - no orphaned `sensor-host.exe` pile.
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
 and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
@@ -146,8 +150,12 @@ LlmProbe /slots | /metrics (QThread)                             emits one paylo
 * `sensors.mem_total` is the dedicated VRAM total — that is what `_group_vram()`
   reads to find the discrete card; the card dict has no `vram` key.
 * `llm` (when a process looks like a model server) carries `flags`, `server`
-  (`url`/`port`/`host`/`n_ctx`), `n_ctx`, `models` (GGUF metadata), `segments`
-  (weights / KV / runtime), `kv_bytes_per_token`, `server_source`, `notes`.
+  (`url`/`port`/`host`/`n_ctx`), `n_ctx`, `models` (GGUF metadata), `vision`
+  (`bytes`, `text_bytes`, `source` = `mmproj`/`tensors`/`none`, `mmproj_path`,
+  `mmproj_bytes`, `mmproj_name`), `draft` (speculative draft model: `path`,
+  `name`, `size_bytes`, `quant`, `layers`, `ctx_train`, `kv_bytes_per_token`),
+  `segments` (text weights / vision / KV / runtime), `kv_bytes_per_token`,
+  `server_source`, `notes`.
 * `compute_load` / `copy_load` come from the D3D engine counters (see UI model).
 
 ### Helper payload (stdout)
@@ -194,9 +202,15 @@ DATA {"time":ms,
 * **Brand tint**: the header badge, the GPU-load card and (single view) the
   utilisation line wear the vendor colour; `MIXED` falls back to neutral.
 * **LLM Insights** draws **two capacity-scaled rows** (`MemoryMap`, tiled by
-  `memory_map_tiles()`), like a pair of disk-usage bars: **VRAM** (weights blue /
-  the KV it holds violet / free) and **SYSTEM RAM** (the model's spill - KV in red,
-  CPU-resident weights in amber - then *other apps* and free). Each row is
+  `memory_map_tiles()`), like a pair of disk-usage bars: **VRAM** (the model
+  blue / **Vision** green / **Draft model** magenta / the **KV cache** red /
+  free) and
+  **SYSTEM RAM** (the same entities when they spill / *other apps* / free).
+  The slices are named by entity — the model name, **Vision**, the **draft
+  model**, **KV cache** — and keep their colours on both rows; the SYSTEM RAM row and the ⚠ warning
+  are what say "spilled", not a colour change. `--no-kv-offload` passes
+  `kv_in_vram=False`, so the whole used KV stays on the RAM row even when the
+  card has room. Each row is
   scaled to its own total, so the gutter carries the capacity and fill
   percentage; the shared palette is what links them. The VRAM row uses the
   driver's measured dedicated usage for its fill (so a 96%-full card shows a
@@ -205,18 +219,23 @@ DATA {"time":ms,
   `ram_total`, so "other apps" is what the OS reports minus the model. The
   caption keeps the measured numbers; a ⚠ warning appears when either spill
   happens. The weight split is estimated from VRAM residency for auto-fit
-  servers, labelled `≈` and never painted as a confident amber block.
+  servers, labelled `≈` and never painted as a confident block.
 * **VRAM Insights = memory map + processes.** `self.vram_map` is fed from every
   payload by `_update_vram_map()`: it takes the process with the most
   dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
   shared spill red on the SYSTEM RAM row, every other app's VRAM grey, other
-  apps' RAM grey). It needs no model, so the tab is never blank.
+  apps' RAM grey). For an LLM top process it reuses the tiles computed by
+  `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision and
+  KV cache keep the same labels and colours there too instead of one
+  undifferentiated "shared" block. It needs no model, so the tab is never
+  blank.
 * **Model details live at the bottom of LLM Insights**, below a vertical
   splitter (`charts + memory map` above, `model_page` below, 2:2 stretch). The
   old `SegmentBar` and its legend are gone - the two capacity bars already show
   placement, so the single bar duplicated them and `_render_model` no longer
-  builds a legend. `model_page` has no inner scroll area; its content is the
-  page's minimum height.
+  builds a legend. The grid carries **Text weights** and **Vision** cells (the
+  Vision tooltip names the mmproj); `model_page` has no inner scroll area, its
+  content is the page's minimum height.
 * **No system-memory strip under the tabs.** It duplicated the map's RAM row and
   the Info tab's system chart; `SystemInfoCard` and `_update_system()` are
   deleted. The status bar still carries `RAM x / y · CPU n%`.
@@ -245,23 +264,32 @@ DATA {"time":ms,
 
 ## Gotchas (ranked by how likely they are to bite)
 
-1. **GGUF metadata is not always scalar.** `attention.head_count` (and friends)
+1. **A multimodal model is two allocations.** The vision tower/projector lives
+   in a separate `--mmproj` GGUF in the llama.cpp family (LM Studio passes it),
+   so that file's size is the vision share. Some conversions bundle vision
+   tensors in the main file instead; `read_gguf()` detects those by tensor name
+   (`v.` / `mm.` / `vision_tower` / `multi_modal_projector` / …). Never infer
+   vision from the architecture name, and never add a mmproj size to a main-file
+   vision size - they are alternatives. `--no-mmproj-offload` puts the
+   projector on the CPU (green on the SYSTEM RAM row); a text-only model stays
+   `--`.
+2. **GGUF metadata is not always scalar.** `attention.head_count` (and friends)
    are legal *arrays* in some architectures - Inkling-2-Mini stores them per
    layer. Always run metadata through `_scalar_int()`; a raw list in the KV maths
    is exactly what used to kill the sampler whenever that model loaded.
-2. **The helper is C# 5.** Only `csc.exe` from
+3. **The helper is C# 5.** Only `csc.exe` from
    `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319` is guaranteed here — no string
    interpolation, no expression-bodied members, no `nameof`, no tuples. Compile
    with `tools\build-helper.bat`.
-3. **Windows locks running binaries.** `copy`/`move` of `sensor-host.exe` or
+4. **Windows locks running binaries.** `copy`/`move` of `sensor-host.exe` or
    `GPU-Observe.exe` fails with "Device or resource busy" if any instance (or
    the helper it spawned) is alive. Kill `sensor-host.exe` first; when the target
    exe is busy, build with `--name GPU-Observe-next` and swap when it frees up.
-4. **Performance-counter startup is slow** (seconds on a cold session). The
+5. **Performance-counter startup is slow** (seconds on a cold session). The
    helper samples them on a background thread and swaps snapshots under a lock;
    never move that back into the sensor loop — it delayed the first sample by
    ~10 s once.
-5. **GPU counters are read through PDH, by English path.** `GpuCounterSource`
+6. **GPU counters are read through PDH, by English path.** `GpuCounterSource`
    uses `PdhAddEnglishCounterW` (what Task Manager uses) against
    `GPU Process Memory` / `GPU Engine` / `GPU Adapter Memory`, so the process
    table works on any UI language. Never go back to
@@ -271,18 +299,18 @@ DATA {"time":ms,
    returned the moment it was replaced). `Pdh.Collect()` throttles to 200 ms
    because rates need two samples, so the first sample reads 0 - that is
    expected. `PDH_MORE_DATA` is `0x800007D2` (the off-by-two cost a round).
-6. **Not every card broadcasts everything.** No fan RPM / hot spot / PCIe byte
+7. **Not every card broadcasts everything.** No fan RPM / hot spot / PCIe byte
    counters on many laptops; Intel iGPUs often report nothing through LHM, and
    `D3D Compute_*` / `D3D Cuda` / `D3D Copy` are absent where the driver exposes
    no engine counters (the Compute activity chart then hides itself). The UI is
    designed to drop those silently — do not "fix" it by showing `--`.
-7. **`/slots` reports the whole pool on every slot.** `n_ctx` is the unified KV
+8. **`/slots` reports the whole pool on every slot.** `n_ctx` is the unified KV
    capacity, identical on all `--parallel` slots, so summing the capacities for
    an occupancy percentage divides it by the slot count (a 21% cache read as
    5%). `kv_usage_percent()` uses the largest capacity as the denominator and
    sums the tokens. Cross-check against the process's `shared_bytes`: for a
    llama-server it usually equals tokens x KV/token minus the VRAM that fits.
-8. **A silent stop must leave a trace.** `gpu-observe.log` records
+9. **A silent stop must leave a trace.** `gpu-observe.log` records
    `start … build=YYYY-MM-DD HH:MM`, `default view:`, `llm view:`,
    `window closing`, `event loop finished`, `qt <level>: …`, `thread crashed`,
    `sampler stopped`, `skipping a process row`, `vendor tools:` (AMD/Intel).
@@ -290,15 +318,15 @@ DATA {"time":ms,
    an `event loop finished` tail means a normal close, and anything else is the
    crash. PyQt6 aborts on an unhandled exception in a slot, so `sys.excepthook`
    runs (and logs) first.
-9. **Shutdown ordering.** `closeEvent` stops the worker *then* the helper;
-   `MonitorWorker.run` refuses to spawn a helper once `_stop` is set. Reversing
-   that order resurrects a helper after exit.
-10. **Logs** go to `gpu-observe.log` next to the exe (falls back to
-   `%LOCALAPPDATA%\GPU-Observe\app.log` when the folder is read-only).
-11. `--shot` grabs the window in-process (no focus stealing) — use it to verify
+10. **Shutdown ordering.** `closeEvent` stops the worker *then* the helper;
+    `MonitorWorker.run` refuses to spawn a helper once `_stop` is set. Reversing
+    that order resurrects a helper after exit.
+11. **Logs** go to `gpu-observe.log` next to the exe (falls back to
+    `%LOCALAPPDATA%\GPU-Observe\app.log` when the folder is read-only).
+12. `--shot` grabs the window in-process (no focus stealing) — use it to verify
     UI changes while a game is running. Tab order: 0 Info, 1 VRAM Insights,
     2 LLM Insights.
-12. **A build dirties the tracked helper.** `build.bat` always runs
+13. **A build dirties the tracked helper.** `build.bat` always runs
     `tools\build-helper.bat`, and csc writes a fresh MVID/timestamp, so
     `helper/sensor-host.exe` changes bytes even when the C# did not. Commit that
     file after a build (it is the exact binary embedded in the EXE you just
@@ -413,6 +441,13 @@ look identical. Diagnose in this order; `--once` settles the first two:
   UI text; the library attribution lives in CREDITS.md.
 * **The portable build is one 64-bit file.** `helper_exe()` checks `sys._MEIPASS`
   first (the helper lives in the unpacked bundle), then the app folder.
+* **One window, one helper.** `acquire_single_instance()` takes a named mutex
+  in `MainWindow.__init__`; a second GUI launch shows "already running" and
+  exits. `--once` never creates a window; `--shot` is refused non-modally while
+  the app is open. `SensorHost._spawn()` assigns the helper to a job object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so even a crash or `os._exit` takes the
+  helper with us. Do not remove either guard: the old test harness left 23
+  orphaned helpers and maxed the CPU.
 * **x64 only, deliberately.** Three layers: `tools\build-helper.bat` compiles the
   helper with `/platform:x64` (LibreHardwareMonitorLib is a 64-bit assembly, so a
   32-bit host could never load it), `tools\build-app.bat` aborts unless
@@ -437,12 +472,13 @@ look identical. Diagnose in this order; `--once` settles the first two:
   `#2f8fe0`, `BRAND_NEUTRAL` for MIXED) feeds `_apply_brand()`, which only
   restyles when the colour changes so it costs nothing at 0.1 s refresh.
 * **Two different spills are drawn, and they are not the same thing.**
-  `offload_split(flags, layers)` reads llama.cpp's `-ngl`; weights beyond it are
-  amber (`SEG_CPU`) and the caption says `N/M layers on CPU`. That is the
-  *weights* case. Separately, the KV cache can exceed the VRAM left after
-  the weights while every weight layer stays on the GPU (LM Studio auto-fit:
-  `-ngl 999999` with a 150k context on 8 GB). `kv_placement()` computes the
-  headroom and the theoretical overflow, but the red share actually drawn comes
+  `offload_split(flags, layers)` reads llama.cpp's `-ngl`; the Model-details
+  segments paint weights beyond it orange (`SEG_CPU`) and the caption says
+  `N/M layers on CPU`. That is the *weights* case. Separately, the KV cache can
+  exceed the VRAM left after the weights while every weight layer stays on the
+  GPU (LM Studio auto-fit: `-ngl 999999` with a 150k context on 8 GB).
+  `kv_placement()` computes the headroom and the theoretical overflow, but the
+  host share actually drawn comes
   from the measured `shared_bytes` (WDDM shared GPU memory) capped at the used
   KV, because untouched pool pages cost no RAM. The Insights map tiles the KV
   block against the card's capacity instead (`memory_map_tiles()`, pure and
@@ -460,6 +496,28 @@ look identical. Diagnose in this order; `--once` settles the first two:
   model details panel uses it for its `weights on CPU` / `KV in system RAM`
   notes, but the old stacked bar is gone: the two capacity rows are the picture,
   and a second bar only duplicated them.
+* **Vision is measured, not guessed.** A multimodal model is text weights plus
+  the multimodal projector. llama.cpp passes the projector as a separate
+  `--mmproj` GGUF, so its file size is the vision share; when a conversion
+  bundles the vision tower in the main file, `read_gguf()` sums the tensors
+  matching `v.` / `mm.` / `vision_tower` / `multi_modal_projector` and friends.
+  `memory_map_tiles()` draws it as its own green slice (`SEG_VISION`) and the
+  model details add **Text weights** / **Vision**. `--no-mmproj-offload` moves
+  it to the SYSTEM RAM row; a text-only model shows `--`, never a fabricated
+  encoder.
+* **A speculative draft model is a second allocation.** `--spec-draft-model`
+  (plus `--draft-model` / `-md`) is parsed, its GGUF header is read, and the map
+  draws it as its own magenta slice (`SEG_DRAFT`) next to the target; the model
+  details add a **Draft** cell. It lives in the same process but is a separate
+  entity/legend entry.
+* **KV placement follows the flag, not free VRAM.** `--no-kv-offload` means
+  the cache is on the CPU. `memory_map_tiles(kv_in_vram=False)` keeps the used
+  KV on the SYSTEM RAM row even when the card has room, and `llm_segments()`
+  puts it in `kv_host`. The map labels slices by entity (model name, Vision,
+  draft model, KV cache) and keeps their colours on both rows; the SYSTEM RAM row and the ⚠
+  warning mark the spill. `SEG_CPU` / `SEG_KV_HOST` remain for the Model-details
+  segments and the generic "shared" block, not the LLM map. Never infer KV
+  placement from free VRAM alone.
 * **Model servers are discovered, not assumed.** `parse_server_flags()` reads one
   command line for the whole family - llama.cpp (`-ngl`, `-c`, `-m`), KoboldCpp
   (`--gpulayers`, `--contextsize`, a *positional* `model.gguf`), TGI
@@ -472,9 +530,10 @@ look identical. Diagnose in this order; `--once` settles the first two:
   from the `*_tokens_total` deltas). The winner is cached until it stops
   answering, so a dead server re-discovers on the next tick. vLLM has no slot
   count (`slots_total` stays None); a `/slots` answer must be a JSON *list*.
-* **Segment colours are shared.** `SEG_WEIGHTS` / `SEG_KV` / `SEG_KV_HOST` /
-  `SEG_CPU` / `SEG_ACTIVATION` / `SEG_UNKNOWN` (with `segment_color()`) drive the
-  LLM-Insights memory map. They are deliberately
+* **Segment colours are shared.** `SEG_WEIGHTS` / `SEG_VISION` / `SEG_DRAFT` /
+  `SEG_KV` / `SEG_KV_HOST` / `SEG_CPU` / `SEG_ACTIVATION` / `SEG_UNKNOWN`
+  (with
+  `segment_color()`) drive the LLM-Insights memory map. They are deliberately
   saturated (a test asserts ≥ 4.5:1 contrast on the `#131418` panel).
 * **Diagnostics are part of the product.** Qt messages, thread crashes, sampler
   failures, LLM/native/default-view transitions and the build stamp all go to

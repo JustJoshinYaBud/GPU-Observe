@@ -334,22 +334,34 @@ def kind_color(kind: str) -> QColor:
     return KIND_COLORS.get((kind or "").lower(), QColor("#cbd5e1"))
 
 
-# Stacked LLM memory segments (Model tab, LLM Insights). The old pastel tints
-# (#60a5fa / #a78bfa) and the dark slate (#64748b) blurred into one soft smear on
-# the #131418 panels. These keep the same lightness but full saturation, and the
-# neutral is light enough to read the runtime remainder at a glance.
+# Stacked LLM memory segments (LLM Insights). Hues are deliberately far
+# apart: blue text / green vision / magenta KV / red spill / yellow CPU /
+# near-white runtime. The old blue-teal-violet run read as one cool smear on the
+# #131418 panels, and teal in particular disappeared between blue and violet.
 SEG_WEIGHTS = "#4aa3ff"
-SEG_KV = "#ba7bff"
-SEG_ACTIVATION = "#ff6ec7"
-SEG_UNKNOWN = "#93a1b5"
-# KV-cache pages the driver had to park in system RAM. Deliberately redder and
-# hotter than SEG_KV so a spill cannot be mistaken for ordinary KV occupancy.
-SEG_KV_HOST = "#ff5c7a"
-# Weight layers llama.cpp left on the CPU (-ngl below the layer count). The same
-# amber the per-layer histogram uses, so both tabs name the same thing.
+SEG_VISION = "#4ade80"
+SEG_KV = "#ef4444"
+SEG_ACTIVATION = "#e2e8f0"
+SEG_UNKNOWN = "#94a3b8"
+# Speculative decoding's draft model. It is a second model in the same
+# process, so it gets its own slice/legend entry. Magenta is clear of the
+# blue target model, green Vision, red KV cache and grey other apps.
+SEG_DRAFT = "#d946ef"
+# The KV cache is red wherever it sits: VRAM or system RAM. `SEG_KV_HOST`
+# aliases it for the Model-details segments and the generic "shared" block.
+SEG_KV_HOST = SEG_KV
+# Model weights that live in system RAM: layers beyond -ngl, the excess of a
+# model larger than VRAM, or MoE experts kept on the CPU. The LLM map keeps the
+# model blue on both rows; this orange is for the Model-details segments.
 SEG_CPU = "#f59e0b"
+# The multimodal projector / vision tower. It lives in a separate mmproj GGUF
+# in llama.cpp (or in vision tensors inside the model), so it is measured
+# separately from the text weights. Green is far from the blue text block and
+# the magenta KV block, so the three never blur together.
+SEG_VISION = "#4ade80"
 
 SEGMENT_COLORS = {"weights": SEG_WEIGHTS, "weights_cpu": SEG_CPU,
+                  "vision": SEG_VISION, "draft": SEG_DRAFT,
                   "kv": SEG_KV, "kv_host": SEG_KV_HOST,
                   "activation": SEG_ACTIVATION, "unknown": SEG_UNKNOWN}
 
@@ -357,9 +369,15 @@ SEGMENT_COLORS = {"weights": SEG_WEIGHTS, "weights_cpu": SEG_CPU,
 def segment_color(seg: dict) -> str:
     """Colour for one weights / KV / runtime segment (shared by every view)."""
     kind = (seg.get("kind") or "").lower()
+    if kind == "vision_cpu":
+        return SEG_VISION
+    if kind == "draft_cpu":
+        return SEG_DRAFT
     if kind in SEGMENT_COLORS:
         return SEGMENT_COLORS[kind]
     label = (seg.get("label") or "").lower()
+    if "vision" in label:
+        return SEG_VISION
     if "system ram" in label:
         return SEG_KV_HOST
     if "kv" in label:
@@ -618,6 +636,44 @@ LLM_EXE_HINTS = ("llama-server", "llama.cpp", "llamafile", "vllm", "ollama",
                  "koboldcpp", "llama-cli", "text-generation-launcher",
                  "lm studio", "lmstudio")
 
+# ggml tensor layout: type -> (elements per block, bytes per block). Mirrors
+# ggml_type_size()/ggml_blck_size(); unknown types fall back to 4 bytes/element.
+GGML_TYPE_SIZES = {
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24),
+    8: (32, 34), 9: (32, 40), 10: (256, 84), 11: (256, 110), 12: (256, 144),
+    13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66),
+    17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110),
+    22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4),
+    27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2),
+}
+
+# llama.cpp's mmproj prefixes the vision tower with `v.` and the projector with
+# `mm.`; HF conversions spell the same modules vision_tower / multi_modal_projector.
+_VISION_PREFIXES = ("v.", "mm.", "vit.", "vision.", "visual.", "image_encoder.")
+_VISION_HINTS = ("vision", "visual", "mm_projector", "multi_modal_projector",
+                 "multi_modal", "vision_tower", "vision_model", "image_encoder",
+                 "patch_embed", "image_newline", "image_pos_embed", "vpm")
+
+
+def _tensor_bytes(dims, kind: int) -> int:
+    """Bytes a GGUF tensor occupies, from its dims and ggml type."""
+    elements = _prod(dims)
+    block, width = GGML_TYPE_SIZES.get(kind, (1, 4))
+    blocks = (elements + block - 1) // block if block > 1 else elements
+    return int(blocks * width)
+
+
+def _is_vision_tensor(name: str) -> bool:
+    """True for a vision tower / multimodal projector tensor.
+
+    A text-only GGUF matches none of these, so the vision share stays at zero
+    instead of guessing from the architecture name.
+    """
+    low = (name or "").lower()
+    if low.startswith(_VISION_PREFIXES):
+        return True
+    return any(hint in low for hint in _VISION_HINTS)
+
 
 def _prod(values) -> int:
     total = 1
@@ -744,6 +800,13 @@ def read_gguf(path: str) -> dict:
     heads = _scalar_int(meta.get(prefix + "attention.head_count"))
     kv_heads = _scalar_int(meta.get(prefix + "attention.head_count_kv")) or heads
     params = sum(_prod(dims) for _name, dims, _kind in tensors)
+    tensor_bytes = 0
+    vision_bytes = 0
+    for name, dims, kind in tensors:
+        tensor_size = _tensor_bytes(dims, kind)
+        tensor_bytes += tensor_size
+        if _is_vision_tensor(name):
+            vision_bytes += tensor_size
     elements: dict = {}
     for _name, dims, kind in tensors:
         elements[kind] = elements.get(kind, 0) + _prod(dims)
@@ -764,6 +827,9 @@ def read_gguf(path: str) -> dict:
         "params": params,
         "quant": GGML_TYPE_NAMES.get(main_kind, f"type{main_kind}"),
         "size_bytes": size,
+        "tensor_bytes": tensor_bytes,
+        "vision_bytes": vision_bytes,
+        "text_bytes": max(0, tensor_bytes - vision_bytes),
         "version": version,
     }
     if len(_GGUF_CACHE) >= 16:
@@ -899,56 +965,135 @@ def kv_placement(pool_bytes, weights_in_vram, vram_bytes) -> dict:
             "known": bool(pool > 0 and vram > 0)}
 
 
-def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, kv_used=0.0,
+def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
+                     vision_cpu=0.0, draft_total=0.0, draft_cpu=0.0,
+                     kv_used=0.0, kv_in_vram=True,
                      kv_pool=0.0, vram_total=None, vram_used=None, kv_host=None,
-                     ram_used=0.0, ram_total=None, other_vram=None,
-                     main_label="weights", spill_label="KV",
-                     main_legend=None, spill_legend=None) -> dict:
+                     shared_bytes=None, ram_used=0.0, ram_total=None, other_vram=None,
+                     main_label="weights", draft_label="Draft model",
+                     spill_label="KV", main_legend=None, draft_legend=None,
+                     spill_legend=None) -> dict:
     """Tile the model across the two memories it lives in.
 
     Two rows, each scaled to its own capacity like a disk-usage bar: the card
-    (weights / KV / free) and the machine's RAM (the model's spill / other apps /
-    free). The card is authoritative for the split it implies - a driver cannot
+    (text weights / vision encoder / KV / free) and the machine's RAM (the
+    model's spill / other apps / free). ``weights_total`` is the whole model
+    (text + vision + speculative draft); ``vision_total`` and ``draft_total``
+    are the projector and draft-model shares, so the target, Vision and the
+    draft can be drawn separately.
+
+    The card is authoritative for the split it implies - a driver cannot
     address more VRAM than the card has - while the RAM row prefers the measured
     ``kv_host`` (WDDM shared memory), so its "other apps" slice is whatever the
     OS reports as used minus the model's own share.
 
-    ``weights_cpu`` is trusted only when the caller knows it (llama.cpp's
-    ``-ngl``); a residency estimate belongs in the caption, not in a confident
-    amber block.
+    ``weights_cpu`` / ``vision_cpu`` are trusted only when the caller knows them
+    (llama.cpp's ``-ngl`` and ``--no-mmproj-offload``); a residency estimate
+    belongs in the caption, not in a confident amber block.
+
+    ``kv_in_vram=False`` models llama.cpp's ``--no-kv-offload``: the used KV
+    stays on the SYSTEM RAM row even when the card has room for it.
+
+    ``shared_bytes`` is the process's measured WDDM shared GPU memory. It
+    corrects the theoretical KV split without pretending the driver labels each
+    page: subtract the CPU weights first, then treat the remainder as KV on the
+    host, bounded by the card's room.
     """
+    weights_total = max(0.0, float(weights_total or 0))
     weights_cpu = max(0.0, float(weights_cpu or 0))
-    weights_gpu = max(0.0, float(weights_total or 0) - weights_cpu)
+    vision_total = max(0.0, min(float(vision_total or 0), weights_total))
+    vision_cpu = max(0.0, min(float(vision_cpu or 0), min(weights_cpu, vision_total)))
+    draft_total = max(0.0, min(float(draft_total or 0), weights_total))
+    draft_cpu = max(0.0, min(float(draft_cpu or 0), min(weights_cpu, draft_total)))
+
+    weights_gpu = max(0.0, weights_total - weights_cpu)
+    vision_gpu = max(0.0, vision_total - vision_cpu)
+    draft_gpu = max(0.0, draft_total - draft_cpu)
+    if vision_gpu + draft_gpu > weights_gpu:
+        # keep the draft first, then Vision; the target text takes the rest
+        draft_gpu = min(draft_gpu, weights_gpu)
+        draft_cpu = max(0.0, draft_total - draft_gpu)
+        vision_gpu = max(0.0, weights_gpu - draft_gpu)
+        vision_cpu = max(0.0, vision_total - vision_gpu)
+    text_gpu = max(0.0, weights_gpu - vision_gpu - draft_gpu)
+    text_cpu = max(0.0, weights_cpu - vision_cpu - draft_cpu)
+
     boundary = float(vram_total) if vram_total else None
     if boundary is not None and weights_gpu > boundary:
-        # weights alone cannot fit: treat the excess as CPU-resident
-        weights_cpu += weights_gpu - boundary
-        weights_gpu = boundary
-    kv_remaining = max(0.0, float(kv_used or 0))
+        # the model cannot fit: shed target text first, then Vision, then the
+        # draft (the draft is the smallest and the most latency-sensitive)
+        excess = weights_gpu - boundary
+        shed = min(excess, text_gpu)
+        text_gpu -= shed
+        text_cpu += shed
+        excess -= shed
+        shed = min(excess, vision_gpu)
+        vision_gpu -= shed
+        vision_cpu += shed
+        excess -= shed
+        shed = min(excess, draft_gpu)
+        draft_gpu -= shed
+        draft_cpu += shed
+        weights_gpu = text_gpu + vision_gpu + draft_gpu
+        weights_cpu = text_cpu + vision_cpu + draft_cpu
+    kv_used = max(0.0, float(kv_used or 0))
+    kv_remaining = kv_used
     kv_vram = kv_remaining
+    room = 0.0
     free = 0.0
     measured_vram = float(vram_used) if vram_used else 0.0
     if boundary is not None:
-        room = boundary - weights_gpu
+        room = max(0.0, boundary - weights_gpu)
         if measured_vram > weights_gpu:
             # trust the driver's own used figure so the row's fill matches its %
             room = min(room, measured_vram - weights_gpu)
-        kv_vram = max(0.0, min(kv_remaining, room))
-        kv_remaining -= kv_vram
-        free = max(0.0, boundary - weights_gpu - kv_vram)
-    else:
+        if kv_in_vram:
+            kv_vram = max(0.0, min(kv_remaining, room))
+            kv_remaining -= kv_vram
+        else:
+            kv_vram = 0.0
+    elif kv_in_vram:
         # no capacity known: one violet strip, the caption carries the spill
         kv_remaining = 0.0
+    else:
+        kv_vram = 0.0
+
+    # WDDM shared pages are the ground truth for "how much is host-backed",
+    # but they are not labelled. Subtract the CPU-resident weights first, then
+    # treat the remainder as KV on the host and move the theoretical split
+    # toward that measurement, bounded by the card's room.
+    if shared_bytes is not None and kv_in_vram:
+        measured_host = max(0.0, float(shared_bytes) - weights_cpu)
+        measured_host = min(measured_host, kv_used)
+        if measured_host < kv_remaining:
+            move = min(kv_remaining - measured_host,
+                       max(0.0, room - kv_vram))
+            kv_vram += move
+            kv_remaining -= move
+        elif measured_host > kv_remaining:
+            move = min(measured_host - kv_remaining, kv_vram)
+            kv_vram -= move
+            kv_remaining += move
+    free = (max(0.0, boundary - weights_gpu - kv_vram)
+            if boundary is not None else 0.0)
 
     used = max(0.0, float(ram_used or 0))
     total = float(ram_total) if ram_total else None
-    host = float(kv_host) if kv_host is not None else kv_remaining
-    host = max(0.0, host)
+    if kv_host is not None:
+        # Explicit override: the generic VRAM map passes the whole measured
+        # "shared" block here, which may include CPU weights, not just KV.
+        host = max(0.0, float(kv_host))
+    else:
+        host = max(0.0, min(kv_remaining, kv_used))
     if used:
         host = min(host, used)
         weights_ram = min(weights_cpu, used - host)
     else:
         weights_ram = weights_cpu
+    ram_vision = min(vision_cpu, weights_ram)
+    remaining = max(0.0, weights_ram - ram_vision)
+    ram_draft = min(draft_cpu, remaining)
+    ram_text = max(0.0, remaining - ram_draft)
     other = max(0.0, used - host - weights_ram)
     ram_free = max(0.0, total - used) if total is not None else 0.0
     if other_vram is None:
@@ -956,14 +1101,22 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, kv_used=0.0,
     else:
         vram_other = max(0.0, float(other_vram))
     return {"weights_vram": weights_gpu,
+            "text_vram": text_gpu,
+            "vision_vram": vision_gpu,
+            "draft_vram": draft_gpu,
+            "draft_cpu": draft_cpu,
             "vram_other": vram_other,
             "main_label": main_label,
             "spill_label": spill_label,
             "main_legend": main_legend or main_label,
+            "draft_label": draft_label,
+            "draft_legend": draft_legend or draft_label,
             "spill_legend": spill_legend or f"{spill_label} in system RAM",
             "kv_vram": kv_vram,
             "kv_host": kv_remaining,
             "weights_cpu": weights_cpu,
+            "text_cpu": text_cpu,
+            "vision_cpu": vision_cpu,
             "kv_reserved": max(0.0, float(kv_pool or 0) - float(kv_used or 0)),
             "free_vram": free,
             "boundary": boundary,
@@ -971,6 +1124,9 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, kv_used=0.0,
             "content": weights_gpu + kv_vram + kv_remaining + weights_cpu,
             "ram_kv": host,
             "ram_weights": weights_ram,
+            "ram_text": ram_text,
+            "ram_vision": ram_vision,
+            "ram_draft": ram_draft,
             "ram_other": other,
             "ram_free": ram_free,
             "ram_used": used,
@@ -979,42 +1135,67 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, kv_used=0.0,
 
 def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
                  kv_used_bytes=None) -> list[dict]:
-    """Model-tab segments, split by *where* each allocation lives.
+    """Model-tab segments, split by *what* each allocation is and *where* it lives.
 
-    ``weights`` / ``weights on CPU`` (from ``-ngl``), ``KV in VRAM`` /
-    ``KV in system RAM`` (the measured shared GPU memory) / ``KV reserved`` (the
-    pool not touched yet), then the runtime remainder inside dedicated VRAM.
+    The old bar only knew ``weights``; the model details now split that slice
+    into the text transformer and the multimodal projector / vision tower
+    (``llm['vision']['bytes']``), then ``KV in VRAM`` / ``KV in system RAM``
+    (the measured shared GPU memory) / ``KV reserved`` (the pool not touched
+    yet), then the runtime remainder inside dedicated VRAM.
 
     ``kv_used_bytes=None`` means there is no live occupancy reading (the worker
     payload), so the whole pool counts as used. The UI passes the value derived
     from ``/slots`` so the reserved slice is not over-reported.
 
-    Only ``-ngl`` is trusted here: a residency estimate on this bar would paint
-    a confident amber block from numbers the Insights tab already labels ``≈``.
+    Only ``-ngl`` is trusted for the text share: a residency estimate on this
+    bar would paint a confident amber block from numbers the Insights tab
+    already labels ``≈``. The vision projector is offloaded unless the server
+    was started with ``--no-mmproj-offload``.
     """
     model = (llm.get("models") or [{}])[0]
-    weights = float(model.get("size_bytes") or 0)
+    flags = llm.get("flags") or {}
+    vision = llm.get("vision") or {}
+    # `text_bytes` is already net of any vision tensors bundled in the model;
+    # only fall back to the file size when the vision block is absent.
+    text_bytes = float(vision.get("text_bytes") or model.get("size_bytes") or 0)
+    vision_bytes = (0.0 if flags.get("mmproj_disabled")
+                    else max(0.0, float(vision.get("bytes") or 0)))
     pool = float((llm.get("n_ctx") or 0) * (llm.get("kv_bytes_per_token") or 0))
     layers = int(model.get("layers") or 0)
-    split = offload_split(llm.get("flags") or {}, layers, weights_bytes=weights,
+    split = offload_split(flags, layers, weights_bytes=text_bytes,
                           vram_bytes=vram_bytes, ready=False)
     share = (split["gpu"] / split["total"]) if (split["known"] and split["total"]) else 1.0
-    weights_gpu = weights * share
-    weights_cpu = max(0.0, weights - weights_gpu)
+    text_gpu = text_bytes * share
+    text_cpu = max(0.0, text_bytes - text_gpu)
+    if vision_bytes and not flags.get("no_mmproj_offload"):
+        vision_gpu, vision_cpu = vision_bytes, 0.0
+    else:
+        vision_gpu, vision_cpu = 0.0, vision_bytes
+    weights_gpu = text_gpu + vision_gpu
     used = pool if kv_used_bytes is None else max(0.0, min(pool, float(kv_used_bytes)))
-    host = min(used, float(shared_bytes or 0))
+    if flags.get("kv_offload") is False:
+        host = used               # --no-kv-offload: the whole cache is on the CPU
+    else:
+        host = min(used, float(shared_bytes or 0))
     kv_vram = max(0.0, used - host)
     exact = bool(split["known"])
 
     segments = []
-    if weights_gpu > 0:
-        segments.append({"label": "weights", "bytes": weights_gpu,
+    if text_gpu > 0:
+        label = "text weights" if vision_bytes else "weights"
+        segments.append({"label": label, "bytes": text_gpu,
                          "kind": "weights", "exact": exact})
-    if weights_cpu > 0:
+    if vision_gpu > 0:
+        segments.append({"label": "vision encoder", "bytes": vision_gpu,
+                         "kind": "vision", "exact": True})
+    if text_cpu > 0:
         label = (f"weights on CPU ({split['cpu']}/{split['total']} layers)"
                  if split["known"] else "weights on CPU")
-        segments.append({"label": label, "bytes": weights_cpu,
+        segments.append({"label": label, "bytes": text_cpu,
                          "kind": "weights_cpu", "exact": exact})
+    if vision_cpu > 0:
+        segments.append({"label": "vision on CPU", "bytes": vision_cpu,
+                         "kind": "vision_cpu", "exact": True})
     if kv_vram > 0:
         segments.append({"label": "KV in VRAM", "bytes": kv_vram,
                          "kind": "kv", "exact": False})
@@ -1047,6 +1228,11 @@ _PORT_FLAGS = {"--port", "-p"}
 _HOST_FLAGS = {"--host", "--listen", "--listen-host"}
 _BATCH_FLAGS = {"--batch-size", "-b", "--n-batch"}
 _SPLIT_FLAGS = {"--tensor-split", "-ts"}
+# The multimodal projector (vision encoder + projector) is a separate GGUF in
+# llama.cpp and the llama.cpp family; LM Studio passes its path here.
+_MMPROJ_FLAGS = {"--mmproj", "--mmproj-file", "--mmproj-path", "--clip-model"}
+# Speculative decoding's draft model (target model stays in --model).
+_DRAFT_MODEL_FLAGS = {"--spec-draft-model", "--draft-model", "--model-draft", "-md"}
 
 
 def is_gguf(path: str) -> bool:
@@ -1067,9 +1253,11 @@ def parse_server_flags(cmd: list[str]) -> dict:
     ``--model-id`` / ``--max-total-tokens``. vLLM: ``--model`` (an HF id or a
     directory) / ``--max-model-len``.
 
-    Returns only the keys that were present: ``model_path``, ``host``, ``port``,
-    ``ctx``, ``n_gpu_layers``, ``n_batch``, ``flash_attn``, ``tensor_split``,
-    ``ctk``, ``ctv``.
+    Returns only the keys that were present: ``model_path``, ``mmproj_path``,
+    ``draft_path``, ``host``, ``port``, ``ctx``, ``n_gpu_layers``, ``n_batch``,
+    ``flash_attn``, ``tensor_split``, ``ctk``, ``ctv``, ``kv_offload``,
+    ``n_cpu_moe``, ``load_mode``, ``spec_type``, ``no_mmproj_offload``,
+    ``mmproj_disabled``.
     """
     out: dict = {}
     for index, arg in enumerate(cmd):
@@ -1104,11 +1292,34 @@ def parse_server_flags(cmd: list[str]) -> dict:
             out["ctk"] = following
         elif low in ("--cache-type-v", "-ctv") and following:
             out["ctv"] = following
+        elif low == "--kv-offload":
+            out["kv_offload"] = True
+        elif low == "--no-kv-offload":
+            out["kv_offload"] = False
+        elif low == "--n-cpu-moe" and following:
+            value = _int_or_none(following)
+            if value is not None:
+                out["n_cpu_moe"] = value
+        elif low == "--load-mode" and following:
+            out["load_mode"] = following
+        elif low == "--spec-type" and following:
+            out["spec_type"] = following
+        elif low in _MMPROJ_FLAGS and following:
+            out["mmproj_path"] = following
+        elif low in _DRAFT_MODEL_FLAGS and following:
+            out["draft_path"] = following
+        elif low == "--no-mmproj-offload":
+            out["no_mmproj_offload"] = True
+        elif low == "--no-mmproj":
+            out["mmproj_disabled"] = True
 
     if "model_path" not in out:
         # KoboldCpp and `llama-server model.gguf` pass the file positionally.
+        # Skip the --mmproj value: it is also a .gguf and often comes first.
+        mmproj = out.get("mmproj_path")
+        draft = out.get("draft_path")
         for arg in cmd:
-            if arg.startswith("-"):
+            if arg.startswith("-") or (mmproj and arg == mmproj) or (draft and arg == draft):
                 continue
             if arg.lower().endswith(".gguf") or is_gguf(arg):
                 out["model_path"] = arg
@@ -1227,7 +1438,7 @@ def llm_process_info(pid: int) -> dict:
     port = parsed.get("port")
     ctx = parsed.get("ctx")
     flags = {key: value for key, value in parsed.items()
-             if key not in ("model_path", "host")}
+             if key not in ("model_path", "host", "mmproj_path", "draft_path")}
 
     if model_path and not os.path.isfile(model_path):
         model_path = None
@@ -1245,6 +1456,64 @@ def llm_process_info(pid: int) -> dict:
     n_ctx = ctx or model.get("ctx_train") or 0
     kv_per_token = estimate_kv_bytes_per_token(model, flags)
 
+    # A multimodal model is two allocations: the text transformer in the model
+    # GGUF and the vision tower/projector in a separate mmproj file (llama.cpp
+    # family). Some conversions bundle the vision tensors in the main GGUF; use
+    # that when no mmproj was passed. Never double-count the two.
+    mmproj_path = None if flags.get("mmproj_disabled") else parsed.get("mmproj_path")
+    if mmproj_path and not os.path.isfile(mmproj_path):
+        mmproj_path = None
+    mmproj = read_gguf(mmproj_path) if mmproj_path else {}
+    mmproj_bytes = int(mmproj.get("size_bytes") or 0) if mmproj else 0
+    if mmproj_path and not mmproj_bytes:
+        try:
+            mmproj_bytes = os.path.getsize(mmproj_path)
+        except OSError:
+            mmproj_bytes = 0
+    model_vision_bytes = int(model.get("vision_bytes") or 0)
+    model_size = int(model.get("size_bytes") or 0)
+    if mmproj_bytes:
+        vision = {"bytes": mmproj_bytes, "text_bytes": model_size,
+                  "source": "mmproj", "mmproj_path": mmproj_path,
+                  "mmproj_bytes": mmproj_bytes,
+                  "mmproj_name": mmproj.get("name") or os.path.basename(mmproj_path),
+                  "mmproj_quant": mmproj.get("quant") or None,
+                  "model_vision_bytes": 0}
+    elif model_vision_bytes:
+        vision = {"bytes": model_vision_bytes,
+                  "text_bytes": max(0, model_size - model_vision_bytes),
+                  "source": "tensors", "mmproj_path": None,
+                  "mmproj_bytes": 0, "model_vision_bytes": model_vision_bytes}
+    else:
+        vision = {"bytes": 0, "text_bytes": model_size, "source": "none",
+                  "mmproj_path": None, "mmproj_bytes": 0,
+                  "model_vision_bytes": 0}
+
+    # Speculative decoding loads a second, smaller model in the same process
+    # (--spec-draft-model). It gets its own slice in the map, so read its GGUF
+    # header too rather than treating its bytes as unexplained process memory.
+    draft_path = parsed.get("draft_path")
+    if draft_path and not os.path.isfile(draft_path):
+        draft_path = None
+    draft_model = read_gguf(draft_path) if draft_path else {}
+    draft = {}
+    if draft_path:
+        try:
+            draft_size = int(draft_model.get("size_bytes") or
+                             os.path.getsize(draft_path))
+        except OSError:
+            draft_size = 0
+        draft = {
+            "path": draft_path,
+            "name": (draft_model.get("name") or
+                     os.path.splitext(os.path.basename(draft_path))[0]),
+            "size_bytes": draft_size,
+            "quant": draft_model.get("quant") or "",
+            "layers": draft_model.get("layers") or 0,
+            "ctx_train": draft_model.get("ctx_train") or 0,
+            "kv_bytes_per_token": estimate_kv_bytes_per_token(draft_model, flags),
+        }
+
     return {
         "flags": flags,
         # The port can be unknown (Ollama's runner is given a random one): the
@@ -1254,6 +1523,8 @@ def llm_process_info(pid: int) -> dict:
         "server_source": "command line" if port else "process scan",
         "n_ctx": n_ctx,
         "models": [model] if model else [],
+        "vision": vision,
+        "draft": draft,
         "kv_bytes_per_token": kv_per_token,
         "segments": [],
         "notes": notes,
@@ -1748,6 +2019,130 @@ def helper_exe() -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# One window, one helper: process-lifetime guards
+# ---------------------------------------------------------------------------
+
+_SINGLE_INSTANCE_MUTEX = None
+_KILL_ON_CLOSE_JOB = None
+
+
+class SingleInstanceError(RuntimeError):
+    """Another GPU-Observe window already owns the single-instance mutex."""
+
+
+def acquire_single_instance() -> bool:
+    """True when this process may open the window.
+
+    A named mutex is released by the OS when the process exits, so a crash
+    leaves no stale lock. ``--once`` never creates a window and is unaffected;
+    ``--shot`` creates one, so close the interactive app before taking a shot.
+    """
+    global _SINGLE_INSTANCE_MUTEX
+    if os.name != "nt":
+        return True
+    if _SINGLE_INSTANCE_MUTEX:
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                          ctypes.c_wchar_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.CreateMutexW(
+            None, False, "Local\\GPU-Observe-single-instance")
+        if not handle:
+            return True
+        if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return False
+        _SINGLE_INSTANCE_MUTEX = handle
+        return True
+    except Exception:
+        return True
+
+
+def _kill_on_close_job():
+    """Create (once) a job that kills its children when this process exits."""
+    global _KILL_ON_CLOSE_JOB
+    if os.name != "nt":
+        return None
+    if _KILL_ON_CLOSE_JOB:
+        return _KILL_ON_CLOSE_JOB
+    try:
+        import ctypes
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                        ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong),
+                        ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong),
+                        ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                        ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", ctypes.c_uint32),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", ctypes.c_uint32),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", ctypes.c_uint32),
+                        ("SchedulingClass", ctypes.c_uint32)]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation",
+                         JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                        ("IoInfo", IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000   # KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                     ctypes.c_void_p,
+                                                     ctypes.c_uint32]
+        if not kernel32.SetInformationJobObject(
+                ctypes.c_void_p(job), 9, ctypes.byref(info),
+                ctypes.sizeof(info)):
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+            return None
+        _KILL_ON_CLOSE_JOB = job
+        return job
+    except Exception:
+        return None
+
+
+def assign_to_kill_job(proc) -> None:
+    """Put a child in the kill-on-close job; fail open on any error."""
+    if os.name != "nt" or proc is None:
+        return
+    job = _kill_on_close_job()
+    handle = getattr(proc, "_handle", None)
+    if not job or not handle:
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p,
+                                                      ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject(ctypes.c_void_p(job),
+                                          ctypes.c_void_p(int(handle)))
+    except Exception:
+        pass
+
+
 def map_gpu_payload(gpu: dict) -> dict:
     """Turn one GPU of the sensor host's JSON into the dashboard sensor dict.
 
@@ -2072,12 +2467,16 @@ class SensorHost(QThread):
         exe = helper_exe()
         if not exe:
             raise RuntimeError("sensor helper is missing (helper/sensor-host.exe)")
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             [exe, str(int(self.interval * 1000))],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL, text=True, bufsize=1,
             creationflags=NO_WINDOW,
         )
+        # Job object with KILL_ON_JOB_CLOSE: even os._exit / a crash takes the
+        # helper with us, so a hard-exited test run cannot orphan it.
+        assign_to_kill_job(proc)
+        return proc
 
     def run(self) -> None:
         restarts = 0
@@ -3155,11 +3554,13 @@ class HistoryChart(QWidget):
 class MemoryMap(QWidget):
     """Two disk-usage bars: the card, and the machine's RAM.
 
-    Row one is the card at its own capacity - weights (blue), the KV it holds
-    (violet), free. Row two is system RAM at *its* capacity - the model's spill
-    (KV in red, CPU-resident weights in amber), everything else running, free.
-    Each row is scaled to its own total, so the gutter carries the capacity and
-    the fill percentage; the shared palette is what links the two rows.
+    Row one is the card at its own capacity - the model (blue), Vision (green),
+    the speculative draft model (magenta), the KV cache (red), free. Row two is
+    system RAM at *its* capacity - the
+    same entities when they spill, plus other apps and free. The colour follows
+    the entity across both rows; the row, not the colour, says it spilled. Each
+    row is scaled to its own total, so the gutter carries the capacity and the
+    fill percentage.
     """
 
     OTHER = "#59637a"
@@ -3201,7 +3602,8 @@ class MemoryMap(QWidget):
             for width, colour, text, dark_text in segments:
                 if width <= 0:
                     continue
-                w = width * scale
+                # A tiny but real spill must not vanish into the border.
+                w = max(width * scale, 2.0)
                 p.setBrush(QColor(colour))
                 p.drawRect(QRectF(x, rect.top(), w, rect.height()))
                 if text:
@@ -3239,17 +3641,18 @@ class MemoryMap(QWidget):
                        "waiting for processes on this GPU…")
             return
 
-        entries = [(tiles.get("main_legend", "weights"), SEG_WEIGHTS)]
-        if tiles.get("vram_other", 0) > 0:
-            entries.append(("other apps", self.OTHER))
-        if tiles["kv_vram"] > 0:
-            entries.append(("KV in VRAM", SEG_KV))
-        if tiles.get("ram_kv", 0) > 0:
-            entries.append((tiles.get("spill_legend", "KV in system RAM"), SEG_KV_HOST))
-        if tiles.get("ram_weights", 0) > 0:
-            entries.append(("on CPU", SEG_CPU))
-        if tiles.get("ram_other", 0) > 0 and not tiles.get("vram_other", 0) > 0:
-            entries.append(("other apps", self.OTHER))
+        kv_is_cache = tiles.get("spill_label") == "KV cache"
+        kv_text = tiles.get("spill_legend") or tiles.get("spill_label", "KV")
+        kv_colour = SEG_KV if kv_is_cache else SEG_KV_HOST
+        entries = [(tiles.get("main_legend", "model"), SEG_WEIGHTS)]
+        if tiles.get("vision_vram", 0) > 0 or tiles.get("ram_vision", 0) > 0:
+            entries.append(("Vision", SEG_VISION))
+        if tiles.get("draft_vram", 0) > 0 or tiles.get("ram_draft", 0) > 0:
+            entries.append((tiles.get("draft_legend", "Draft model"), SEG_DRAFT))
+        if tiles.get("kv_vram", 0) > 0 or tiles.get("ram_kv", 0) > 0:
+            entries.append((kv_text, kv_colour))
+        if (tiles.get("vram_other", 0) > 0 or tiles.get("ram_other", 0) > 0):
+            entries.append(("Other apps", self.OTHER))
         legend_x = outer.left() + 12 + p.fontMetrics().horizontalAdvance("Memory map") + 16
         p.setFont(QFont("Segoe UI", 8))
         for text, colour in entries:
@@ -3285,15 +3688,27 @@ class MemoryMap(QWidget):
         p.drawText(QRectF(gutter, row1 + 11, 92, 11),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    f"{gb(vram_total)} - {share}" if share else gb(vram_total))
-        main_label = tiles.get("main_label", "weights")
-        spill_label = tiles.get("spill_label", "KV")
-        self._row(p, QRectF(x0, row1, x1 - x0, row_h), [
-            (weights, SEG_WEIGHTS, f"{main_label} {gb(weights)}", True),
-            (kv, SEG_KV, f"{spill_label} {gb(kv)}", True),
+        main_label = tiles.get("main_label", "model")
+        text_vram = tiles.get("text_vram", weights)
+        vision_vram = tiles.get("vision_vram", 0.0)
+        vram_segments = []
+        if text_vram > 0:
+            vram_segments.append((text_vram, SEG_WEIGHTS,
+                                  f"{main_label} {gb(text_vram)}", True))
+        if vision_vram > 0:
+            vram_segments.append((vision_vram, SEG_VISION,
+                                  f"Vision {gb(vision_vram)}", True))
+        draft_vram = tiles.get("draft_vram", 0.0)
+        if draft_vram > 0:
+            vram_segments.append((draft_vram, SEG_DRAFT,
+                                  tiles.get("draft_label", "Draft model"), True))
+        vram_segments += [
+            (kv, SEG_KV, f"KV cache {gb(kv)}", True),
             (tiles.get("vram_other", 0), self.OTHER,
-             f"other apps {gb(tiles.get('vram_other', 0))}", False),
+             f"Other apps {gb(tiles.get('vram_other', 0))}", False),
             (tiles["free_vram"], "#22252c", f"free {gb(tiles['free_vram'])}", False),
-        ], vram_total)
+        ]
+        self._row(p, QRectF(x0, row1, x1 - x0, row_h), vram_segments, vram_total)
 
         used = tiles.get("ram_used") or 0.0
         ram_total = tiles.get("ram_total") or (tiles["ram_kv"] + tiles["ram_weights"]
@@ -3308,12 +3723,26 @@ class MemoryMap(QWidget):
         p.drawText(QRectF(gutter, row2 + 11, 92, 11),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    f"{gb(ram_total)} - {share}" if share else gb(ram_total))
-        self._row(p, QRectF(x0, row2, x1 - x0, row_h), [
-            (tiles["ram_kv"], SEG_KV_HOST, f"{spill_label} {gb(tiles['ram_kv'])}", True),
-            (tiles["ram_weights"], SEG_CPU, f"CPU {gb(tiles['ram_weights'])}", True),
-            (tiles["ram_other"], self.OTHER, f"other apps {gb(tiles['ram_other'])}", False),
+        ram_vision = tiles.get("ram_vision", 0.0)
+        ram_text = tiles.get("ram_text", tiles["ram_weights"])
+        ram_segments = [
+            (tiles["ram_kv"], kv_colour, f"{kv_text} {gb(tiles['ram_kv'])}", True),
+        ]
+        if ram_vision > 0:
+            ram_segments.append((ram_vision, SEG_VISION,
+                                 f"Vision {gb(ram_vision)}", True))
+        ram_draft = tiles.get("ram_draft", 0.0)
+        if ram_draft > 0:
+            ram_segments.append((ram_draft, SEG_DRAFT,
+                                 tiles.get("draft_label", "Draft model"), True))
+        if ram_text > 0:
+            ram_segments.append((ram_text, SEG_WEIGHTS,
+                                 f"{main_label} {gb(ram_text)}", True))
+        ram_segments += [
+            (tiles["ram_other"], self.OTHER, f"Other apps {gb(tiles['ram_other'])}", False),
             (tiles["ram_free"], "#22252c", f"free {gb(tiles['ram_free'])}", False),
-        ], ram_total)
+        ]
+        self._row(p, QRectF(x0, row2, x1 - x0, row_h), ram_segments, ram_total)
 
         if self.caption:
             p.setPen(QColor("#6e7686"))
@@ -3563,7 +3992,15 @@ QGroupBox { font-size: 11px; font-weight: 600; color: #98a2b3; padding-top: 8px;
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, view=None, interval: float | None = None) -> None:
+    def __init__(self, view=None, interval: float | None = None,
+                 quiet: bool = False) -> None:
+        if not acquire_single_instance():
+            if not quiet:
+                QMessageBox.information(
+                    None, APP_NAME,
+                    "GPU-Observe is already running. Close the existing window "
+                    "before opening another one.")
+            raise SingleInstanceError()
         super().__init__()
         self.view = view                 # None = every GPU combined
         # Until the first real adapter list arrives, view=None only means "not
@@ -3581,7 +4018,12 @@ class MainWindow(QMainWindow):
         self._view_sensors: dict = {}
         self.last_payload: dict = {}
         self._llm_procs: list[dict] = []
-        self._llm_index = 0
+        self._llm_pin_pid = None
+        # The LLM map is computed once per tick and reused by VRAM Insights so
+        # both tabs split weights spill and KV spill the same way.
+        self._llm_tiles: dict | None = None
+        self._llm_tiles_pid = None
+        self._llm_tiles_caption = ""
 
         self.setWindowTitle("GPU Observe")
         screen = QApplication.primaryScreen()
@@ -3828,15 +4270,6 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(10, 8, 10, 10)
         outer.setSpacing(8)
 
-        pick = QHBoxLayout()
-        pick.setSpacing(8)
-        pick.addWidget(QLabel("Process:"))
-        self.model_picker = QComboBox()
-        self.model_picker.setMinimumWidth(320)
-        self.model_picker.currentIndexChanged.connect(self._on_model_pick)
-        pick.addWidget(self.model_picker, 1)
-        outer.addLayout(pick)
-
         inner = QWidget()
         inner.setStyleSheet("background-color: #131418;")
         self.model_body = QVBoxLayout(inner)
@@ -3859,9 +4292,9 @@ class MainWindow(QMainWindow):
         self.model_body.addLayout(self.model_grid)
         self._model_cells: dict[str, QLabel] = {}
 
-        for idx, key in enumerate(("Architecture", "Quantisation", "Parameters",
-                                   "Layers", "Context", "KV per token", "Server",
-                                   "Evidence")):
+        for idx, key in enumerate(("Architecture", "Quantisation", "Text weights",
+                                   "Vision", "Draft", "Parameters", "Layers",
+                                   "Context", "KV per token", "Server", "Evidence")):
             cap = QLabel(key.upper())
             cap.setObjectName("CardCaption")
             val = QLabel("--")
@@ -4209,9 +4642,9 @@ class MainWindow(QMainWindow):
         self._apply_brand()
         self._update_cards(snap, sensors, pcie)
         self._update_charts(view_groups, system)
-        self._update_processes(snap)
         self._update_model(everywhere["snap"])
         self._update_llm_insights(everywhere["snap"])
+        self._update_processes(snap)
         self._update_info_caption(snap, sensors, pcie, system)
 
         stamp = time.strftime("%H:%M:%S", time.localtime(payload.get("when") or time.time()))
@@ -4561,17 +4994,34 @@ class MainWindow(QMainWindow):
         dedicated = float(top.get("vram_bytes") or 0)
         shared = float(top.get("shared_bytes") or 0)
         system = self.last_payload.get("system") or {}
-        tiles = memory_map_tiles(weights_total=dedicated,
-                                 vram_total=snap.get("vram_total"),
-                                 vram_used=snap.get("vram_used"),
-                                 kv_host=shared,
-                                 ram_used=system.get("ram_used") or 0,
-                                 ram_total=system.get("ram_total"),
-                                 main_label=name, spill_label="shared",
-                                 main_legend="VRAM used")
-        caption = f"{name}: {gb(dedicated)} VRAM"
-        if shared > 64 * MIB:
-            caption += f"  ·  {gb(shared)} in system RAM"
+        top_llm = top.get("llm") or {}
+        llm_tiles = getattr(self, "_llm_tiles", None)
+        if (top_llm and llm_tiles
+                and getattr(self, "_llm_tiles_pid", None) == top.get("pid")):
+            # Reuse the LLM map: it already separates model spill (weights on
+            # CPU) from KV spill (--no-kv-offload or measured shared pages).
+            tiles = dict(llm_tiles)
+            caption = (f"{name}: {gb(dedicated)} VRAM  ·  "
+                       f"{getattr(self, '_llm_tiles_caption', '')}")
+        else:
+            top_flags = top_llm.get("flags") or {}
+            vision = top_llm.get("vision") or {}
+            vision_total = (0.0 if top_flags.get("no_mmproj_offload")
+                            else min(float(vision.get("bytes") or 0), dedicated))
+            tiles = memory_map_tiles(weights_total=dedicated,
+                                     vision_total=vision_total,
+                                     vram_total=snap.get("vram_total"),
+                                     vram_used=snap.get("vram_used"),
+                                     kv_host=shared,
+                                     ram_used=system.get("ram_used") or 0,
+                                     ram_total=system.get("ram_total"),
+                                     main_label=name, spill_label="shared",
+                                     main_legend="VRAM used")
+            caption = f"{name}: {gb(dedicated)} VRAM"
+            if vision_total > 0:
+                caption += f"  ·  {gb(vision_total)} vision"
+            if shared > 64 * MIB:
+                caption += f"  ·  {gb(shared)} in system RAM"
         if shared > 256 * MIB:
             caption += "  ·  ⚠ spilling out of VRAM"
         caption += (f"  ·  {len(procs)} process{'es' if len(procs) != 1 else ''}"
@@ -4699,9 +5149,10 @@ class MainWindow(QMainWindow):
         if not (0 <= row < len(rows_cache)):
             return
         pid = rows_cache[row].get("pid")
-        for index, proc in enumerate(self._llm_procs):
+        for proc in self._llm_procs:
             if proc.get("pid") == pid:
-                self.model_picker.setCurrentIndex(index)
+                self._llm_pin_pid = pid
+                self._render_model(proc, self._view_snap)
                 self.tabs.setCurrentWidget(self.model_page)
                 return
         set_label_text(
@@ -4727,25 +5178,14 @@ class MainWindow(QMainWindow):
         procs.sort(key=lambda p: (p.get("vram_bytes") or 0), reverse=True)
 
         signature = [(p.get("pid"), (p.get("llm") or {}).get("n_ctx")) for p in procs]
-        previous = [self.model_picker.itemData(i) for i in range(self.model_picker.count())]
-
-        if signature != previous:
-            self.model_picker.blockSignals(True)
-            self.model_picker.clear()
-            for proc in procs:
-                label = self._proc_detail(proc) or f"{proc.get('name')} ({proc.get('pid')})"
-                self.model_picker.addItem(f"{proc.get('name')}  ·  {label}", (proc.get("pid"), (proc.get("llm") or {}).get("n_ctx")))
-            self._llm_index = min(self._llm_index, max(0, len(procs) - 1))
-            if self.model_picker.count():
-                # keep signals blocked: _on_model_pick indexes _llm_procs, which
-                # still holds the previous list until the line below
-                self.model_picker.setCurrentIndex(self._llm_index)
-            self.model_picker.blockSignals(False)
+        if signature != getattr(self, "_llm_sig", None):
+            self._llm_sig = signature
             log_event("llm view: " + (", ".join(f"{p.get('name')}({p.get('pid')})"
                                                 for p in procs) or "none"))
 
         self._llm_procs = procs
         if not procs:
+            self._llm_pin_pid = None
             set_label_text(self.model_title, "No model detected")
             set_label_text(
                 self.model_sub,
@@ -4755,23 +5195,23 @@ class MainWindow(QMainWindow):
             for cell in self._model_cells.values():
                 set_label_text(cell, "--")
             set_label_text(self.model_notes, "")
-            self.model_picker.setEnabled(False)
             return
 
-        self.model_picker.setEnabled(True)
-        self._llm_index = min(self.model_picker.currentIndex(), len(procs) - 1)
-        self._render_model(procs[self._llm_index], snap)
-
-    def _on_model_pick(self, index: int) -> None:
-        if 0 <= index < len(self._llm_procs):
-            self._llm_index = index
-            snap = self._view_snap
-            self._render_model(self._llm_procs[index], snap)
+        # The picker is gone: default to the process holding the most VRAM.
+        # Double-clicking an LLM row in VRAM Insights pins that process until
+        # it disappears.
+        chosen = None
+        if self._llm_pin_pid is not None:
+            chosen = next((p for p in procs if p.get("pid") == self._llm_pin_pid), None)
+            if chosen is None:
+                self._llm_pin_pid = None
+        self._render_model(chosen or procs[0], snap)
 
     def _render_model(self, proc: dict, snap: dict) -> None:
         llm = proc.get("llm") or {}
         models = llm.get("models") or []
         model = models[0] if models else {}
+        model_name = model.get("name") or "Model"
 
         title = model.get("name") or self._proc_detail(proc) or proc.get("name") or "Model"
         if model.get("quant"):
@@ -4796,6 +5236,12 @@ class MainWindow(QMainWindow):
         kv_used = (kv_per_token * tokens) if (kv_per_token and tokens) else None
         segments = llm_segments(llm, proc.get("vram_bytes"), proc.get("shared_bytes"),
                                 kv_used_bytes=kv_used)
+        vision = llm.get("vision") or {}
+        vision_bytes = float(vision.get("bytes") or 0)
+        text_bytes = float(vision.get("text_bytes") or model.get("size_bytes") or 0)
+        draft = llm.get("draft") or {}
+        draft_bytes = float(draft.get("size_bytes") or 0)
+        draft_name = draft.get("name") or "Draft model"
         params = model.get("params")
         params_txt = f"{params / 1e9:.2f} B" if params else "--"
         kv = llm.get("kv_bytes_per_token")
@@ -4810,6 +5256,9 @@ class MainWindow(QMainWindow):
         cells = {
             "Architecture": model.get("arch") or "--",
             "Quantisation": model.get("quant") or "--",
+            "Text weights": gb(text_bytes) if text_bytes else "--",
+            "Vision": gb(vision_bytes) if vision_bytes else "--",
+            "Draft": gb(draft_bytes) if draft_bytes else "--",
             "Parameters": params_txt,
             "Layers": str(model.get("layers") or "--"),
             "Context": f"{ctx:,}" if ctx else "--",
@@ -4819,15 +5268,42 @@ class MainWindow(QMainWindow):
         }
         for key, value in cells.items():
             set_label_text(self._model_cells[key], value)
+        vision_cell = self._model_cells.get("Vision")
+        if vision_cell is not None:
+            vision_cell.setToolTip(
+                (f"{vision.get('mmproj_name') or 'vision tensors'} · "
+                 f"{vision.get('source')} · {gb(vision_bytes)}")
+                if vision_bytes else "No vision encoder detected")
+        draft_cell = self._model_cells.get("Draft")
+        if draft_cell is not None:
+            draft_cell.setToolTip(
+                (f"{draft_name} · {draft.get('quant') or '?'} · "
+                 f"{gb(draft_bytes)}")
+                if draft_bytes else "No speculative draft model")
 
         notes = []
-        cpu_weights = sum(s["bytes"] for s in segments if s.get("kind") == "weights_cpu")
+        if draft_bytes > 0:
+            notes.append(f"draft {draft_name} {gb(draft_bytes)}"
+                         + (f" ({draft.get('quant')})" if draft.get("quant") else ""))
+        if vision_bytes > 0:
+            source = vision.get("source")
+            where = ("separate mmproj" if source == "mmproj"
+                     else "inside the model")
+            notes.append(f"vision encoder {gb(vision_bytes)} ({where})")
+            if (llm.get("flags") or {}).get("no_mmproj_offload"):
+                notes.append("vision encoder on the CPU (--no-mmproj-offload)")
+        cpu_weights = sum(s["bytes"] for s in segments
+                          if s.get("kind") in ("weights_cpu", "vision_cpu"))
         host_kv = sum(s["bytes"] for s in segments if s.get("kind") == "kv_host")
         if cpu_weights > 512 * MIB:
-            notes.append(f"⚠ {gb(cpu_weights)} of weights run on the CPU")
+            notes.append(f"⚠ {gb(cpu_weights)} of {model_name} in system RAM")
         if host_kv > 512 * MIB:
             notes.append(f"⚠ {gb(host_kv)} of the KV cache is in system RAM")
         flags = llm.get("flags") or {}
+        if flags.get("kv_offload") is False:
+            notes.append("KV cache in system RAM (--no-kv-offload)")
+        if flags.get("n_cpu_moe"):
+            notes.append(f"{flags['n_cpu_moe']} MoE layers on CPU")
         for key in ("ctx", "ctk", "ctv", "n_gpu_layers", "n_batch",
                     "flash_attn", "tensor_split"):
             if flags.get(key) is not None:
@@ -4856,6 +5332,9 @@ class MainWindow(QMainWindow):
                          self.llm_card_prompt, self.llm_card_slots):
                 card.set("--", "")
             self.memory_map.set_map(None, "")
+            self._llm_tiles = None
+            self._llm_tiles_pid = None
+            self._llm_tiles_caption = ""
             set_label_text(self.llm_notes, "")
             return
 
@@ -4863,14 +5342,25 @@ class MainWindow(QMainWindow):
         llm = proc.get("llm") or {}
         server = llm.get("server") or {}
         model = (llm.get("models") or [{}])[0]
+        model_name = model.get("name") or "Model"
         flags = llm.get("flags") or {}
         live = self.last_payload.get("llm_live") or {}
         n_ctx = llm.get("n_ctx") or server.get("n_ctx") or 0
         kv_per_token = llm.get("kv_bytes_per_token")
         layers = model.get("layers") or 0
 
-        # total weights, not the segment: `segments` only holds the GPU share
-        weights_bytes = model.get("size_bytes") or model.get("gpu_weight_bytes")
+        # The model is text weights plus the multimodal projector. The segments
+        # only hold the GPU share, so the map uses the file sizes instead.
+        vision = llm.get("vision") or {}
+        text_bytes = float(vision.get("text_bytes")
+                           or model.get("size_bytes")
+                           or model.get("gpu_weight_bytes") or 0)
+        vision_bytes = (0.0 if flags.get("mmproj_disabled")
+                        else max(0.0, float(vision.get("bytes") or 0)))
+        draft = llm.get("draft") or {}
+        draft_bytes = max(0.0, float(draft.get("size_bytes") or 0))
+        draft_name = draft.get("name") or "Draft model"
+        weights_bytes = text_bytes + vision_bytes + draft_bytes
 
         kv_pool_bytes = kv_per_token * n_ctx if (kv_per_token and n_ctx) else None
 
@@ -4962,53 +5452,97 @@ class MainWindow(QMainWindow):
         # Prefer what the driver actually reports (shared GPU memory) over the
         # theoretical overflow: untouched pool pages cost no system RAM, so the
         # estimate would paint a 15 GB spill where the driver sees 3.5 GB.
-        host_used = min(kv_used_bytes or 0, proc.get("shared_bytes") or 0)
+        # --no-kv-offload puts the whole cache on the CPU by definition.
+        kv_offload = flags.get("kv_offload", True)
 
         if layers and (weights_bytes or kv_pool_bytes):
-            weights_cpu = ((weights_bytes or 0) * split["cpu"] / split["total"]
-                           if split["known"] and split["total"] else 0.0)
+            share_cpu = (split["cpu"] / split["total"]
+                         if split["known"] and split["total"] else 0.0)
+            text_cpu = text_bytes * share_cpu
+            vision_cpu = (vision_bytes if flags.get("no_mmproj_offload")
+                          else vision_bytes * share_cpu)
+            draft_cpu = 0.0          # the draft stays on the GPU if it can
+            weights_cpu = text_cpu + vision_cpu + draft_cpu
             # snap["vram_total"] is the view's capacity; exact for the single-card
             # view the LLM view opens on, summed when "All GPUs" is selected.
             system = self.last_payload.get("system") or {}
             ram_total = system.get("ram_total")
             ram_used = system.get("ram_used") or 0
-            tiles = memory_map_tiles(weights_total=weights_bytes or 0,
-                                     weights_cpu=weights_cpu,
-                                     kv_used=kv_used_bytes or 0,
-                                     kv_pool=kv_pool_bytes or 0,
-                                     vram_total=snap.get("vram_total"),
-                                     vram_used=proc.get("vram_bytes"),
-                                     kv_host=host_used,
-                                     ram_used=ram_used,
-                                     ram_total=ram_total)
-            caption = f"{gb(weights_bytes)} weights"
+            tiles = memory_map_tiles(
+                weights_total=weights_bytes or 0,
+                weights_cpu=weights_cpu,
+                vision_total=vision_bytes,
+                vision_cpu=vision_cpu,
+                draft_total=draft_bytes,
+                draft_cpu=draft_cpu,
+                kv_used=kv_used_bytes or 0,
+                kv_in_vram=kv_offload,
+                kv_pool=kv_pool_bytes or 0,
+                vram_total=snap.get("vram_total"),
+                vram_used=proc.get("vram_bytes"),
+                shared_bytes=proc.get("shared_bytes"),
+                ram_used=ram_used,
+                ram_total=ram_total,
+                main_label=model_name,
+                main_legend=model_name,
+                draft_label=draft_name,
+                draft_legend=f"Draft {draft_name}",
+                spill_label="KV cache",
+                spill_legend="KV cache")
+            host_used = float(tiles.get("kv_host") or 0)
+            if vision_bytes:
+                caption = (f"{model_name} {gb(text_bytes)} + "
+                           f"Vision {gb(vision_bytes)}")
+            else:
+                caption = f"{model_name} {gb(text_bytes)}"
+            if draft_bytes:
+                caption += f" + Draft {draft_name} {gb(draft_bytes)}"
             if kv_pool_bytes:
-                caption += (f"  ·  {gb(kv_used_bytes or 0)} of {gb(kv_pool_bytes)} "
-                            "KV in use")
+                caption += (f"  ·  KV cache {gb(kv_used_bytes or 0)} of "
+                            f"{gb(kv_pool_bytes)} in use")
+            if flags.get("kv_offload") is False:
+                caption += "  ·  KV cache on CPU"
             if host_used > 512 * MIB:
-                share = (f" ({host_used / ram_total * 100:.0f}% of system RAM)"
-                         if ram_total else "")
-                caption += f"  ·  {gb(host_used)} of it in system RAM{share}"
+                caption += f"  ·  {gb(host_used)} of the KV cache in system RAM"
+            if weights_cpu > 512 * MIB:
+                caption += f"  ·  {gb(weights_cpu)} of {model_name} in system RAM"
             if split["known"] and split["cpu"]:
                 approx = "≈" if split.get("estimated") else ""
-                caption += (f"  ·  {approx}{split['cpu']}/{split['total']} layers on CPU"
-                            f" (~{gb(weights_cpu)} in system RAM)")
+                caption += (f"  ·  {approx}{split['cpu']}/{split['total']} "
+                            "layers on CPU")
+            if weights_cpu > 512 * MIB or host_used > 512 * MIB:
+                caption += "  ·  ⚠ spilling into system RAM"
             self.memory_map.set_map(tiles, caption, layers=int(layers))
+            self._llm_tiles = tiles
+            self._llm_tiles_pid = proc.get("pid")
+            self._llm_tiles_caption = caption
         else:
             self.memory_map.set_map(None, "")
+            self._llm_tiles = None
+            self._llm_tiles_pid = None
+            self._llm_tiles_caption = ""
 
         notes = []
         if live.get("error"):
             notes.append("⚠ " + str(live["error"]))
-        if split["known"] and split["cpu"] and weights_bytes and layers:
-            spilled = (weights_bytes / layers) * split["cpu"]
+        if kv_offload is False:
+            notes.append("KV cache on CPU (--no-kv-offload)")
+        if vision_bytes > 0:
+            source = vision.get("source")
+            where = ("separate mmproj" if source == "mmproj"
+                     else "inside the model")
+            notes.append(f"vision encoder {gb(vision_bytes)} ({where})")
+            if flags.get("no_mmproj_offload"):
+                notes.append("vision encoder runs on the CPU (--no-mmproj-offload)")
+        if split["known"] and split["cpu"] and text_bytes and layers:
+            spilled = (text_bytes / layers) * split["cpu"]
             if split.get("estimated"):
                 notes.append(f"⚠ ≈{split['cpu']} of {split['total']} layers run on the CPU "
-                             f"(estimated from VRAM) — ~{gb(spilled)} of weights "
+                             f"(estimated from VRAM) — ~{gb(spilled)} of {model_name} "
                              "live in system memory")
             else:
                 notes.append(f"⚠ {split['cpu']} of {split['total']} layers run on the CPU "
-                             f"— ~{gb(spilled)} of weights live in system memory")
+                             f"— ~{gb(spilled)} of {model_name} live in system memory")
         shared = proc.get("shared_bytes") or 0
         spill = placement["host"] if placement["known"] else 0.0
         if shared > 512 * MIB:
@@ -5329,7 +5863,13 @@ def main(argv: list[str] | None = None) -> int:
     if icon:
         app.setWindowIcon(QIcon(icon))
     app.setFont(QFont("Segoe UI", 9))
-    window = MainWindow(args.gpu, args.interval)
+    try:
+        window = MainWindow(args.gpu, args.interval, quiet=bool(args.shot))
+    except SingleInstanceError:
+        if args.shot:
+            print("GPU-Observe is already running; close it before --shot.",
+                  file=sys.stderr)
+        return 0
     window.headless = bool(args.shot)      # no update prompt in screenshot runs
     app.aboutToQuit.connect(lambda: log_event("event loop finished"))
     window.show()

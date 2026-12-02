@@ -171,6 +171,20 @@ def test_read_gguf_params_and_quant(tmp_path):
     assert model["quant"] == "Q4_K"
 
 
+def test_read_gguf_vision_tensors(tmp_path):
+    tensors = [
+        ("blk.0.attn_q.weight", [256, 64], 12),       # Q4_K, text
+        ("v.blk.0.attn_q.weight", [256, 64], 12),     # Q4_K, vision tower
+        ("mm.0.weight", [256], 1),                    # F16, projector
+    ]
+    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(_base_entries(), tensors)))
+    assert model["tensor_bytes"] == 9216 + 9216 + 512
+    assert model["vision_bytes"] == 9216 + 512
+    assert model["text_bytes"] == 9216
+    assert gpu_observe._is_vision_tensor("model.vision_tower.conv1.weight")
+    assert not gpu_observe._is_vision_tensor("blk.3.attn_q.weight")
+
+
 def test_read_gguf_large_token_array(tmp_path):
     """Regression: big tokenizer arrays must be consumed, not truncated at 64."""
     entries = _base_entries()
@@ -253,9 +267,13 @@ def _contrast(a: str, b: str) -> float:
 
 def test_segment_colours_are_distinct():
     colours = gpu_observe.SEGMENT_COLORS
-    assert set(colours) == {"weights", "weights_cpu", "kv", "kv_host",
-                            "activation", "unknown"}
-    assert len(set(colours.values())) == len(colours)
+    assert set(colours) == {"weights", "weights_cpu", "vision", "draft", "kv",
+                            "kv_host", "activation", "unknown"}
+    # The KV cache is the same red in VRAM and in system RAM.
+    assert colours["kv"] == colours["kv_host"]
+    others = {name: colour for name, colour in colours.items()
+              if name not in ("kv", "kv_host")}
+    assert len(set(others.values())) == len(others)
 
 
 def test_segment_colour_by_kind_and_by_label():
@@ -266,6 +284,9 @@ def test_segment_colour_by_kind_and_by_label():
     assert gpu_observe.segment_color({"label": "KV in system RAM"}) == gpu_observe.SEG_KV_HOST
     assert gpu_observe.segment_color({"label": "weights on CPU"}) == gpu_observe.SEG_CPU
     assert gpu_observe.segment_color({"kind": "weights_cpu"}) == gpu_observe.SEG_CPU
+    assert gpu_observe.segment_color({"kind": "vision"}) == gpu_observe.SEG_VISION
+    assert gpu_observe.segment_color({"kind": "vision_cpu"}) == gpu_observe.SEG_VISION
+    assert gpu_observe.segment_color({"label": "vision encoder"}) == gpu_observe.SEG_VISION
     assert gpu_observe.segment_color({}) == gpu_observe.SEG_UNKNOWN
 
 
@@ -475,6 +496,110 @@ def test_memory_map_tiles_put_offloaded_weights_past_the_line():
     assert abs(t["weights_cpu"] - 1.96) < 1e-9
 
 
+def test_memory_map_tiles_split_the_vision_encoder():
+    t = gpu_observe.memory_map_tiles(weights_total=7.0, vision_total=1.0,
+                                     vram_total=8.0, vram_used=7.0)
+    assert t["weights_vram"] == 7.0
+    assert t["text_vram"] == 6.0
+    assert t["vision_vram"] == 1.0
+    assert t["free_vram"] == 1.0
+
+
+def test_memory_map_tiles_keep_cpu_vision_separate():
+    t = gpu_observe.memory_map_tiles(weights_total=7.0, weights_cpu=2.0,
+                                     vision_total=1.0, vision_cpu=1.0,
+                                     ram_used=5.0, ram_total=16.0)
+    assert t["text_vram"] == 5.0
+    assert t["vision_vram"] == 0.0
+    assert t["ram_vision"] == 1.0
+    assert t["ram_text"] == 1.0
+
+
+def test_parse_server_flags_mmproj():
+    flags = gpu_observe.parse_server_flags(
+        ["-m", "model.gguf", "--mmproj", "mmproj.gguf",
+         "--no-mmproj-offload"])
+    assert flags["model_path"] == "model.gguf"
+    assert flags["mmproj_path"] == "mmproj.gguf"
+    assert flags["no_mmproj_offload"] is True
+    assert gpu_observe.parse_server_flags(["--no-mmproj"])["mmproj_disabled"] is True
+
+
+def test_parse_server_flags_positional_model_skips_mmproj():
+    flags = gpu_observe.parse_server_flags(["--mmproj", "mmproj.gguf", "model.gguf"])
+    assert flags["model_path"] == "model.gguf"
+    assert flags["mmproj_path"] == "mmproj.gguf"
+
+
+def test_memory_map_tiles_keep_no_kv_offload_on_the_host():
+    t = gpu_observe.memory_map_tiles(
+        weights_total=9.0, weights_cpu=4.0, kv_used=2.0, kv_in_vram=False,
+        vram_total=8.0, ram_used=16.0, ram_total=32.0)
+    assert t["text_vram"] == 5.0
+    assert t["kv_vram"] == 0
+    assert t["kv_host"] == 2.0
+    assert t["free_vram"] == 3.0
+    assert t["ram_kv"] == 2.0
+    assert t["ram_weights"] == 4.0
+    assert t["ram_other"] == 10.0
+
+
+def test_memory_map_tiles_split_kv_by_measured_shared():
+    t = gpu_observe.memory_map_tiles(
+        weights_total=6.0, weights_cpu=2.0, kv_used=2.0,
+        vram_total=8.0, vram_used=6.0, shared_bytes=3.0,
+        ram_used=16.0, ram_total=32.0)
+    assert t["kv_vram"] == 1.0
+    assert t["kv_host"] == 1.0
+    assert t["ram_kv"] == 1.0
+    assert t["ram_weights"] == 2.0
+    assert t["ram_other"] == 13.0
+
+
+def test_memory_map_tiles_measured_shared_can_move_kv_to_host():
+    t = gpu_observe.memory_map_tiles(
+        weights_total=2.0, kv_used=2.0, vram_total=8.0, vram_used=2.0,
+        shared_bytes=2.5, ram_used=16.0, ram_total=32.0)
+    assert t["kv_vram"] == 0
+    assert t["kv_host"] == 2.0
+    assert t["ram_kv"] == 2.0
+
+
+def test_parse_server_flags_draft_model():
+    flags = gpu_observe.parse_server_flags(
+        ["--spec-draft-model", "draft.gguf", "-m", "target.gguf"])
+    assert flags["model_path"] == "target.gguf"
+    assert flags["draft_path"] == "draft.gguf"
+
+
+def test_memory_map_tiles_split_the_draft_model():
+    t = gpu_observe.memory_map_tiles(
+        weights_total=6.0, draft_total=1.0, vram_total=8.0, vram_used=6.0)
+    assert t["weights_vram"] == 6.0
+    assert t["draft_vram"] == 1.0
+    assert t["text_vram"] == 5.0
+    assert t["ram_draft"] == 0
+
+
+def test_memory_map_tiles_draft_survives_the_boundary_clamp():
+    t = gpu_observe.memory_map_tiles(
+        weights_total=10.0, draft_total=1.0, vram_total=8.0)
+    assert t["draft_vram"] == 1.0
+    assert t["text_vram"] == 7.0
+    assert t["weights_cpu"] == 2.0
+
+
+def test_parse_server_flags_kv_and_moe():
+    flags = gpu_observe.parse_server_flags(
+        ["--no-kv-offload", "--n-cpu-moe", "12", "--load-mode", "none",
+         "--spec-type", "draft-mtp"])
+    assert flags["kv_offload"] is False
+    assert flags["n_cpu_moe"] == 12
+    assert flags["load_mode"] == "none"
+    assert flags["spec_type"] == "draft-mtp"
+    assert gpu_observe.parse_server_flags(["--kv-offload"])["kv_offload"] is True
+
+
 def test_memory_map_tiles_without_a_known_capacity():
     t = gpu_observe.memory_map_tiles(weights_total=5.0, kv_used=2.0, kv_pool=9.0)
     assert t["boundary"] is None
@@ -634,6 +759,49 @@ def test_llm_segments_without_live_data_treat_the_pool_as_used():
     segs = gpu_observe.llm_segments(_qwen_llm(), 8 * 2**30, 0)
     assert not any(seg["label"] == "KV reserved" for seg in segs)
     assert sum(seg["bytes"] for seg in segs if seg["kind"] == "kv") > 0
+
+
+def test_llm_segments_split_vision_from_text_weights():
+    llm = _qwen_llm()
+    llm["vision"] = {"bytes": int(1.0 * 2**30), "source": "mmproj"}
+    segs = gpu_observe.llm_segments(llm, None)
+    by_kind = {seg["kind"]: seg for seg in segs}
+    assert by_kind["weights"]["label"] == "text weights"
+    assert by_kind["weights"]["bytes"] == llm["models"][0]["size_bytes"]
+    assert by_kind["vision"]["bytes"] == int(1.0 * 2**30)
+    assert gpu_observe.segment_color(by_kind["vision"]) == gpu_observe.SEG_VISION
+
+
+def test_llm_segments_net_text_bytes_for_bundled_vision():
+    llm = _qwen_llm()
+    total = llm["models"][0]["size_bytes"]
+    vision = int(1.0 * 2**30)
+    llm["vision"] = {"bytes": vision, "text_bytes": total - vision,
+                     "source": "tensors"}
+    segs = gpu_observe.llm_segments(llm, None)
+    by_kind = {seg["kind"]: seg for seg in segs}
+    assert by_kind["weights"]["bytes"] == total - vision
+    assert by_kind["vision"]["bytes"] == vision
+
+
+def test_llm_segments_no_kv_offload_puts_the_whole_cache_on_the_host():
+    llm = _qwen_llm()
+    llm["flags"]["kv_offload"] = False
+    used = int(2 * 2**30)
+    segs = gpu_observe.llm_segments(llm, 8 * 2**30, 0, kv_used_bytes=used)
+    by_label = {seg["label"]: seg for seg in segs}
+    assert by_label["KV in system RAM"]["bytes"] == used
+    assert "KV in VRAM" not in by_label
+
+
+def test_llm_segments_vision_can_stay_on_cpu():
+    llm = _qwen_llm(no_mmproj_offload=True)
+    llm["vision"] = {"bytes": int(1.0 * 2**30), "source": "mmproj"}
+    segs = gpu_observe.llm_segments(llm, None)
+    by_kind = {seg["kind"]: seg for seg in segs}
+    assert "vision" not in by_kind
+    assert by_kind["vision_cpu"]["bytes"] == int(1.0 * 2**30)
+    assert gpu_observe.segment_color(by_kind["vision_cpu"]) == gpu_observe.SEG_VISION
 
 
 # ---------------------------------------------------------------------------

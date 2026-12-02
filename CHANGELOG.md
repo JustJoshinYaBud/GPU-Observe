@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The memory-map palette is spread out and follows the entity.** The model
+  stays blue, Vision green and the KV cache red on both rows; the generic
+  "shared" block is red and the Model-details CPU/CPU-KV segments keep their
+  warning colours. The previous blue / teal / violet run read as one cool
+  smear on the dark panel, especially with a small `mmproj` slice between the
+  text and KV blocks.
+- **The map names slices by what they are.** The model slice is labelled with
+  the model name, the projector **Vision**, and the cache **KV cache**. A spill
+  is the same entity on the SYSTEM RAM row, in the same colour; the row and
+  the ⚠ warning are what mark it, not a recolour.
+
+### Fixed
+- **KV-on-CPU is now explicit.** `--no-kv-offload` is parsed, so the KV cache
+  stays on the SYSTEM RAM row even when the card has free space; the caption
+  says `KV cache on CPU`. The map labels the slices by entity (model name,
+  Vision, KV cache) and keeps their colours on both rows, instead of one
+  undifferentiated "shared" block. The always-on VRAM Insights map reuses the
+  same split. A tiny non-zero slice also gets a 2 px minimum so it cannot
+  vanish. The parser now records `--n-cpu-moe`, `--load-mode` and
+  `--spec-type` as well.
+
+### Added
+- **One window, one helper.** A named mutex
+  (`Local\GPU-Observe-single-instance`) refuses a second GUI launch with an
+  "already running" message; `--once` is unaffected and `--shot` refuses
+  non-modally. The sensor helper is assigned to a Windows job object with
+  `KILL_ON_JOB_CLOSE`, so a crash or hard `os._exit` cannot orphan
+  `sensor-host.exe`.
+- **Speculative draft models are their own slice.** `--spec-draft-model` (plus
+  `--draft-model` / `-md`) is parsed, the draft GGUF header is read, and the
+  map draws the draft in **magenta** next to the blue target model. The model
+  details gain a **Draft** cell and a note with the draft name, quantisation and
+  size; the target/draft totals are both included in the memory math.
+- **The model is now split into text weights and its vision encoder.** A
+  multimodal llama.cpp-family server passes its projector as a separate
+  `--mmproj` GGUF, so that file's size is the vision allocation; when a model
+  bundles vision tensors instead, the GGUF reader classifies them (`v.` / `mm.`
+  / `vision_tower` / `multi_modal_projector`, …) and sums their bytes. The LLM
+  Insights memory map draws the **vision encoder** as its own green slice beside
+  the text weights, the caption reads `X text + Y vision`, and the model
+  details gain **Text weights** and **Vision** cells (the tooltip names the
+  mmproj). `--no-mmproj-offload` moves the vision slice to the SYSTEM RAM row;
+  a text-only model still reads `5.38 GB` / `--`, with no guesswork.
+
 ## [1.1] - 2026-12-01
 
 ### Added

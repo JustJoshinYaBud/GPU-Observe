@@ -40,17 +40,28 @@ server, the model's memory map, and its GGUF details.
   the plot, and the shared series keeps drawing what is backed by system RAM.
 - **A memory map, not a number.** Two capacity-scaled bars — the card and system
   RAM — show what the model (or the biggest game) occupies, what is spilled, and
-  what everything else is using. Works with or without a model loaded.
+  what everything else is using. Slices are named by entity — the model itself,
+  **Vision**, the speculative **draft model**, **KV cache** — and keep the same
+  colour on both rows, so a spill is the same entity on the SYSTEM RAM bar
+  rather than a new colour. The spill warning stays. Works with or without a
+  model loaded.
 - **Inside the LLM.** KV-cache occupancy, tokens cached, prompt/decode tok/s,
   slots and prefix-cache hits from the server's `/slots` (or vLLM's `/metrics`);
   GGUF metadata (architecture, quantisation, layers, context, KV per token);
-  per-layer placement with CPU-resident layers and spills called out.
+  the model split into **text weights**, its **vision encoder / multimodal
+  projector** (from `--mmproj` or bundled vision tensors) and its **speculative
+  draft model** (`--spec-draft-model`); per-layer placement with CPU-resident
+  layers and spills called out, including when the KV cache itself is on the CPU
+  (`--no-kv-offload`).
 - **Multi-GPU that behaves.** Opens on the primary discrete card on any mix of
   integrated and discrete graphics (Intel UHD + NVIDIA, AMD APU + Radeon,
   Core Ultra Arc, …). *All GPUs* merges everything into one set of charts;
   identical cards (SLI/NVLink) collapse into one series.
 - **Quiet by design.** The sensor helper is a child process with no window, no
   tray icon, no elevation and no driver; it exits with the app.
+- **One window, one helper.** A second launch is refused with an "already
+  running" message, and the helper is bound to a kill-on-close job, so even a
+  crash cannot leave it orphaned.
 
 ## Install
 
@@ -101,7 +112,7 @@ Every step is logged as `update: …` in `gpu-observe.log`.
 |---|---|
 | **Info** | One rolling chart per broadcast value: utilisation, VRAM (+ system-backed memory and the spill warning), temperatures, engine loads, compute activity, clocks, board power, voltage, fan, system memory, PCIe RX/TX. Hover for a crosshair with exact numbers. |
 | **VRAM Insights** | The always-on memory map and every process on the GPU: dedicated VRAM, shared memory, GPU %, and the model attached to an LLM process. Click a row for details; double-click an LLM row to open its model. |
-| **LLM Insights** | KV-cache occupancy, tokens cached, prompt/decode throughput, slots, prefix-cache hit rate, the model's memory map (weights / KV in VRAM / KV in system RAM against the card and against total RAM), and the model's GGUF details. |
+| **LLM Insights** | KV-cache occupancy, tokens cached, prompt/decode throughput, slots, prefix-cache hit rate, the model's memory map (the model name / Vision / Draft model / KV cache against the card and against total RAM, with the same entity colours on both rows), and the model's GGUF details with its text-weight, vision and draft sizes. |
 
 `Alt+1…3` switches tabs. Polling is **0.5 s by default** (0.1–5 s selectable) and
 the choice is remembered between launches.
@@ -118,6 +129,8 @@ the choice is remembered between launches.
 | RAM / CPU | psutil |
 | KV cache, tok/s, slots | llama.cpp-family `/slots`, else vLLM `/metrics` |
 | Model metadata | the GGUF header, parsed in-process (tensor data is never read) |
+| Vision encoder size | the `--mmproj` GGUF (llama.cpp family) or vision tensors inside the model GGUF |
+| Draft model size | the `--spec-draft-model` GGUF header (speculative decoding) |
 
 The LLM data is **vendor-neutral**: command line + GGUF header + Windows
 counters + `/slots`, so an AMD card running a ROCm/Vulkan llama-server fills the

@@ -62,6 +62,10 @@ The helper is a child process and dies with the app.
    - walks the per-process GPU counters into process rows (dedicated/shared
      bytes, GPU %), including the LLM process detection (`llama-server`,
      `vllm`, LM Studio's runtime),
+   - reads the model GGUF header, the optional `--mmproj` projector, the
+     `--spec-draft-model` draft and the KV-offload flag (`--no-kv-offload`), so
+     the row carries text-weight, vision-encoder, draft and host-side KV
+     placement separately,
    - asks **LlmProbe** for live server gauges over HTTP (`/slots`, else vLLM's
      `/metrics`),
    - emits **one payload** – see the contract in [AGENTS.md](AGENTS.md).
@@ -80,19 +84,25 @@ Three tabs, all driven by the same payload:
 | Tab | What it answers |
 |---|---|
 | **Info** | "What is this card doing?" One chart per value the card broadcasts, in an adaptive grid that re-flows instead of scrolling. The VRAM chart is also the spill alarm: a red line and a solid "⚠ Warning: VRAM capacity exceeded" chip when system-backed memory exceeds 256 MiB. |
-| **VRAM Insights** | "Where did the VRAM go?" A live memory map (biggest GPU process vs everything else; a VRAM bar above a system-RAM bar) and the process table. Needs no model, so it is never blank. |
-| **LLM Insights** | "What is the model doing?" KV occupancy, throughput, the model's memory map, and the GGUF details panel at the bottom. |
+| **VRAM Insights** | "Where did the VRAM go?" A live memory map (biggest GPU process vs everything else; a VRAM bar above a system-RAM bar, with the model name, Vision and KV cache called out) and the process table. Needs no model, so it is never blank. |
+| **LLM Insights** | "What is the model doing?" KV occupancy, throughput, the model's memory map (the model name / Vision / Draft model / KV cache, with the same colours on the VRAM and SYSTEM RAM rows), and the GGUF details panel at the bottom with its text-weight, vision and draft sizes. |
 
 ### Memory map maths
 
 `memory_map_tiles()` (pure, unit-tested) produces two bars scaled to their own
 capacities:
 
-- **VRAM row** – weights (blue) + KV held in VRAM (violet) + other apps (grey) +
-  free. The fill uses the driver's measured dedicated usage; the weights/KV
-  *split* is derived because no driver reports it.
-- **SYSTEM RAM row** – the model's spill (KV in red, CPU-resident weights in
-  amber) + other apps + free, scaled to `system.ram_total`.
+- **VRAM row** – the model (blue) + Vision (green) + the draft model
+  (magenta) + the KV cache (red) + other apps (grey) + free. The fill uses the
+  driver's measured dedicated usage; the model/vision/draft/KV *split* is
+  derived because no driver reports it. Vision bytes come from the separate
+  `--mmproj` GGUF (or vision tensors inside the model) – never from the
+  architecture name. Draft bytes come from the `--spec-draft-model` GGUF.
+- **SYSTEM RAM row** – the same entities when they spill + other apps + free,
+  scaled to `system.ram_total`. The **colour follows the entity** across both
+  rows (model blue, Vision green, draft magenta, KV cache red); the row and the ⚠ warning
+  mark the spill. `--no-kv-offload` passes `kv_in_vram=False`, so the used KV
+  stays on this row even when the card has room.
 
 The card's capacity is the one exact number, so it is authoritative; the caption
 always quotes the *measured* numbers (the driver pages some memory without

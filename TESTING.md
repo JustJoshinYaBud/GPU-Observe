@@ -45,8 +45,29 @@ Desktop or a USB stick — and that never happens.
   KV occupancy, tok/s, the memory map and the GGUF metadata at the bottom, and
   the Info tab grows a **Compute activity** chart. If the model is
   bigger than VRAM, the memory map's SYSTEM RAM row shows the spilled KV in red
-  (and CPU-resident weights in their own amber slice) — that is the feature
-  working, not a failure.
+  and the CPU-resident model in blue — the same colours as the VRAM row. That is
+  the feature working, not a failure.
+- **A multimodal model.** Load a model with a vision projector (LM Studio
+  shows the `mmproj` next to the model; Gemma / Qwen-VL / LLaVA builds have
+  one). Expected: LLM Insights' memory map draws a **green vision encoder**
+  slice beside the blue text weights, the caption reads `X text + Y vision`,
+  and the model details show **Text weights** and **Vision** sizes (hover the
+  Vision cell for the mmproj name). A text-only model shows `--` for Vision.
+  Start the server with `--no-mmproj-offload` and the green slice moves to the
+  SYSTEM RAM row.
+- **Speculative draft model.** Enable draft-model speculative decoding (LM
+  Studio's speculative decoding setting) and point it at a small GGUF, e.g.
+  Qwen3.5-0.8B. Expected: the map draws the target model in blue and the draft
+  in **magenta** as separate slices, the model details gain a **Draft** cell,
+  and the caption reads `target + Draft <name> <size>`. If the draft spills,
+  its magenta slice appears on the SYSTEM RAM row too.
+- **KV cache on the CPU (`--no-kv-offload`).** Start a model server with the
+  KV cache deliberately off GPU (LM Studio's load settings can do this).
+  Expected: the SYSTEM RAM row shows the **model name** (blue) and the **KV
+  cache** (red) — the same colours they have on the VRAM row — with the
+  caption saying `KV cache on CPU`. The spill warning stays. Fill the context
+  with a long prompt and the KV slice should grow; the always-on VRAM Insights
+  map should show the same split, not a single "shared" block.
 - **A game or any big app near the VRAM limit.** Expected: the Info tab's VRAM
   graph turns **red**, keeps a second red *system RAM* line, and a solid
   "⚠ Warning: VRAM capacity exceeded" chip appears in the plot's top-right
@@ -61,6 +82,9 @@ Desktop or a USB stick — and that never happens.
 - **High refresh.** Set the interval to `0.1 s`. The numbers should update
   smoothly without the UI becoming sluggish or the labels flickering.
 - **Close and reopen.** Your interval should come back.
+- **A second launch.** Start the app twice. The second copy should say
+  "GPU-Observe is already running" and exit, not open another window. Close
+  the first and confirm no `sensor-host.exe` is left behind.
 - **Two screens / a game running**, if you have them.
 
 ## What to send back
