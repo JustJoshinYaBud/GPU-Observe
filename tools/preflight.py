@@ -66,7 +66,8 @@ REQUIRED_FILES = [
 
 # Patterns .gitignore must keep, so a careless `git add -A` cannot publish them.
 REQUIRED_IGNORES = ["build/", "dist/", "*.spec", "__pycache__/",
-                    "gpu-observe.ini", "gpu-observe.log", "context.md"]
+                    "gpu-observe.ini", "gpu-observe.log", "context.md",
+                    ".build/", ".build-number", "_build_stamp.py"]
 
 # Files whose repository URLs must all point at _build_info.GITHUB_REPO.
 SLUG_FILES = [
@@ -240,7 +241,9 @@ def exe_file_version(path: Path) -> str:
 def is_junk(path: str) -> bool:
     lower = path.lower()
     name = lower.rsplit("/", 1)[-1]
-    if lower.startswith(("dist/", "build/")):
+    if lower.startswith(("dist/", "build/", ".build/")):
+        return True
+    if name in (".build-number", "_build_stamp.py"):      # per-build stamps
         return True
     if name == "context.md" or "__pycache__" in lower:
         return True
@@ -397,6 +400,25 @@ def check_code(g: Gate) -> None:
             "the x64 guard is missing")
 
 
+def check_build_stamp(g: Gate) -> None:
+    g.group("Build stamping (every build gets a number)")
+    app_bat = read_text("tools/build-app.bat")
+    g.check("build-app.bat reserves a build number", "--next-build" in app_bat,
+            "call tools\\version.py --next-build")
+    g.check("build-app.bat stamps the version resource",
+            "--stamp" in app_bat and ".build\\version_info.txt" in app_bat,
+            "PyInstaller must embed the stamped file, not the template")
+    g.check("build-installer.bat passes the build number to Inno",
+            "/DAppBuild" in read_text("tools/build-installer.bat"),
+            "the Setup EXE would report a different build than the app")
+    g.check("the installer script stamps VersionInfoVersion",
+            "{#AppVersion}.{#AppBuild}" in read_text("install/gpu-observe.iss"),
+            "VersionInfoVersion must use both defines")
+    g.check("the app reports its build number",
+            "from _build_stamp import" in read_text("gpu_observe.py"),
+            "build_stamp() would fall back to the file time")
+
+
 def check_workflow(g: Gate) -> None:
     g.group("CI workflow")
     workflow = read_text(".github/workflows/build.yml")
@@ -472,6 +494,9 @@ def check_artifacts(g: Gate, version: str) -> None:
     found = exe_file_version(exe)
     g.check(f"EXE file version is {version}", found.rsplit(".", 1)[0] == version,
             f"is {found or 'unreadable'} - rebuild")
+    build = found.rsplit(".", 1)[-1] if found else ""
+    g.check("EXE carries a build number", build.isdigit() and int(build) > 0,
+            f"file version is {found or 'unreadable'} - rebuild with tools\\build-app.bat")
 
     newest = max((ROOT / rel).stat().st_mtime for rel in BUILD_INPUTS
                  if (ROOT / rel).exists())
@@ -479,9 +504,12 @@ def check_artifacts(g: Gate, version: str) -> None:
             "rebuild: the source changed after the EXE")
 
     if setup.exists():
+        setup_version = exe_file_version(setup)
         g.check(f"Setup EXE is {version}",
-                exe_file_version(setup).rsplit(".", 1)[0] == version,
+                setup_version.rsplit(".", 1)[0] == version,
                 "rebuild the installer")
+        g.check("Setup EXE build number matches the app", setup_version == found,
+                f"is {setup_version or 'unreadable'} - rebuild the installer")
     else:
         g.warn("Setup EXE not built", "tools\\build-installer.bat (CI builds it for releases)")
 
@@ -492,8 +520,8 @@ def check_tests(g: Gate, skip: bool) -> None:
         g.warn("pyflakes and pytest", "skipped with --no-tests")
         return
     commands = [
-        ("pyflakes", [sys.executable, "-m", "pyflakes",
-                      "gpu_observe.py", "tests", "tools/preflight.py"]),
+        ("pyflakes", [sys.executable, "-m", "pyflakes", "gpu_observe.py",
+                      "tests", "tools/preflight.py", "tools/version.py"]),
         ("pytest", [sys.executable, "-m", "pytest", "tests", "-q"]),
     ]
     for label, command in commands:
@@ -539,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     check_slug(gate, repo_slug())
     check_hygiene(gate, tracked_files())
     check_code(gate)
+    check_build_stamp(gate)
     check_workflow(gate)
     if not args.ci:
         check_git_state(gate)

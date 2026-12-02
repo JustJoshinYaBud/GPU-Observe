@@ -60,7 +60,7 @@ except ImportError as exc:  # pragma: no cover - dependency hint
     )
 
 APP_NAME = "GPU-Observe"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 # Auto-update source. CI rewrites _build_info.py with the real ``owner/name``
 # before building, so a released EXE always checks its own repository; local
@@ -71,6 +71,32 @@ except Exception:                      # pragma: no cover - file is in the repo
     _BUILT_REPO = "JustJoshinYaBud/GPU-Observe"
 GITHUB_REPO = os.environ.get("GPU_OBSERVE_REPO") or _BUILT_REPO
 UPDATE_ASSET = "GPU-Observe.exe"
+
+# Every build is stamped (tools/version.py --stamp), so two builds of the same
+# release are never confused: APP_VERSION stays 1.0.1 while the build number
+# moves 42 -> 43. Source runs have no _build_stamp.py and report 0.
+BUILD_NUMBER, BUILD_CHANNEL, BUILD_TIME = 0, "source", ""
+if getattr(sys, "frozen", False):     # only a packaged build is stamped
+    try:
+        from _build_stamp import BUILD_CHANNEL as BUILD_CHANNEL
+        from _build_stamp import BUILD_NUMBER as BUILD_NUMBER
+        from _build_stamp import BUILD_TIME as BUILD_TIME
+    except Exception:                  # pragma: no cover - unstamped frozen build
+        pass
+
+
+def build_stamp() -> str:
+    """'1.0.1.42 2026-12-01 20:44 (ci)', or the file time for an unstamped run."""
+    if BUILD_NUMBER:
+        return f"{APP_VERSION}.{BUILD_NUMBER} {BUILD_TIME} ({BUILD_CHANNEL})".strip()
+    try:
+        target = (sys.executable if getattr(sys, "frozen", False)
+                  else os.path.abspath(__file__))
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(target)))
+    except Exception:
+        return "?"
+
+
 UPDATE_API = "https://api.github.com/repos/{repo}/releases/latest"
 
 IS_WINDOWS = sys.platform == "win32"
@@ -3422,7 +3448,10 @@ class MainWindow(QMainWindow):
         self.version_btn = QPushButton(f"v{APP_VERSION}")
         self.version_btn.setFlat(True)
         self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.version_btn.setToolTip("Check GitHub for a newer release")
+        tip = "Check GitHub for a newer release"
+        if BUILD_NUMBER:              # which build is this? testers need to know
+            tip += f"\nBuild {APP_VERSION}.{BUILD_NUMBER} ({BUILD_CHANNEL}, {BUILD_TIME})"
+        self.version_btn.setToolTip(tip)
         self.version_btn.clicked.connect(lambda: self._check_updates(manual=True))
         controls.addWidget(self.version_btn)
         lay.addLayout(controls)
@@ -5030,15 +5059,8 @@ def main(argv: list[str] | None = None) -> int:
     install_crash_handler()
     install_qt_logging()
     args = parse_args(argv)
-    try:                      # tells two builds apart in a support log
-        target = (sys.executable if getattr(sys, "frozen", False)
-                  else os.path.abspath(__file__))
-        build = time.strftime("%Y-%m-%d %H:%M",
-                              time.localtime(os.path.getmtime(target)))
-    except Exception:
-        build = "?"
     log_event(f"start {APP_NAME} {APP_VERSION} python={sys.version.split()[0]} "
-              f"frozen={getattr(sys, 'frozen', False)} build={build}")
+              f"frozen={getattr(sys, 'frozen', False)} build={build_stamp()}")
     if not require_64bit(show_dialog=not args.once):
         return 2
     if args.no_nvidia:

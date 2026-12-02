@@ -152,10 +152,24 @@ both artifacts. On a `v*` tag it attaches `GPU-Observe.exe` (what the updater
 downloads), the Setup EXE, the PowerShell installer and the licence to a GitHub
 Release.
 
+### Build numbers
+
+Every build is stamped, so two builds of the same release are never confused.
+`tools/version.py --next-build` reserves a number - from `GPU_OBSERVE_BUILD`
+when CI sets it to `github.run_number`, otherwise from the gitignored
+`.build-number` counter - and `--stamp N` writes three generated files:
+`_build_stamp.py` (imported by the app; absent in a source run), 
+`.build/version_info.txt` (the version resource PyInstaller embeds, 4th field =
+build) and `.build/build-number.txt` (read by `build-installer.bat`, so the
+Setup EXE carries the same build as the EXE it wraps). The app reports it as
+`build=1.0.1.42 2026-12-01 20:44 (ci)` in `gpu-observe.log`, and in the version
+chip's tooltip. Nothing generated is ever committed.
+
 ### Version bump
 
 1. `APP_VERSION` in `gpu_observe.py`
-2. `version_info.txt` (Windows file version)
+2. `version_info.txt` (Windows file version - the trailing `.0` is the template;
+   each build stamps its own number into it)
 3. `CHANGELOG.md` – move Unreleased into the new version
 4. `py -3.13 tools\preflight.py --release` – must end with `READY`
 5. commit, then `git tag -a vX.Y.Z -m "GPU Observe X.Y.Z"` and

@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-01
+
 ### Added
+- **Every build now carries a build number.** `APP_VERSION` changes only when a
+  release is cut; the build number changes on every build. `tools/version.py
+  --next-build` reserves it (CI uses `github.run_number`, local builds increment
+  a gitignored `.build-number` counter), and it is stamped into the EXE's file
+  version (`1.0.1.42`), the Setup EXE (same number, so the pair can be matched)
+  and the app itself - `gpu-observe.log` opens with
+  `build=1.0.1.42 2026-12-01 20:44 (ci)` and the version chip's tooltip shows
+  it. Two builds of the same release can no longer be confused in a bug report.
 - **`tools/preflight.py` - one gate before every push and release.** It checks
   the 64-bit interpreter, the files the build needs, version agreement
   (`APP_VERSION`, `version_info.txt`, CHANGELOG, README, both installers), that

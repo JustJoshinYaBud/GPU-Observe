@@ -90,7 +90,7 @@ Run GPU-Observe.bat
 The installed build checks GitHub Releases about five seconds after launch and,
 if a newer `v*` release exists, offers **Yes / No / Skip this version**; the
 download runs in a progress dialog with a Cancel button, then the app swaps the
-EXE and restarts itself. The version chip in the header (`v1.0.0`) runs the
+EXE and restarts itself. The version chip in the header (`v1.0.1`) runs the
 same check on demand. Override the target with `GPU_OBSERVE_REPO=owner/name`.
 Every step is logged as `update: …` in `gpu-observe.log`.
 

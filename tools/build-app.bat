@@ -3,6 +3,10 @@ rem Build the portable single-file app: dist\GPU-Observe.exe
 rem The sensor helper (exe + DLLs), licences and notices are embedded in the EXE
 rem and unpacked to PyInstaller's temp dir at run time.
 rem
+rem Every build is stamped with a build number (APP_VERSION.build), so two builds
+rem of the same release are never confused: CI passes GPU_OBSERVE_BUILD
+rem (github.run_number), local builds increment .build-number.
+rem
 rem Needs a 64-bit Python with PyQt6, psutil and PyInstaller. Override the
 rem interpreter with:  set PYTHON=C:\path\to\python.exe
 setlocal
@@ -30,6 +34,20 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem Reserve this build's number, then write _build_stamp.py and the stamped
+rem version_info.txt that PyInstaller embeds in the EXE.
+for /f "usebackq delims=" %%b in (`%PY% tools\version.py --next-build`) do set "BUILD=%%b"
+if not defined BUILD (
+    echo ERROR: could not allocate a build number - tools\version.py failed.
+    exit /b 1
+)
+for /f "usebackq delims=" %%v in (`%PY% tools\version.py --stamp %BUILD%`) do set "FULLVER=%%v"
+if not defined FULLVER (
+    echo ERROR: could not write the build stamp - tools\version.py --stamp %BUILD% failed.
+    exit /b 1
+)
+echo building GPU-Observe %FULLVER% (build %BUILD%)
+
 if not exist "helper\sensor-host.exe" (
     echo helper not built - running build-helper first
     call tools\build-helper.bat
@@ -37,7 +55,7 @@ if not exist "helper\sensor-host.exe" (
 )
 
 %PY% -m PyInstaller --noconfirm --clean --windowed --onefile --name GPU-Observe ^
-    --version-file version_info.txt ^
+    --version-file ".build\version_info.txt" ^
     --icon "assets\gpu-observe.ico" ^
     --add-data "helper;helper" ^
     --add-data "licenses;licenses" ^
@@ -50,4 +68,4 @@ if errorlevel 1 exit /b 1
 
 rmdir /S /Q build 2>nul
 echo.
-echo built dist\GPU-Observe.exe (single portable 64-bit file)
+echo built dist\GPU-Observe.exe - %FULLVER% (build %BUILD%)

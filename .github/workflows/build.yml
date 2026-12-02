@@ -22,6 +22,9 @@ jobs:
     env:
       # build-app.bat uses %PYTHON% when set; setup-python puts this one first on PATH.
       PYTHON: python
+      # Every build is stamped APP_VERSION.build; the run number is monotonic for
+      # the repository, so CI builds never repeat a build number.
+      GPU_OBSERVE_BUILD: ${{ github.run_number }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

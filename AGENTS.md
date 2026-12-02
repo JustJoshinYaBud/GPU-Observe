@@ -18,7 +18,9 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 106, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 115, none need a GPU
+* Every build is stamped `1.0.1.<build>`: CI uses `github.run_number`, local
+  builds increment `.build-number` (`tools/version.py --next-build`)
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
 and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
@@ -39,11 +41,12 @@ checklist to hand to whoever tests a build.
 | `install/gpu-observe.iss` | Inno Setup script → `dist\GPU-Observe-<version>-Setup.exe` |
 | `install/install.ps1` | script installer (no EXE): latest release or local EXE, shortcuts, HKCU uninstall entry, uninstaller beside the app |
 | `tools/build-installer.bat` | runs ISCC with the version read from `tools/version.py` |
-| `tools/version.py` | prints `APP_VERSION` for the build scripts |
+| `tools/version.py` | prints `APP_VERSION`; `--next-build` / `--stamp N` write the build stamp |
+| `_build_stamp.py`, `.build/`, `.build-number` | **generated per build, gitignored** - build number + stamped version resource |
 | `tools/publish.ps1` | adds `origin`, pushes `main` + tags, prints the Actions/releases URLs |
 | `tools/preflight.py` | the pre-push / pre-release gate (`--ci`, `--release`, `--artifacts`) |
 | `.githooks/pre-push` + `tools/install-hooks.ps1` | run the gate on every `git push` (sets `core.hooksPath`) |
-| `tests/test_gpu_observe.py`, `tests/test_preflight.py` | pure-logic tests and the gate's own tests |
+| `tests/test_gpu_observe.py`, `tests/test_preflight.py`, `tests/test_version.py` | pure-logic tests, the gate's own tests, build-stamp tests |
 | `assets/gpu-observe.svg` | icon source (editable vector) |
 | `assets/gpu-observe.ico` | multi-size icon (16–256 px) used by PyInstaller, Inno Setup and source runs |
 | `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
@@ -255,6 +258,17 @@ DATA {"time":ms,
   dedicated VRAM, falling back to the VRAM spread only when nothing identifies as
   discrete. `_view_chosen` applies it once; SLI grouping by normalised model name
   is unchanged.
+* **Two version numbers, on purpose.** `APP_VERSION` (semantic) changes only at
+  a release and drives the updater and the release tag. The **build number**
+  changes on every build: `tools/version.py --next-build` returns
+  `GPU_OBSERVE_BUILD` when set (CI passes `github.run_number`, monotonic per
+  repository) and otherwise increments `.build-number`; `--stamp N` then writes
+  `_build_stamp.py` (imported by the app), `.build/version_info.txt` (4th
+  field, handed to PyInstaller) and `.build/build-number.txt` (reused by
+  `build-installer.bat`, so app and Setup EXE report the same build). All three
+  are gitignored, so a build never dirties the tree. The app logs
+  `build=1.0.1.42 …` and puts it in the version chip's tooltip. `--artifacts`
+  fails if a built EXE has build 0.
 * **0.5 s default interval**; sensors follow it (helper floor 100 ms), while
   `nvidia-smi` (≤2/s) and process counters (2/s) are decoupled so 0.1 s is cheap.
   The choice persists in `gpu-observe.ini` (per-user `QSettings` if read-only).
@@ -421,7 +435,8 @@ this order: 64-bit interpreter → required files → version agreement
 (`APP_VERSION`, `version_info.txt`, CHANGELOG section, README chip, both
 installers) → one repository slug everywhere → junk in git + `.gitignore`
 coverage → code invariants (PyQt6 only, the log strings `event loop finished` /
-`window closing` / `sys.excepthook`, `require_64bit`) → the workflow still runs
+`window closing` / `sys.excepthook`, `require_64bit`) → build stamping (both
+build scripts and the app actually use the stamped files) → the workflow still runs
 the gate and still attaches the release assets → git state → lint and tests.
 
 | Invocation | Use it for |
@@ -439,7 +454,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 106 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 115 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -458,7 +473,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 106 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 115 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

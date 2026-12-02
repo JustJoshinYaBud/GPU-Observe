@@ -7,7 +7,10 @@
 ; An administrator can still choose an all-users install from the wizard.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
+#endif
+#ifndef AppBuild
+  #define AppBuild "0"
 #endif
 
 #define AppName "GPU Observe"
@@ -25,7 +28,7 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}/releases
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.{#AppBuild}
 SetupIconFile=..\assets\gpu-observe.ico
 DefaultDirName={localappdata}\Programs\GPU-Observe
 DisableProgramGroupPage=yes
