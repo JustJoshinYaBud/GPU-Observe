@@ -7,8 +7,7 @@
 
 A Windows app that shows **everything your GPU is doing** — every sensor the
 card broadcasts, where the VRAM actually went, and what a running LLM is doing
-inside it. One portable EXE, no installer required, no administrator rights, no
-kernel driver, no telemetry.
+inside it.
 
 ![Info tab](docs/info-tab.png)
 
@@ -24,7 +23,10 @@ else, plus every process on the card.
 ![VRAM Insights](docs/vram-insights.png)
 
 **LLM Insights** — live KV-cache occupancy and throughput from the model
-server, the model's memory map, and its GGUF details.
+server, the model's memory map, and its GGUF details. Will also show a 
+breakdown of how much of your model/KV cache is spilling from VRAM to 
+system memory. Will also display how many layers of the model are running
+on the GPU and CPU (if it's spilling over)
 
 ![LLM Insights](docs/llm-insights.png)
 
