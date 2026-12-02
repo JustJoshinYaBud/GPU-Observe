@@ -30,7 +30,9 @@ code live in [AGENTS.md](AGENTS.md); this file is the newcomer's tour.
 
 There is **no kernel driver**. Everything the helper reads comes from vendor
 user-mode APIs (NVAPI / ADL / IGCL) and Windows' own GPU performance counters.
-The helper is a child process and dies with the app.
+The app is single-instance (a named mutex refuses a second window), and the
+helper is a child process assigned to a Windows job with
+`KILL_ON_JOB_CLOSE` - it dies with the app even on a crash or hard exit.
 
 ## 2. Repository map
 
@@ -266,6 +268,11 @@ project ships no `.ico`; point `[Setup] SetupIconFile` at one if you add it.
   vendor SDK.
 - **Diagnostics are a feature.** Anything that stops silently must leave a line
   in `gpu-observe.log`.
+- **One window, one helper.** A named mutex refuses a second GUI instance
+  (`--once` bypasses it; `--shot` refuses non-modally while the app is open).
+  The helper runs in a kill-on-close job, so a crash or `os._exit` cannot leave
+  `sensor-host.exe` behind. The old test harness orphaned 23 helpers and maxed
+  the CPU; keep both guards.
 - **Pure functions are tested.** Parsing, tiling, version comparison and colour
   maths live as module-level functions so the suite runs without a GPU.
 
