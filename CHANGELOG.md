@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The system-memory strip under the tabs is gone.** It repeated the memory
   map's RAM row and the Info tab's system chart; the status bar still carries
   `RAM x / y · CPU n%`.
+- **Windows installer.** `install/gpu-observe.iss` builds a proper Setup EXE
+  with Inno Setup (`tools\build-installer.bat`): per-user by default, Start Menu
+  and optional Desktop shortcuts, a normal *Apps & features* uninstaller, and
+  cleanup of the app's `gpu-observe.ini` / `gpu-observe.log` on uninstall. CI
+  builds it on every run and attaches it to tagged releases.
 - **VRAM spills are called out on the Info tab.** The VRAM chart plots
   system-backed GPU memory as a second, red (`#f87171`) series. Once more than
   256 MiB spills the VRAM line itself turns red, the axis grows to fit the spill

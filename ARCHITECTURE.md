@@ -102,7 +102,12 @@ itemising it, so the two can differ slightly).
 ```bat
 tools\build-helper.bat     :: C# helper -> helper\sensor-host.exe
 tools\build-app.bat        :: PyInstaller one-file -> dist\GPU-Observe.exe
+tools\build-installer.bat  :: Inno Setup -> dist\GPU-Observe-<version>-Setup.exe
 ```
+
+`build-installer.bat` reads `APP_VERSION` (via `tools/version.py`), needs Inno
+Setup 6 (`ISCC.exe` on PATH or in Program Files; override with `ISCC=…`) and
+refuses to run until the portable EXE exists.
 
 `build-app.bat` refuses a 32-bit interpreter: Qt 6 has no 32-bit Windows builds
 and LibreHardwareMonitorLib is a PE32+ assembly. The EXE embeds the helper, Qt,
@@ -113,9 +118,10 @@ Python and the licence texts; it writes `gpu-observe.ini` and
 
 `.github/workflows/build.yml` runs pyflakes + pytest on every push/PR, builds
 the EXE, verifies the PE machine type of both the app and the helper, takes a
-`--once` snapshot, and uploads the artifact. On a `v*` tag it additionally
-attaches `GPU-Observe.exe` to a GitHub Release (that asset is what the updater
-downloads).
+`--once` snapshot, installs Inno Setup and builds the Setup EXE, then uploads
+both artifacts. On a `v*` tag it attaches `GPU-Observe.exe` (what the updater
+downloads), the Setup EXE, the PowerShell installer and the licence to a GitHub
+Release.
 
 ### Version bump
 
@@ -148,20 +154,25 @@ check.
 
 ## 7. Installing
 
-End users have two options:
+End users have three options:
 
+- **Setup EXE**: `GPU-Observe-<version>-Setup.exe` (Inno Setup). Per-user by
+default (no admin) into `%LOCALAPPDATA%\Programs\GPU-Observe`, Start Menu icon,
+optional Desktop icon, and a standard uninstaller under
+`HKCU\…\Uninstall\{B7E3B6A2-…}_is1`. `[UninstallDelete]` also removes the
+app's `gpu-observe.ini` / `gpu-observe.log`. Administrators can pick an
+all-users install in the wizard (`PrivilegesRequiredOverridesAllowed=dialog`).
 - **Portable**: download `GPU-Observe.exe` and run it. Nothing is written
   outside the app folder except `%LOCALAPPDATA%\GPU-Observe\app.log` when the
   folder is read-only.
-- **Installed**: `install\install.ps1` (PowerShell, no admin) downloads the
-  latest release if `GPU-Observe.exe` is not beside the script, copies it to
-  `%LOCALAPPDATA%\Programs\GPU-Observe`, adds Start Menu (and optionally
-  Desktop) shortcuts, and registers an uninstall entry under
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GPU-Observe`.
-  The uninstaller is written next to the app by the installer.
+- **Script**: `install\install.ps1` (PowerShell, no admin) downloads the latest
+  release if `GPU-Observe.exe` is not beside it, copies it into place, creates
+  shortcuts, writes `uninstall.ps1` beside the app and registers it under
+  `HKCU\…\Uninstall\GPU-Observe`.
 
-Neither path is code-signed, so SmartScreen may ask for "More info → Run anyway"
-on first launch.
+No path is code-signed, so SmartScreen may ask for "More info → Run anyway" on
+first launch. The Setup EXE has no icon of its own (Inno's default) because the
+project ships no `.ico`; point `[Setup] SetupIconFile` at one if you add it.
 
 ## 8. Invariants worth keeping
 

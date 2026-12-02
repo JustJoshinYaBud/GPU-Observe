@@ -35,7 +35,10 @@ checklist to hand to whoever tests a build.
 | `tools/build-helper.bat` | compiles the helper with Windows' `csc.exe` |
 | `tools/build-app.bat` | PyInstaller **one-file** build → `dist\GPU-Observe.exe` (refuses 32-bit Python; honours `%PYTHON%`) |
 | `Run GPU-Observe.bat` | run from source (64-bit interpreter + PyQt6 check) |
-| `install/install.ps1` | per-user installer: latest release (or local EXE), shortcuts, HKCU uninstall entry, uninstaller written beside the app |
+| `install/gpu-observe.iss` | Inno Setup script → `dist\GPU-Observe-<version>-Setup.exe` |
+| `install/install.ps1` | script installer (no EXE): latest release or local EXE, shortcuts, HKCU uninstall entry, uninstaller beside the app |
+| `tools/build-installer.bat` | runs ISCC with the version read from `tools/version.py` |
+| `tools/version.py` | prints `APP_VERSION` for the build scripts |
 | `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
 | `dist/` | build output (gitignored) — `GPU-Observe.exe` plus its ini/log |
 | `docs/` | screenshots used by the README |
@@ -360,15 +363,23 @@ DATA {"time":ms,
   itself. Every step logs `update: …`. `--shot` runs set `window.headless`.
   `GITHUB_REPO` defaults to `zambo/gpu-observe`; override with the
   `GPU_OBSERVE_REPO` env var. Source runs skip the check (nothing to replace).
-* **Installer** (`install/install.ps1`): uses a local `GPU-Observe.exe` or
-  downloads the latest release, copies to `%LOCALAPPDATA%\Programs\GPU-Observe`,
-  writes Start Menu (+ optional Desktop) shortcuts, writes `uninstall.ps1`
-  beside the app and registers it under
-  `HKCU\…\Uninstall\GPU-Observe`. No admin rights, no MSI. Verified by
-  install → uninstall against a scratch folder.
+* **Installer (EXE, Inno Setup)** `install/gpu-observe.iss`, built by
+  `tools\build-installer.bat` → `dist\GPU-Observe-<version>-Setup.exe`.
+  Per-user by default (`PrivilegesRequired=lowest`,
+  `{localappdata}\Programs\GPU-Observe`), Start Menu + optional Desktop icon,
+  `[UninstallDelete]` removes
+  `gpu-observe.ini` / `gpu-observe.log`. `AppId` is a fixed GUID
+  `{B7E3B6A2-…}` so upgrades replace instead of stacking. Verified silent
+  install → uninstall (files, shortcuts, HKCU key) on this machine.
+  **Gotcha:** from Git Bash, prefix `/VERYSILENT`-style args with
+  `MSYS_NO_PATHCONV=1` or they get rewritten as Windows paths and the wizard
+  opens interactively.
+* **Script installer** (`install/install.ps1`) does the same without Inno for
+  people who prefer a script: latest release or local EXE, shortcuts,
+  `uninstall.ps1` beside the app, `HKCU\…\Uninstall\GPU-Observe`.
 * **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
-  `install/install.ps1`, `LICENSE`. Bump `APP_VERSION`, `version_info.txt` and
-  CHANGELOG before tagging.
+  `GPU-Observe-<version>-Setup.exe`, `install/install.ps1`, `LICENSE`. Bump
+  `APP_VERSION`, `version_info.txt` and CHANGELOG before tagging.
 * **.gitignore policy:** `build/`, `dist/`, `*.spec`, caches, runtime state
   (`gpu-observe.ini`, `gpu-observe.log`, `_*.png`) and **`context.md`** are
   never published. `docs/*.png` are part of the repo.

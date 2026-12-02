@@ -13,21 +13,29 @@ affiliated with TechPowerUp (GPU-Z), LibreHardwareMonitor or LM Studio.
 
 ## Install
 
-**Installer (recommended).** Per-user, no administrator rights:
+**Setup EXE (recommended).** Download `GPU-Observe-<version>-Setup.exe` from
+the latest release and run it. It installs per-user by default (no admin) to
+`%LOCALAPPDATA%\Programs\GPU-Observe`, adds a Start Menu shortcut (Desktop
+optional), and registers a normal uninstaller in *Apps & features*.
+Administrators can choose an all-users install in the wizard.
+
+Build it yourself with `tools\build-installer.bat` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php);
+CI installs it automatically).
+
+**Portable.** Grab `GPU-Observe.exe` from the latest release and run it.
+Nothing to install — Python, Qt, psutil and the sensor helper are embedded in
+the EXE; copy it anywhere. Settings live in `gpu-observe.ini` next to it.
+
+**Script installer (no EXE).** For a per-user install without downloading the
+Setup EXE:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install\install.ps1
 ```
 
 It uses `GPU-Observe.exe` if it sits next to the script, otherwise downloads the
-latest release. The app lands in `%LOCALAPPDATA%\Programs\GPU-Observe`, gets
-Start Menu (and Desktop) shortcuts, and registers itself in *Apps & features*
-with a working uninstaller. `-NoDesktopShortcut`, `-InstallDir` and `-Repo` are
-available.
-
-**Portable.** Grab `GPU-Observe.exe` from the latest release and run it.
-Nothing to install — Python, Qt, psutil and the sensor helper are embedded in
-the EXE; copy it anywhere. Settings live in `gpu-observe.ini` next to it.
+latest release. Same result as the Setup EXE: shortcuts plus an *Apps & features*
+entry. `-NoDesktopShortcut`, `-InstallDir` and `-Repo` are available.
 
 **From source:**
 
