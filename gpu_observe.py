@@ -972,7 +972,7 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
                      shared_bytes=None, ram_used=0.0, ram_total=None, other_vram=None,
                      main_label="weights", draft_label="Draft model",
                      spill_label="KV", main_legend=None, draft_legend=None,
-                     spill_legend=None) -> dict:
+                     vision_legend=None, spill_legend=None) -> dict:
     """Tile the model across the two memories it lives in.
 
     Two rows, each scaled to its own capacity like a disk-usage bar: the card
@@ -1111,6 +1111,7 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             "main_legend": main_legend or main_label,
             "draft_label": draft_label,
             "draft_legend": draft_legend or draft_label,
+            "vision_legend": vision_legend or "Vision engine",
             "spill_legend": spill_legend or f"{spill_label} in system RAM",
             "kv_vram": kv_vram,
             "kv_host": kv_remaining,
@@ -3644,9 +3645,10 @@ class MemoryMap(QWidget):
         kv_is_cache = tiles.get("spill_label") == "KV cache"
         kv_text = tiles.get("spill_legend") or tiles.get("spill_label", "KV")
         kv_colour = SEG_KV if kv_is_cache else SEG_KV_HOST
-        entries = [(tiles.get("main_legend", "model"), SEG_WEIGHTS)]
+        entries = [(tiles.get("main_legend", "Model"), SEG_WEIGHTS)]
         if tiles.get("vision_vram", 0) > 0 or tiles.get("ram_vision", 0) > 0:
-            entries.append(("Vision", SEG_VISION))
+            entries.append((tiles.get("vision_legend", "Vision engine"),
+                            SEG_VISION))
         if tiles.get("draft_vram", 0) > 0 or tiles.get("ram_draft", 0) > 0:
             entries.append((tiles.get("draft_legend", "Draft model"), SEG_DRAFT))
         if tiles.get("kv_vram", 0) > 0 or tiles.get("ram_kv", 0) > 0:
@@ -5484,9 +5486,9 @@ class MainWindow(QMainWindow):
                 ram_used=ram_used,
                 ram_total=ram_total,
                 main_label=model_name,
-                main_legend=model_name,
+                main_legend="Model",
                 draft_label=draft_name,
-                draft_legend=f"Draft {draft_name}",
+                draft_legend="Draft model",
                 spill_label="KV cache",
                 spill_legend="KV cache")
             host_used = float(tiles.get("kv_host") or 0)

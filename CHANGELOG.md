@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The memory-map legend is a plain descriptor again.** The legend row above
+  the bars reads `Model`, `Vision engine`, `Draft model`, `KV cache`; the bars
+  themselves still carry the real model and draft names, so a long GGUF
+  filename can no longer crowd the legend out of the panel.
 - **The memory-map palette is spread out and follows the entity.** The model
   stays blue, Vision green and the KV cache red on both rows; the generic
   "shared" block is red and the Model-details CPU/CPU-KV segments keep their

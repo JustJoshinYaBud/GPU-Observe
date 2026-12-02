@@ -713,6 +713,21 @@ def test_memory_map_tiles_carry_labels_for_the_generic_map():
     assert t["spill_legend"] == "shared in system RAM"
 
 
+def test_memory_map_legend_is_a_descriptor_not_the_model_name():
+    """The bars keep the model's name; the legend above them stays generic."""
+    t = gpu_observe.memory_map_tiles(weights_total=6.0, vision_total=1.0,
+                                     draft_total=0.5, vram_total=8.0,
+                                     main_label="Qwen3-8B-Q4_K_M.gguf",
+                                     main_legend="Model",
+                                     draft_label="draft.gguf",
+                                     draft_legend="Draft model")
+    assert t["main_label"] == "Qwen3-8B-Q4_K_M.gguf"
+    assert t["main_legend"] == "Model"
+    assert t["draft_label"] == "draft.gguf"
+    assert t["draft_legend"] == "Draft model"
+    assert t["vision_legend"] == "Vision engine"
+
+
 def test_memory_map_tiles_ram_row_clamps_to_reported_usage():
     t = gpu_observe.memory_map_tiles(weights_total=2.0, kv_used=1.0, vram_total=8.0,
                                      kv_host=10.0, ram_used=6.0, ram_total=32.0)

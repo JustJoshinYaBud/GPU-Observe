@@ -5,7 +5,7 @@ If something here contradicts the code, the code wins — then fix this file.
 
 ## TL;DR
 
-A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.3k lines, v1.1) plus a
+A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.9k lines, v1.1) plus a
 tiny C# helper (`helper/sensor_host.cs`) that does all the measuring. The helper
 prints one JSON line per sample on stdout; Python reads it and feeds the UI.
 No Python dependencies beyond **PyQt6** and **psutil**, no kernel driver.
@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 126, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 145, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,41 +47,53 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   126 tests. Green, or stop and read the named files.
+   145 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
    `sensors` and `processes` must all be non-empty. That one command separates
    "the collector is broken" from "the UI is broken".
 4. `gpu-observe.log` next to the exe is the only evidence when something stops:
-   the first line names the build (`1.1.6 <when> (local)`), then any `update:`,
+   the first line names the build (`1.1.7 <when> (local)`), then any `update:`,
    `qt ...`, `thread crashed` or `sampler stopped` line.
 5. Edit, then **stop and report** - the user decides when to commit and when to
    build (rules above; `build.bat` refuses a dirty tree).
 
 Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
-`--shot` grabs the window in-process and never steals focus.
+`--shot` grabs the window in-process and never steals focus. Close the
+interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
-## Where things stand (2026-12-01)
+## Where things stand (2026-12-02)
 
-* **Published:** release **`v1.1.6`** ships from `9826977` (three commits on top
-  of the `GPU Observe 1.1` squash); `main` is that plus any docs commits after
-  it. Assets: `GPU-Observe.exe`, the Setup EXE, `install/install.ps1`,
-  `LICENSE`; the body is the `## [1.1]` section of CHANGELOG.md.
-* **Nothing is local-only.** The push-approval rule, the model-server work
-  (families / listening ports / `/metrics`), the commit-before-build guard, the
-  chart fills, the spill-alarm move and the engine-load clipping are all on
-  GitHub. `git log --oneline origin/main..HEAD` should be empty.
-* **Version:** release line `1.1`; `v1.1.6` is the newest build
-  (`dist\GPU-Observe.exe` + `GPU-Observe-1.1.6-Setup.exe`, both report 1.1.6).
-* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 106 process rows, all
-  three tabs render - the screenshots in `docs/` were taken against a live,
-  spilling llama-server - the updater detects a newer release, the installer
-  installs and uninstalls per-user, and a tag build stamps the tag's own patch.
+* **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
+  `origin/main` is at `6ae0f3a`.
+* **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
+  single-instance guard) and `6e961e5` (rebuilt helper). `git log --oneline
+  origin/main..HEAD` shows exactly those two; `preflight` reports "2 commits are
+  local only". The user asked for a local build - do not push without an
+  explicit request.
+* **Version:** release line `1.1`, local build **`1.1.7` (build 7)** from
+  `55b44be` + `6e961e5`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.7-Setup.exe` both report 1.1.7. `.build-number` is 7,
+  so the next local build is 8. `CHANGELOG.md` `## [Unreleased]` holds the
+  post-1.1.6 work; `## [1.1]` is still the published release body - merge or
+  bump before tagging a release.
+* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 94/8/28 process rows
+  on the last `--once`, 16 sensors, all three tabs render from the built EXE;
+  the single-instance mutex and kill-on-close helper job were tested; `preflight
+  --artifacts` 60 passed (144 tests).
 * **Open threads:** no code signing (SmartScreen on first run), AMD still not
   validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
   (positional model id) is unparsed, the chosen GPU view is not persisted,
   `--once` is a single raw sample.
+* **New known blocker - collector under extreme spill:** with a 27B Q4 + 40k
+  context on the 8 GB card, the helper's DXGI/PDH watcher sometimes returns
+  **empty adapters/processes** while sensors still arrive. Windows'
+  `Get-Counter` and `llm_process_info(pid)` work; a direct helper run filled
+  156 process rows at ~18 s once. `--once` waits 15 s, so it can return empty.
+  The app then says "No model detected" even though the server runs. Next real
+  fix: log/retry/reinitialize the helper watcher and make `--once` wait for the
+  first non-empty sample.
 
 
 ## Layout
@@ -208,7 +220,10 @@ DATA {"time":ms,
   **SYSTEM RAM** (the same entities when they spill / *other apps* / free).
   The slices are named by entity — the model name, **Vision**, the **draft
   model**, **KV cache** — and keep their colours on both rows; the SYSTEM RAM row and the ⚠ warning
-  are what say "spilled", not a colour change. `--no-kv-offload` passes
+  are what say "spilled", not a colour change. The **legend row above the bars
+  stays generic** (`Model`, `Vision engine`, `Draft model`, `KV cache`, via
+  `main_legend` / `vision_legend` / `draft_legend` in the tile dict): a long
+  GGUF filename belongs in the bar and the caption, not beside the title. `--no-kv-offload` passes
   `kv_in_vram=False`, so the whole used KV stays on the RAM row even when the
   card has room. Each row is
   scaled to its own total, so the gutter carries the capacity and fill
@@ -225,16 +240,18 @@ DATA {"time":ms,
   dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
   shared spill red on the SYSTEM RAM row, every other app's VRAM grey, other
   apps' RAM grey). For an LLM top process it reuses the tiles computed by
-  `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision and
-  KV cache keep the same labels and colours there too instead of one
+  `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
+  model and KV cache keep the same labels and colours there too instead of one
   undifferentiated "shared" block. It needs no model, so the tab is never
   blank.
 * **Model details live at the bottom of LLM Insights**, below a vertical
   splitter (`charts + memory map` above, `model_page` below, 2:2 stretch). The
   old `SegmentBar` and its legend are gone - the two capacity bars already show
   placement, so the single bar duplicated them and `_render_model` no longer
-  builds a legend. The grid carries **Text weights** and **Vision** cells (the
-  Vision tooltip names the mmproj); `model_page` has no inner scroll area, its
+  builds a legend. The grid carries **Text weights**, **Vision** and **Draft**
+  cells (tooltips name the mmproj and the draft); the old Process picker is
+  gone - the page shows the top-VRAM LLM process, and double-clicking an LLM
+  row pins it until it disappears. `model_page` has no inner scroll area, its
   content is the page's minimum height.
 * **No system-memory strip under the tabs.** It duplicated the map's RAM row and
   the Info tab's system chart; `SystemInfoCard` and `_update_system()` are
@@ -349,6 +366,11 @@ look identical. Diagnose in this order; `--once` settles the first two:
    the cards, the bug is ours, not Windows'.
 3. **There is no model server**: LLM Insights is *supposed* to be empty and says
    "No LLM process found on any GPU".
+
+If a 27B/40k spill is running, the helper watcher can take ~18 s or return
+empty while sensors still arrive; `Get-Counter '\GPU Adapter Memory(*)'` and
+`llm_process_info(pid)` still work. Re-run `--once` after a few seconds (or let
+the app tick); this is a collector gap, not a UI/render bug.
 
 ## Decisions already made — don't redo them
 
@@ -630,7 +652,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 126 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 145 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -641,15 +663,16 @@ untested code guarding tested code.
 3. `--once --out snap.json` → adapters, processes and sensors must all be
    non-empty (adapters appear within ~1 s; the wait is 15 s max). `--once` is a
    raw sample: it has no UI-shaped `snap`/`llm` per process.
-4. `build.bat` → run `dist\GPU-Observe.exe --shot t.png --tab 1` and eyeball
-   the PNG (the Setup EXE lands next to it, same build number).
+4. `build.bat` → close any running app, then run
+   `dist\GPU-Observe.exe --shot t.png --tab 1` and eyeball the PNG (the Setup
+   EXE lands next to it, same build number).
 5. If you touched the helper: confirm `--once` still returns `adapters` (the
    watcher thread fills them asynchronously) and that a 0.1 s interval does not
    peg a CPU core.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 126 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 145 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)
@@ -666,6 +689,15 @@ untested code guarding tested code.
   depends on the build, and without it they fall back to the GGUF/VRAM
   estimate. `vllm serve <repo>` (model as a positional argument) is not
   parsed - only `--model` / `--model-id` are.
+* **Draft-model coverage is weight-only.** `--spec-draft-model` size/quant/
+  layers are itemized; the draft's own KV pool and runtime stay in the process
+  residual. `--n-cpu-moe` is parsed and noted, but the CPU-weight split still
+  comes from `-ngl`/the card boundary rather than exact expert layers.
+* **Collector under extreme spill.** On a 27B Q4 + 40k/8 GB config the helper's
+  DXGI/PDH watcher can take ~18 s or return empty while sensors still arrive;
+  `--once` waits 15 s and can come back empty. `Get-Counter` and
+  `llm_process_info(pid)` still work. Next fix: retry/log/reinitialize the
+  watcher and wait for the first non-empty sample in `--once`.
 * Per-process engine attribution: the Processes table has per-process GPU %, the
   Compute activity chart is adapter-wide.
 * The chosen view is not persisted — only the interval is.
