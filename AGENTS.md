@@ -60,10 +60,10 @@ Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 
 ## Where things stand (2026-12-01)
 
-* **Published:** `main` = `9826977`, three commits on top of the `GPU Observe 1.1`
-  squash, and release **`v1.1.6`** (`GPU-Observe.exe`, the Setup EXE,
-  `install/install.ps1`, `LICENSE`). The release body is the `## [1.1]` section
-  of CHANGELOG.md.
+* **Published:** release **`v1.1.6`** ships from `9826977` (three commits on top
+  of the `GPU Observe 1.1` squash); `main` is that plus any docs commits after
+  it. Assets: `GPU-Observe.exe`, the Setup EXE, `install/install.ps1`,
+  `LICENSE`; the body is the `## [1.1]` section of CHANGELOG.md.
 * **Nothing is local-only.** The push-approval rule, the model-server work
   (families / listening ports / `/metrics`), the commit-before-build guard, the
   chart fills, the spill-alarm move and the engine-load clipping are all on
