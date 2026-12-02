@@ -1,0 +1,13 @@
+# Line endings and binaries.
+#
+# The pre-push hook runs under sh, which does not tolerate CRLF - keep it LF in
+# the repository *and* in every working tree, whatever core.autocrlf says.
+.githooks/*  text eol=lf
+*.sh         text eol=lf
+
+# Never let Git "fix" line endings inside binaries.
+*.png binary
+*.ico binary
+*.svg text
+*.dll binary
+*.exe binary

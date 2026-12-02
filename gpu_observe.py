@@ -1,0 +1,5110 @@
+#!/usr/bin/env python3
+"""GPU-Observe - live observability for one or more GPUs.
+
+Charts every value the cards broadcast (temperature, clocks, loads, power,
+voltage, fan, memory, PCIe), breaks VRAM down per process (dedicated + shared
+via the Windows GPU counters), and shows what an LLM server is doing with its
+KV cache, token throughput and model metadata.
+
+Everything is self-contained: the bundled headless helper (helper/, built on
+LibreHardwareMonitor's MPL-2.0 library) collects sensors, DXGI adapters and the
+per-process performance counters; nvidia-smi adds what only the driver exposes;
+psutil covers CPU/RAM. No Python packages beyond PyQt6 and psutil, no vendor SDK.
+
+    python gpu_observe.py               # every GPU, combined
+    python gpu_observe.py --gpu 1       # isolate one adapter
+    python gpu_observe.py --once        # print one sample as JSON (debug)
+
+The packaged build (GPU-Observe.exe) ships Python, PyQt6, psutil and the
+helper, so it runs on a machine that has no Python installed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import json
+import os
+import psutil
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+try:
+    from PyQt6.QtCore import (Qt, QPointF, QRectF, QSettings, QSize, QThread,
+                              QTimer, pyqtSignal)
+    from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QKeySequence,
+                             QLinearGradient, QPainter, QPainterPath, QPen,
+                             QBrush, QShortcut)
+    from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
+                                 QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+                                 QLabel, QMainWindow, QMessageBox, QProgressDialog,
+                                 QPushButton, QScrollArea,
+                                 QSizePolicy, QStatusBar, QTabWidget, QTableWidget,
+                                 QTableWidgetItem, QVBoxLayout, QWidget,
+                                 QSplitter)
+except ImportError as exc:  # pragma: no cover - dependency hint
+    sys.exit(
+        "PyQt6 is required:\n"
+        "  pip install PyQt6\n"
+        f"(error: {exc})\n"
+    )
+
+APP_NAME = "GPU-Observe"
+# major.minor - the release line, changed only for a minor/major release (and the
+# only time CHANGELOG.md gains a section). The patch is the build number stamped
+# at build time, so every build reports its own version: 1.1.3, 1.1.4, ...
+APP_VERSION = "1.1"
+
+# Auto-update source. CI rewrites _build_info.py with the real ``owner/name``
+# before building, so a released EXE always checks its own repository; local
+# builds use the default there. GPU_OBSERVE_REPO overrides at run time.
+try:
+    from _build_info import GITHUB_REPO as _BUILT_REPO
+except Exception:                      # pragma: no cover - file is in the repo
+    _BUILT_REPO = "JustJoshinYaBud/GPU-Observe"
+GITHUB_REPO = os.environ.get("GPU_OBSERVE_REPO") or _BUILT_REPO
+UPDATE_ASSET = "GPU-Observe.exe"
+
+# Every build is stamped (tools/version.py --stamp), so two builds of the same
+# release are never confused: the release line stays 1.1 while the build number
+# moves 3 -> 4 (so the app reports 1.1.3, 1.1.4). Source runs have no
+# _build_stamp.py and report 1.1.
+BUILD_NUMBER, BUILD_CHANNEL, BUILD_TIME = 0, "source", ""
+VERSION_FULL = APP_VERSION             # 1.1 in a source run, 1.1.3 in a build
+if getattr(sys, "frozen", False):     # only a packaged build is stamped
+    try:
+        from _build_stamp import BUILD_CHANNEL as BUILD_CHANNEL
+        from _build_stamp import BUILD_NUMBER as BUILD_NUMBER
+        from _build_stamp import BUILD_TIME as BUILD_TIME
+        from _build_stamp import VERSION_FULL as VERSION_FULL
+    except Exception:                  # pragma: no cover - unstamped frozen build
+        pass
+
+
+def build_stamp() -> str:
+    """'1.1.3 2026-12-01 20:44 (ci)', or the file time for an unstamped run."""
+    if BUILD_NUMBER:
+        return f"{VERSION_FULL} {BUILD_TIME} ({BUILD_CHANNEL})".strip()
+    try:
+        target = (sys.executable if getattr(sys, "frozen", False)
+                  else os.path.abspath(__file__))
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(target)))
+    except Exception:
+        return "?"
+
+
+UPDATE_API = "https://api.github.com/repos/{repo}/releases/latest"
+
+IS_WINDOWS = sys.platform == "win32"
+NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+
+
+# ---------------------------------------------------------------------------
+# Constants & helpers
+# ---------------------------------------------------------------------------
+
+_LOG_PATH = None
+
+
+def log_path() -> str:
+    """Log next to the app so the folder stays self-contained (true portable).
+
+    Falls back to %LOCALAPPDATA% only when the app folder is not writable
+    (Program Files, read-only media).
+    """
+    global _LOG_PATH
+    if _LOG_PATH:
+        return _LOG_PATH
+    try:
+        candidate = os.path.join(app_dir(), "gpu-observe.log")
+        with open(candidate, "a", encoding="utf-8"):
+            pass
+        _LOG_PATH = candidate
+    except Exception:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        folder = os.path.join(base, APP_NAME)
+        os.makedirs(folder, exist_ok=True)
+        _LOG_PATH = os.path.join(folder, "app.log")
+    return _LOG_PATH
+
+
+def log_event(text: str) -> None:
+    """Append a line to the per-user log (best effort)."""
+    try:
+        with open(log_path(), "a", encoding="utf-8") as handle:
+            handle.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+    except Exception:
+        pass
+
+
+_SETTINGS: QSettings | None = None
+
+
+def settings_store() -> QSettings:
+    """INI next to the app when the folder is writable, else the user store."""
+    global _SETTINGS
+    if _SETTINGS is None:
+        path = os.path.join(app_dir(), "gpu-observe.ini")
+        try:
+            with open(path, "a", encoding="utf-8"):
+                pass
+            _SETTINGS = QSettings(path, QSettings.Format.IniFormat)
+        except Exception:
+            _SETTINGS = QSettings(APP_NAME, APP_NAME)
+    return _SETTINGS
+
+
+def load_saved_interval() -> float | None:
+    """Sampling interval from the last session, if one was stored."""
+    try:
+        value = settings_store().value("interval")
+        return max(0.1, float(value)) if value is not None else None
+    except Exception:
+        return None
+
+
+def save_interval(value: float) -> None:
+    try:
+        store = settings_store()
+        store.setValue("interval", float(value))
+        store.sync()
+    except Exception:
+        pass
+
+
+def load_skipped_update() -> str:
+    """Release tag the user asked not to be reminded about."""
+    try:
+        return str(settings_store().value("skip_update") or "")
+    except Exception:
+        return ""
+
+
+def save_skipped_update(tag: str) -> None:
+    try:
+        store = settings_store()
+        store.setValue("skip_update", str(tag))
+        store.sync()
+    except Exception:
+        pass
+
+
+def set_label_text(label: QLabel, text: str) -> None:
+    """setText only when it changes - avoids relayout/repaint churn at high FPS."""
+    if label.text() != text:
+        label.setText(text)
+
+
+def install_qt_logging() -> None:
+    """Route Qt warnings/criticals into the log - they usually precede an abort."""
+    try:
+        from PyQt6.QtCore import QtMsgType, qInstallMessageHandler
+    except Exception:
+        return
+    names = {QtMsgType.QtDebugMsg: "debug", QtMsgType.QtInfoMsg: "info",
+             QtMsgType.QtWarningMsg: "warning", QtMsgType.QtCriticalMsg: "critical",
+             QtMsgType.QtFatalMsg: "fatal"}
+
+    def handler(mode, context, message) -> None:
+        if mode == QtMsgType.QtDebugMsg:
+            return
+        try:
+            log_event(f"qt {names.get(mode, mode)}: {message}")
+        except Exception:
+            pass
+
+    qInstallMessageHandler(handler)
+
+
+def install_crash_handler() -> None:
+    """Never die silently in a windowed build: log the traceback and say where."""
+
+    def hook(exc_type, exc, tb):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        log_event(f"{APP_NAME} {VERSION_FULL} crashed "
+                  f"(frozen={getattr(sys, 'frozen', False)})\n{text}")
+        try:
+            from PyQt6.QtWidgets import QApplication, QMessageBox
+            if QApplication.instance() is not None:
+                QMessageBox.critical(
+                    None, APP_NAME,
+                    f"Unexpected error:\n\n{exc}\n\nDetails were written to:\n{log_path()}",
+                )
+        except Exception:
+            pass
+        if getattr(sys, "frozen", False):
+            os._exit(1)
+        try:
+            sys.__excepthook__(exc_type, exc, tb)   # may be None in a GUI build
+        except Exception:
+            pass
+
+    def thread_hook(args) -> None:
+        text = "".join(traceback.format_exception(args.exc_type, args.exc_value,
+                                                  args.exc_traceback))
+        log_event(f"{APP_NAME} {VERSION_FULL} thread crashed "
+                  f"({getattr(args.thread, 'name', '?')})\n{text}")
+
+    sys.excepthook = hook
+    threading.excepthook = thread_hook
+
+
+GIB = float(1 << 30)
+MIB = float(1 << 20)
+KIB = float(1 << 10)
+
+SMI_QUERY = "name,driver_version,memory.total,memory.used," \
+                  "utilization.gpu,utilization.memory,temperature.gpu," \
+                  "power.draw,power.limit,clocks.sm,clocks.mem,fan.speed," \
+                  "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current"
+
+
+def gb(value, digits: int = 2) -> str:
+    if value is None:
+        return "--"
+    return f"{value / GIB:.{digits}f} GB"
+
+
+def mib(value, digits: int = 1) -> str:
+    if value is None:
+        return "--"
+    return f"{value / MIB:.{digits}f} MB"
+
+
+def mbps(value) -> str:
+    """Format a PCIe throughput given in MB/s."""
+    if value is None:
+        return "--"
+    if value < 10:
+        return f"{value:.1f} MB/s"
+    if value < 1_024:
+        return f"{value:.0f} MB/s"
+    return f"{value / 1_024:.2f} GB/s"
+
+
+def pct(value, digits: int = 0) -> str:
+    if value is None:
+        return "--"
+    return f"{value:.{digits}f}%"
+
+
+def human_mem(value) -> str:
+    """Memory for one process: MB under 100 MB, GB above."""
+    if not value:
+        return "--"
+    if value < 100 * MIB:
+        return f"{value / MIB:.0f} MB"
+    return f"{value / GIB:.2f} GB"
+
+
+def mhz(value) -> str:
+    return "--" if value is None else str(int(round(float(value))))
+
+
+def watts(value) -> str:
+    return "--" if value is None else f"{float(value):.1f}"
+
+
+def celsius(value) -> str:
+    return "--" if value is None else f"{int(round(float(value)))} °C"
+
+
+KIND_COLORS = {
+    "LLM": "#a78bfa",
+    "game": "#4ade80",
+    "browser": "#38bdf8",
+    "app": "#60a5fa",
+    "kernel": "#94a3b8",
+    "service": "#94a3b8",
+    "compute": "#f59e0b",
+}
+
+
+def kind_color(kind: str) -> QColor:
+    return KIND_COLORS.get((kind or "").lower(), QColor("#cbd5e1"))
+
+
+# Stacked LLM memory segments (Model tab, LLM Insights). The old pastel tints
+# (#60a5fa / #a78bfa) and the dark slate (#64748b) blurred into one soft smear on
+# the #131418 panels. These keep the same lightness but full saturation, and the
+# neutral is light enough to read the runtime remainder at a glance.
+SEG_WEIGHTS = "#4aa3ff"
+SEG_KV = "#ba7bff"
+SEG_ACTIVATION = "#ff6ec7"
+SEG_UNKNOWN = "#93a1b5"
+# KV-cache pages the driver had to park in system RAM. Deliberately redder and
+# hotter than SEG_KV so a spill cannot be mistaken for ordinary KV occupancy.
+SEG_KV_HOST = "#ff5c7a"
+# Weight layers llama.cpp left on the CPU (-ngl below the layer count). The same
+# amber the per-layer histogram uses, so both tabs name the same thing.
+SEG_CPU = "#f59e0b"
+
+SEGMENT_COLORS = {"weights": SEG_WEIGHTS, "weights_cpu": SEG_CPU,
+                  "kv": SEG_KV, "kv_host": SEG_KV_HOST,
+                  "activation": SEG_ACTIVATION, "unknown": SEG_UNKNOWN}
+
+
+def segment_color(seg: dict) -> str:
+    """Colour for one weights / KV / runtime segment (shared by every view)."""
+    kind = (seg.get("kind") or "").lower()
+    if kind in SEGMENT_COLORS:
+        return SEGMENT_COLORS[kind]
+    label = (seg.get("label") or "").lower()
+    if "system ram" in label:
+        return SEG_KV_HOST
+    if "kv" in label:
+        return SEG_KV
+    if "cpu" in label:
+        return SEG_CPU
+    return SEG_UNKNOWN
+
+
+# ---------------------------------------------------------------------------
+# Sensor discovery (nvidia-smi / xe sysfs)
+# ---------------------------------------------------------------------------
+
+DISPLAY_CLASS = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+
+def match_driver_version(adapter_name: str, entries: list) -> str:
+    """Pick the display-driver version for an adapter from registry rows.
+
+    ``entries`` are ``(DriverDesc, DriverVersion)`` pairs (extra fields are
+    ignored). An exact normalised match wins over a substring one; unknown names
+    give "" so the caller can fall back to "--" rather than guess.
+    """
+    target = norm_name(adapter_name)
+    if not target:
+        return ""
+    loose = ""
+    for entry in entries:
+        desc, version = entry[0], entry[1]
+        key = norm_name(_resource_desc(desc))     # PnP rows may be INF strings
+        if not key or not version:
+            continue
+        if key == target:
+            return str(version)
+        if not loose and (key in target or target in key):
+            loose = str(version)
+    return loose
+
+
+def _resource_desc(value) -> str:
+    """'@oem12.inf,%nvidia_dev.28e0%;NVIDIA GeForce …' -> 'NVIDIA GeForce …'."""
+    text = str(value or "")
+    if ";" in text:
+        text = text.rsplit(";", 1)[-1]
+    return text.strip()
+
+
+def _class_driver_version(pointer) -> str:
+    """``{4d36e968-…}\\0000`` -> the DriverVersion stored under that key."""
+    text = str(pointer or "").strip().strip("\\")
+    if not text:
+        return ""
+    try:
+        import winreg
+        path = "SYSTEM\\CurrentControlSet\\Control\\Class\\" + text
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            return str(winreg.QueryValueEx(key, "DriverVersion")[0])
+    except Exception:
+        return ""
+
+
+def pnp_display_drivers() -> list:
+    """``(DeviceDesc, DriverVersion)`` for display devices present *right now*.
+
+    HKLM\\SYSTEM\\CurrentControlSet\\Enum\\PCI only lists devices that are
+    actually installed, unlike the display class key which keeps stale subkeys
+    for cards that have been pulled. That is the gputaskman idea we borrow: read
+    the version from the device's own registry entry rather than guessing from
+    a driver-name match. A PCI instance stores `Driver` (a path into the display
+    class key) rather than the version itself on most systems, so follow it.
+    """
+    if not IS_WINDOWS:
+        return []
+    try:
+        import winreg
+    except Exception:              # pragma: no cover - non-Windows
+        return []
+    rows = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Enum\PCI") as pci:
+            for vendor_index in range(winreg.QueryInfoKey(pci)[0]):
+                vendor_key = winreg.EnumKey(pci, vendor_index)
+                if not vendor_key.upper().startswith("VEN_"):
+                    continue
+                try:
+                    with winreg.OpenKey(pci, vendor_key) as vendor:
+                        for instance_index in range(winreg.QueryInfoKey(vendor)[0]):
+                            desc = version = ""
+                            try:
+                                with winreg.OpenKey(vendor,
+                                                    winreg.EnumKey(vendor, instance_index)) as dev:
+                                    guid = str(winreg.QueryValueEx(dev, "ClassGUID")[0]).lower()
+                                    if guid == DISPLAY_CLASS:
+                                        desc = _resource_desc(
+                                            winreg.QueryValueEx(dev, "DeviceDesc")[0])
+                                        try:
+                                            version = str(
+                                                winreg.QueryValueEx(dev, "DriverVersion")[0])
+                                        except OSError:
+                                            version = ""
+                                        if not version:
+                                            try:
+                                                driver = winreg.QueryValueEx(dev, "Driver")[0]
+                                            except OSError:
+                                                driver = None
+                                            version = _class_driver_version(driver)
+                            except OSError:
+                                continue
+                            if desc and version:
+                                rows.append((desc, version))
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return rows
+
+
+def windows_driver_version(adapter_name: str) -> str:
+    r"""Driver version from the display class registry (vendor independent).
+
+    `nvidia-smi` reports the NVIDIA driver, but AMD/Intel have no such tool, so
+    those cards used to show "Driver --". Windows stores the installed driver in
+    the display class key under HKLM\SYSTEM\CurrentControlSet\Control\Class, in
+    numbered subkeys next to the adapter description - same for every vendor.
+    """
+    if not IS_WINDOWS:
+        return ""
+    try:
+        import winreg
+    except Exception:              # pragma: no cover - non-Windows
+        return ""
+    pnp = match_driver_version(adapter_name, pnp_display_drivers())
+    if pnp:
+        return pnp
+    # Fall back to the display class key: it still lists the version even when
+    # the PnP tree is unreadable (permissions, unusual enumerators).
+    class_key = "SYSTEM\\CurrentControlSet\\Control\\Class\\" + DISPLAY_CLASS
+    entries = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key) as root:
+            for index in range(winreg.QueryInfoKey(root)[0]):
+                name = winreg.EnumKey(root, index)
+                if not name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, name) as entry:
+                        desc = winreg.QueryValueEx(entry, "DriverDesc")[0]
+                        version = winreg.QueryValueEx(entry, "DriverVersion")[0]
+                except OSError:
+                    continue
+                entries.append((str(desc), str(version)))
+    except OSError:
+        return ""
+    return match_driver_version(adapter_name, entries)
+
+
+def find_nvidia_smi() -> str:
+    """Locate nvidia-smi, working around WOW64's System32 -> SysWOW64 redirection."""
+    candidates = []
+    if IS_WINDOWS:
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        program_files = os.environ.get("ProgramW6432") or os.environ.get(
+            "ProgramFiles", r"C:\Program Files"
+        )
+        candidates += [
+            os.path.join(system_root, "Sysnative", "nvidia-smi.exe"),
+            os.path.join(system_root, "System32", "nvidia-smi.exe"),
+            os.path.join(program_files, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"),
+        ]
+    if found := shutil.which("nvidia-smi"):
+        candidates.insert(0, found)
+    for candidate in candidates:
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return "nvidia-smi"
+
+
+def app_dir() -> str:
+    """Folder the app runs from (frozen build or source checkout)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def icon_path() -> str | None:
+    """Window icon for source runs; the frozen EXE carries its own."""
+    for root in (getattr(sys, "_MEIPASS", None), app_dir()):
+        if not root:
+            continue
+        candidate = os.path.join(root, "assets", "gpu-observe.ico")
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def norm_name(text: str) -> str:
+    """Loose model-name key, so helper and DXGI names still compare equal."""
+    low = (text or "").lower()
+    for junk in ("(r)", "(tm)", "nvidia", "geforce", "amd", "radeon", "intel",
+                 "graphics", "laptop gpu", "series"):
+        low = low.replace(junk, " ")
+    return re.sub(r"[^a-z0-9]+", "", low)
+
+
+def adapter_vendor(vendor_id: int) -> str:
+    return {4318: "nvidia", 4098: "amd", 5140: "amd", 32902: "intel"}.get(vendor_id, "")
+
+
+# Card-maker colours, lightened just enough to read on the #131418 panels
+# (the raw brand reds/blues sit below 4.5:1 contrast there).
+BRAND_COLORS = {"nvidia": "#76b900", "amd": "#f05252", "intel": "#2f8fe0"}
+BRAND_NEUTRAL = "#cbd5e1"        # "MIXED" / unknown
+
+
+def brand_of(name: str) -> str:
+    low = (name or "").lower()
+    if "amd" in low or "radeon" in low:
+        return "amd"
+    if "intel" in low or "arc" in low:
+        return "intel"
+    return "nvidia"
+
+
+def brand_color(name: str) -> str:
+    return BRAND_COLORS[brand_of(name)]
+
+
+def hex_rgba(colour: str, alpha: float = 0.14) -> str:
+    raw = colour.lstrip("#")
+    red, green, blue = (int(raw[index:index + 2], 16) for index in (0, 2, 4))
+    return f"rgba({red}, {green}, {blue}, {alpha})"
+
+
+def short_label(name: str) -> str:
+    text = name or "GPU"
+    for prefix in ("NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "AMD ",
+                   "Intel(R) ", "Intel "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    for suffix in (" Laptop GPU", " Graphics", " Series"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+    return text.strip() or "GPU"
+
+
+GGML_TYPE_NAMES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0",
+    9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
+    15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S",
+    20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8",
+    25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16",
+}
+
+LLM_EXE_HINTS = ("llama-server", "llama.cpp", "llamafile", "vllm", "ollama",
+                 "koboldcpp", "llama-cli", "text-generation-launcher",
+                 "lm studio", "lmstudio")
+
+
+def _prod(values) -> int:
+    total = 1
+    for value in values:
+        total *= int(value)
+    return total
+
+
+_GGUF_CACHE: dict = {}
+
+
+def _scalar_int(value, default: int = 0) -> int:
+    """One integer from a GGUF metadata value.
+
+    Several keys we treat as scalars are legal GGUF *arrays* in some
+    architectures - ``attention.head_count`` is stored per layer by Inkling, for
+    example. Taking the largest entry keeps the KV maths working instead of
+    blowing up the whole sampler on ``embedding // heads``.
+    """
+    if isinstance(value, (list, tuple)):
+        numbers = [item for item in value if isinstance(item, (int, float))]
+        return int(max(numbers)) if numbers else default
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def read_gguf(path: str) -> dict:
+    """Read a GGUF header (metadata + tensor shapes, not the weights).
+
+    The metadata block is walked in full: tokenizer vocabularies and merge
+    tables hold hundreds of thousands of entries, and every byte has to be
+    consumed or the following fields desynchronise. Only the first elements
+    of a huge array are kept. Results are memoised per (path, mtime, size)
+    because the live poller re-inspects processes every few seconds.
+    """
+    import struct
+
+    try:
+        stat = os.stat(path)
+        size = stat.st_size
+        cache_key = (os.path.abspath(path), stat.st_mtime_ns, size)
+    except Exception:
+        return {}
+    cached = _GGUF_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    try:
+        with open(path, "rb") as handle:
+            def take(count):
+                return handle.read(count)
+
+            def u32():
+                return struct.unpack("<I", take(4))[0]
+
+            def u64():
+                return struct.unpack("<Q", take(8))[0]
+
+            def text():
+                return take(u64()).decode("utf-8", "replace")
+
+            def value(kind):
+                if kind == 0:
+                    return struct.unpack("<B", take(1))[0]
+                if kind == 1:
+                    return struct.unpack("<b", take(1))[0]
+                if kind == 2:
+                    return struct.unpack("<H", take(2))[0]
+                if kind == 3:
+                    return struct.unpack("<h", take(2))[0]
+                if kind == 4:
+                    return u32()
+                if kind == 5:
+                    return struct.unpack("<i", take(4))[0]
+                if kind == 6:
+                    return struct.unpack("<f", take(4))[0]
+                if kind == 7:
+                    return bool(struct.unpack("<B", take(1))[0])
+                if kind == 8:
+                    return text()
+                if kind == 9:
+                    element = u32()
+                    count = u64()
+                    items = []
+                    for index in range(count):
+                        item = value(element)
+                        if index < 64:
+                            items.append(item)
+                    return items
+                if kind == 10:
+                    return u64()
+                if kind == 11:
+                    return struct.unpack("<q", take(8))[0]
+                if kind == 12:
+                    return struct.unpack("<d", take(8))[0]
+                raise ValueError(f"gguf value type {kind}")
+
+            if take(4) != b"GGUF":
+                return {}
+            version = u32()
+            tensor_count = u64()
+            kv_count = u64()
+            meta = {}
+            for _ in range(kv_count):
+                key = text()
+                meta[key] = value(u32())
+            tensors = []
+            for _ in range(tensor_count):
+                name = text()
+                dims = [u64() for _ in range(u32())]
+                tensor_type = u32()
+                u64()  # data offset
+                tensors.append((name, dims, tensor_type))
+    except Exception:
+        return {}
+
+    arch = str(meta.get("general.architecture") or "")
+    prefix = f"{arch}." if arch else ""
+    layers = _scalar_int(meta.get(prefix + "block_count"))
+    heads = _scalar_int(meta.get(prefix + "attention.head_count"))
+    kv_heads = _scalar_int(meta.get(prefix + "attention.head_count_kv")) or heads
+    params = sum(_prod(dims) for _name, dims, _kind in tensors)
+    elements: dict = {}
+    for _name, dims, kind in tensors:
+        elements[kind] = elements.get(kind, 0) + _prod(dims)
+    # weight by element count, not tensor count: MoE checkpoints carry many tiny
+    # F32 tensors (norms, routers) that would otherwise label a Q4_K file "F32"
+    main_kind = max(elements, key=elements.get) if elements else None
+    result = {
+        "name": meta.get("general.name") or os.path.splitext(os.path.basename(path))[0],
+        "path": path,
+        "arch": arch,
+        "layers": layers,
+        "ctx_train": _scalar_int(meta.get(prefix + "context_length")),
+        "embedding": _scalar_int(meta.get(prefix + "embedding_length")),
+        "heads": heads,
+        "kv_heads": kv_heads,
+        "key_length": _scalar_int(meta.get(prefix + "attention.key_length")),
+        "value_length": _scalar_int(meta.get(prefix + "attention.value_length")),
+        "params": params,
+        "quant": GGML_TYPE_NAMES.get(main_kind, f"type{main_kind}"),
+        "size_bytes": size,
+        "version": version,
+    }
+    if len(_GGUF_CACHE) >= 16:
+        _GGUF_CACHE.pop(next(iter(_GGUF_CACHE)))
+    _GGUF_CACHE[cache_key] = result
+    return dict(result)
+
+
+def _int_or_none(text):
+    try:
+        return int(str(text).strip())
+    except Exception:
+        return None
+
+
+# Bytes per KV element for the ggml types llama.cpp accepts in --cache-type-k/v.
+_GGML_ELEMENT_BYTES = {
+    "f32": 4.0, "f16": 2.0, "bf16": 2.0,
+    "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32,
+    "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32,
+}
+
+
+def _kv_element_bytes(cache_type) -> float:
+    """Bytes per KV element for a llama.cpp cache type (f16 when unknown)."""
+    return _GGML_ELEMENT_BYTES.get(str(cache_type or "f16").lower(), 2.0)
+
+
+def estimate_kv_bytes_per_token(model: dict, flags: dict) -> float | None:
+    """KV-cache bytes per token from GGUF geometry and the cache dtype flags."""
+    heads = _scalar_int(model.get("heads"))
+    kv_heads = _scalar_int(model.get("kv_heads")) or heads
+    embedding = _scalar_int(model.get("embedding"))
+    layers = _scalar_int(model.get("layers"))
+    if not (heads and layers and embedding):
+        return None
+    head_dim = embedding // heads
+    key_dim = _scalar_int(model.get("key_length")) or head_dim
+    value_dim = _scalar_int(model.get("value_length")) or head_dim
+    return float(layers * kv_heads * (
+        key_dim * _kv_element_bytes(flags.get("ctk")) +
+        value_dim * _kv_element_bytes(flags.get("ctv"))))
+
+
+def offload_split(flags: dict, layers: int, *, weights_bytes=None,
+                 vram_bytes=None, overhead_bytes=None, ready: bool = True) -> dict:
+    """How many transformer layers actually run on the GPU.
+
+    Preferred source is llama.cpp's ``-ngl`` / ``--n-gpu-layers``: a value at or
+    above the layer count means "all of them", anything lower leaves the rest of
+    the stack on the CPU.
+
+    LM Studio's auto-fit (``--fit on``) passes **no** ``-ngl``, so once the
+    server is actually serving we fall back to how much of the weights are
+    resident in VRAM and mark the result ``estimated``. ``known`` stays False
+    when there is nothing trustworthy to say - the UI must not guess then.
+
+    ``overhead_bytes`` is the KV that is currently *resident*, not the reserved
+    pool: a 150k context on an 8 GB card has an 18 GB pool that would otherwise
+    make this claim every layer lives on the CPU.
+    """
+    total = int(layers or 0)
+    raw = flags.get("n_gpu_layers", flags.get("ngl")) if isinstance(flags, dict) else None
+    requested = None
+    if raw is not None:
+        try:
+            requested = int(float(raw))
+        except (TypeError, ValueError):
+            requested = None
+    if requested is not None and total > 0:
+        gpu = max(0, min(total, requested))
+        return {"total": total, "gpu": gpu, "cpu": total - gpu,
+                "known": True, "estimated": False}
+    if ready and total > 0 and weights_bytes and vram_bytes:
+        resident = float(vram_bytes) - float(overhead_bytes or 0)
+        fraction = max(0.0, min(1.0, resident / float(weights_bytes)))
+        gpu = int(round(total * fraction))
+        return {"total": total, "gpu": gpu, "cpu": total - gpu,
+                "known": True, "estimated": True}
+    return {"total": total, "gpu": total, "cpu": 0,
+            "known": False, "estimated": False}
+
+
+def kv_usage_percent(slots) -> float | None:
+    """Occupancy of the KV cache from llama.cpp's ``/slots`` payload.
+
+    Every slot reports the *whole* pool in ``n_ctx``. With ``--parallel`` (LM
+    Studio passes it, plus ``--kv-unified``) four slots each report 150k for a
+    single 150k-token cache, so summing the capacities divides the real
+    occupancy by the slot count. The pool is the largest reported capacity; the
+    tokens held are the sum across slots (each slot owns a disjoint slice).
+    """
+    tokens = 0
+    pool = 0
+    for slot in slots or []:
+        if not isinstance(slot, dict):
+            continue
+        pool = max(pool, _int_or_none(slot.get("n_ctx")) or 0)
+        tokens += (_int_or_none(slot.get("n_prompt_tokens")) or 0)
+        tokens += (_int_or_none((slot.get("next_token") or [{}])[0].get("n_decoded")) or 0)
+    if pool <= 0:
+        return None
+    return tokens / pool * 100.0
+
+
+def kv_placement(pool_bytes, weights_in_vram, vram_bytes) -> dict:
+    """Split the KV pool between VRAM and system memory.
+
+    llama.cpp allocates KV per layer, and the weights get first claim on the
+    card. Whatever the pool needs beyond the remaining dedicated VRAM is backed
+    by system memory - that is the ``shared_bytes`` column of the process table
+    and the reason a 150k context on an 8 GB card still "loads". It is an
+    estimate: a driver may back only the *touched* pages, and a card can page
+    the pool in and out.
+    """
+    pool = float(pool_bytes or 0)
+    weights = float(weights_in_vram or 0)
+    vram = float(vram_bytes or 0)
+    headroom = max(0.0, vram - weights)
+    host = max(0.0, pool - headroom)
+    return {"pool": pool, "headroom": headroom, "host": host,
+            "vram_kv": min(pool, headroom), "estimated": True,
+            "known": bool(pool > 0 and vram > 0)}
+
+
+def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, kv_used=0.0,
+                     kv_pool=0.0, vram_total=None, vram_used=None, kv_host=None,
+                     ram_used=0.0, ram_total=None, other_vram=None,
+                     main_label="weights", spill_label="KV",
+                     main_legend=None, spill_legend=None) -> dict:
+    """Tile the model across the two memories it lives in.
+
+    Two rows, each scaled to its own capacity like a disk-usage bar: the card
+    (weights / KV / free) and the machine's RAM (the model's spill / other apps /
+    free). The card is authoritative for the split it implies - a driver cannot
+    address more VRAM than the card has - while the RAM row prefers the measured
+    ``kv_host`` (WDDM shared memory), so its "other apps" slice is whatever the
+    OS reports as used minus the model's own share.
+
+    ``weights_cpu`` is trusted only when the caller knows it (llama.cpp's
+    ``-ngl``); a residency estimate belongs in the caption, not in a confident
+    amber block.
+    """
+    weights_cpu = max(0.0, float(weights_cpu or 0))
+    weights_gpu = max(0.0, float(weights_total or 0) - weights_cpu)
+    boundary = float(vram_total) if vram_total else None
+    if boundary is not None and weights_gpu > boundary:
+        # weights alone cannot fit: treat the excess as CPU-resident
+        weights_cpu += weights_gpu - boundary
+        weights_gpu = boundary
+    kv_remaining = max(0.0, float(kv_used or 0))
+    kv_vram = kv_remaining
+    free = 0.0
+    measured_vram = float(vram_used) if vram_used else 0.0
+    if boundary is not None:
+        room = boundary - weights_gpu
+        if measured_vram > weights_gpu:
+            # trust the driver's own used figure so the row's fill matches its %
+            room = min(room, measured_vram - weights_gpu)
+        kv_vram = max(0.0, min(kv_remaining, room))
+        kv_remaining -= kv_vram
+        free = max(0.0, boundary - weights_gpu - kv_vram)
+    else:
+        # no capacity known: one violet strip, the caption carries the spill
+        kv_remaining = 0.0
+
+    used = max(0.0, float(ram_used or 0))
+    total = float(ram_total) if ram_total else None
+    host = float(kv_host) if kv_host is not None else kv_remaining
+    host = max(0.0, host)
+    if used:
+        host = min(host, used)
+        weights_ram = min(weights_cpu, used - host)
+    else:
+        weights_ram = weights_cpu
+    other = max(0.0, used - host - weights_ram)
+    ram_free = max(0.0, total - used) if total is not None else 0.0
+    if other_vram is None:
+        vram_other = max(0.0, measured_vram - weights_gpu - kv_vram)
+    else:
+        vram_other = max(0.0, float(other_vram))
+    return {"weights_vram": weights_gpu,
+            "vram_other": vram_other,
+            "main_label": main_label,
+            "spill_label": spill_label,
+            "main_legend": main_legend or main_label,
+            "spill_legend": spill_legend or f"{spill_label} in system RAM",
+            "kv_vram": kv_vram,
+            "kv_host": kv_remaining,
+            "weights_cpu": weights_cpu,
+            "kv_reserved": max(0.0, float(kv_pool or 0) - float(kv_used or 0)),
+            "free_vram": free,
+            "boundary": boundary,
+            "vram_used": measured_vram or (weights_gpu + kv_vram),
+            "content": weights_gpu + kv_vram + kv_remaining + weights_cpu,
+            "ram_kv": host,
+            "ram_weights": weights_ram,
+            "ram_other": other,
+            "ram_free": ram_free,
+            "ram_used": used,
+            "ram_total": total}
+
+
+def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
+                 kv_used_bytes=None) -> list[dict]:
+    """Model-tab segments, split by *where* each allocation lives.
+
+    ``weights`` / ``weights on CPU`` (from ``-ngl``), ``KV in VRAM`` /
+    ``KV in system RAM`` (the measured shared GPU memory) / ``KV reserved`` (the
+    pool not touched yet), then the runtime remainder inside dedicated VRAM.
+
+    ``kv_used_bytes=None`` means there is no live occupancy reading (the worker
+    payload), so the whole pool counts as used. The UI passes the value derived
+    from ``/slots`` so the reserved slice is not over-reported.
+
+    Only ``-ngl`` is trusted here: a residency estimate on this bar would paint
+    a confident amber block from numbers the Insights tab already labels ``≈``.
+    """
+    model = (llm.get("models") or [{}])[0]
+    weights = float(model.get("size_bytes") or 0)
+    pool = float((llm.get("n_ctx") or 0) * (llm.get("kv_bytes_per_token") or 0))
+    layers = int(model.get("layers") or 0)
+    split = offload_split(llm.get("flags") or {}, layers, weights_bytes=weights,
+                          vram_bytes=vram_bytes, ready=False)
+    share = (split["gpu"] / split["total"]) if (split["known"] and split["total"]) else 1.0
+    weights_gpu = weights * share
+    weights_cpu = max(0.0, weights - weights_gpu)
+    used = pool if kv_used_bytes is None else max(0.0, min(pool, float(kv_used_bytes)))
+    host = min(used, float(shared_bytes or 0))
+    kv_vram = max(0.0, used - host)
+    exact = bool(split["known"])
+
+    segments = []
+    if weights_gpu > 0:
+        segments.append({"label": "weights", "bytes": weights_gpu,
+                         "kind": "weights", "exact": exact})
+    if weights_cpu > 0:
+        label = (f"weights on CPU ({split['cpu']}/{split['total']} layers)"
+                 if split["known"] else "weights on CPU")
+        segments.append({"label": label, "bytes": weights_cpu,
+                         "kind": "weights_cpu", "exact": exact})
+    if kv_vram > 0:
+        segments.append({"label": "KV in VRAM", "bytes": kv_vram,
+                         "kind": "kv", "exact": False})
+    if host > 0:
+        segments.append({"label": "KV in system RAM", "bytes": host,
+                         "kind": "kv_host", "exact": True})
+    if pool - used > 0:
+        segments.append({"label": "KV reserved", "bytes": pool - used,
+                         "kind": "kv", "alpha": 80, "exact": False})
+    runtime = max(0.0, float(vram_bytes or 0) - weights_gpu - kv_vram)
+    if runtime > 0:
+        segments.append({"label": "runtime", "bytes": runtime,
+                         "kind": "activation", "exact": False})
+    return segments
+
+
+def llm_process_info(pid: int) -> dict:
+    """What we can learn about a model server from its command line + GGUF."""
+    try:
+        proc = psutil.Process(pid)
+        name = proc.name()
+        cmd = proc.cmdline()
+    except Exception:
+        return {}
+
+    blob = (name + " " + " ".join(cmd)).lower()
+    if not any(hint in blob for hint in LLM_EXE_HINTS):
+        return {}
+
+    model_path = None
+    host, port, ctx = "127.0.0.1", None, None
+    flags = {}
+    for index, arg in enumerate(cmd):
+        low = arg.lower()
+        following = cmd[index + 1] if index + 1 < len(cmd) else None
+        if low in ("--model", "-m", "--hf", "--repo"):
+            model_path = following
+        elif low in ("--port", "-p"):
+            port = _int_or_none(following)
+            if port:
+                flags["port"] = port
+        elif low == "--host" and following:
+            host = following
+        elif low in ("--ctx-size", "-c", "--max-model-len", "--fit-ctx", "--ctx"):
+            ctx = _int_or_none(following)
+            if ctx:
+                flags["ctx"] = ctx
+        elif low in ("--n-gpu-layers", "-ngl", "--gpu-layers", "--n_gpu_layers"):
+            value = _int_or_none(following)
+            if value is not None:
+                flags["n_gpu_layers"] = value
+        elif low in ("--batch-size", "-b", "--n-batch"):
+            value = _int_or_none(following)
+            if value is not None:
+                flags["n_batch"] = value
+        elif low in ("--flash-attn", "-fa"):
+            flags["flash_attn"] = following if following and not following.startswith("-") else "on"
+        elif low in ("--tensor-split", "-ts") and following:
+            flags["tensor_split"] = following
+        elif low in ("--cache-type-k", "-ctk") and following:
+            flags["ctk"] = following
+        elif low in ("--cache-type-v", "-ctv") and following:
+            flags["ctv"] = following
+
+    if model_path and not os.path.isfile(model_path):
+        model_path = None
+
+    model = read_gguf(model_path) if model_path else {}
+    notes = []
+    if not model and model_path:
+        try:
+            model = {"name": os.path.splitext(os.path.basename(model_path))[0],
+                     "path": model_path, "size_bytes": os.path.getsize(model_path)}
+        except Exception:
+            model = {}
+        notes.append("GGUF header could not be read")
+
+    n_ctx = ctx or model.get("ctx_train") or 0
+    kv_per_token = estimate_kv_bytes_per_token(model, flags)
+
+    return {
+        "flags": flags,
+        "server": {"url": f"http://{host}:{port or 8080}", "port": port or 8080,
+                   "host": host, "n_ctx": n_ctx},
+        "server_source": "command line",
+        "n_ctx": n_ctx,
+        "models": [model] if model else [],
+        "kv_bytes_per_token": kv_per_token,
+        "segments": [],
+        "notes": notes,
+    }
+
+
+def process_kind(pid: int, name: str) -> str:
+    low = (name or "").lower()
+    if pid <= 4 or low in ("system", "system idle process", "registry", "memory compression"):
+        return "kernel"
+    if low == "dwm.exe":
+        return "compositor"
+    if low in ("csrss.exe", "wininit.exe", "winlogon.exe", "services.exe",
+               "smss.exe", "lsass.exe", "svchost.exe", "explorer.exe"):
+        return "system"
+    if any(browser in low for browser in ("chrome", "msedge", "firefox", "brave",
+                                          "opera", "vivaldi", "iexplore")):
+        return "browser"
+    return "app"
+
+
+def list_adapters() -> list:
+    """Seed list - the worker adopts the helper's DXGI adapters a moment later."""
+    return []
+
+
+INTEGRATED_VRAM = 1 << 30        # a "card" below this is sharing system RAM
+DISCRETE_VRAM = 3 << 29          # 1.5 GiB of dedicated VRAM
+
+
+def gpu_kind(name: str, vram: int = 0) -> str:
+    """Is this adapter a discrete card or an integrated one?
+
+    Identity beats VRAM size: an AMD APU reports a BIOS carve-out as "dedicated"
+    memory, so a size-only test puts an APU next to a Radeon RX and thinks the
+    machine has two real cards. NVIDIA has no iGPUs; Intel's Arc splits into
+    discrete (A770/B580) and integrated ("Arc(TM) Graphics" on Core Ultra);
+    every other AMD Radeon without RX/Pro/Instinct is an APU part.
+    """
+    low = (name or "").lower()
+    if any(tag in low for tag in ("nvidia", "geforce", "quadro", "tesla")):
+        return "discrete"
+    if "microsoft basic" in low or "remote display" in low:
+        return "integrated"
+    if "intel" in low:
+        if "xe max" in low:                       # DG1, a real (if odd) card
+            return "discrete"
+        if "arc" in low:
+            return "discrete" if re.search(r"\b[ab]\d{3}\b", low) else "integrated"
+        return "integrated"                       # UHD / HD / Iris
+    if any(tag in low for tag in ("amd", "radeon", "ati")):
+        if (re.search(r"\brx\s?\d", low) or "radeon pro" in low
+                or "firepro" in low or "radeon vii" in low or "instinct" in low):
+            return "discrete"
+        return "integrated"                       # "Radeon(TM) Graphics", 780M, Vega
+    return "discrete" if vram >= DISCRETE_VRAM else "integrated"
+
+
+def _group_vram(group: dict) -> int:
+    """Dedicated VRAM of a card group in bytes (cards carry it in several shapes)."""
+    total = 0
+    for card in group.get("cards") or []:
+        size = card.get("vram")
+        if not size:
+            size = (card.get("sensors") or {}).get("mem_total")
+        if not size:
+            size = (card.get("snap") or {}).get("vram_total")
+        total += int(size or 0)
+    return total
+
+
+def default_view(groups: list) -> int | None:
+    """Which card to show first: the discrete GPU, else the combined view.
+
+    A laptop lists its iGPU and dGPU as two groups; starting on the iGPU's empty
+    charts (or on a mix of both) is noise, so pick the group with real dedicated
+    VRAM when exactly one group has it. Machines with two discrete cards - SLI
+    with different names, hybrid AMD+NVIDIA - keep the combined view, and a
+    single-GPU machine has nothing to choose.
+    """
+    if len(groups) < 2:
+        return None
+    sized = sorted(((_group_vram(group), group) for group in groups),
+                   key=lambda item: item[0], reverse=True)
+
+    discrete = [(vram, group) for vram, group in sized
+                if gpu_kind(group.get("name") or "", vram) == "discrete"]
+    if discrete:
+        # the biggest discrete card is the primary one (two cards on one box)
+        return max(discrete, key=lambda item: item[0])[1]["id"]
+
+    # Nothing identified itself as discrete: fall back to the VRAM spread.
+    best_bytes, best_group = sized[0]
+    if best_bytes >= DISCRETE_VRAM and all(size < INTEGRATED_VRAM
+                                          for size, _group in sized[1:]):
+        return best_group["id"]
+    return None
+
+
+def group_adapters(adapters: list) -> list:
+    """Group adapters into cards; identical GPUs (SLI / NVLink) share one card."""
+    groups: list = []
+    for adapter in adapters:
+        key = (norm_name(adapter.get("name")), adapter.get("vendor"))
+        for group in groups:
+            if (norm_name(group["name"]), group["vendor"]) == key:
+                group["cards"].append(adapter)
+                break
+        else:
+            groups.append({
+                "id": len(groups),
+                "name": adapter.get("name") or "GPU",
+                "vendor": adapter.get("vendor"),
+                "cards": [adapter],
+            })
+    for group in groups:
+        count = len(group["cards"])
+        group["short"] = short_label(group["name"])
+        group["label"] = f"{group['short']} x{count}" if count > 1 else group["short"]
+        group["linked"] = count > 1
+    return groups
+
+
+SUM_SENSOR_KEYS = {"power", "mem_used", "mem_total", "pcie_rx_mbps", "pcie_tx_mbps",
+                   "fan_rpm"}
+
+
+def aggregate_sensors(items: list) -> dict:
+    """Sum capacity-like values, keep the highest for temperatures/loads/clocks."""
+    if not items:
+        return {}
+    if len(items) == 1:
+        return dict(items[0])
+    keys = set()
+    for item in items:
+        keys.update(item)
+    out = {}
+    for key in keys:
+        numbers = [item.get(key) for item in items
+                   if isinstance(item.get(key), (int, float))]
+        if not numbers:
+            out[key] = items[0].get(key)
+        elif key in SUM_SENSOR_KEYS:
+            out[key] = sum(numbers)
+        else:
+            out[key] = max(numbers)
+    sources = {item.get("sensor_source") for item in items if item.get("sensor_source")}
+    if sources:
+        order = {"nvidia-smi": 0, "NVAPI": 1, "ADL": 1, "IGCL": 1}
+        out["sensor_source"] = " + ".join(
+            sorted(sources, key=lambda name: (order.get(name, 2), name)))
+    return out
+
+
+def aggregate_pcie(items: list) -> dict:
+    if not items:
+        return {"rx_mbps": None, "tx_mbps": None}
+    rx = [item.get("rx_mbps") for item in items if item.get("rx_mbps") is not None]
+    tx = [item.get("tx_mbps") for item in items if item.get("tx_mbps") is not None]
+    return {"rx_mbps": sum(rx) if rx else None, "tx_mbps": sum(tx) if tx else None}
+
+
+def merge_processes(lists: list) -> list:
+    """Add a process's VRAM across adapters; one row per pid."""
+    merged: dict = {}
+    order: list = []
+    for procs in lists:
+        for proc in procs:
+            pid = proc.get("pid")
+            if pid not in merged:
+                row = dict(proc)
+                row["vram_bytes"] = proc.get("vram_bytes") or 0
+                row["shared_bytes"] = proc.get("shared_bytes") or 0
+                merged[pid] = row
+                order.append(pid)
+            else:
+                row = merged[pid]
+                row["vram_bytes"] = (row.get("vram_bytes") or 0) + (proc.get("vram_bytes") or 0)
+                row["shared_bytes"] = (row.get("shared_bytes") or 0) + (proc.get("shared_bytes") or 0)
+                values = [v for v in (row.get("gpu_pct"), proc.get("gpu_pct")) if v is not None]
+                row["gpu_pct"] = max(values) if values else None
+                if not row.get("llm") and proc.get("llm"):
+                    row["llm"] = proc["llm"]
+    return [merged[pid] for pid in order]
+
+
+def merge_snapshots(items: list) -> dict:
+    """Merge per-adapter snapshots: VRAM sums, one process row per pid."""
+    snaps = [item for item in items if item]
+    if not snaps:
+        return {}
+    base = dict(snaps[0])
+    base["processes"] = merge_processes([snap.get("processes") or [] for snap in snaps])
+    for key in ("vram_used", "vram_total", "attributed"):
+        values = [snap.get(key) for snap in snaps if snap.get(key)]
+        if values:
+            base[key] = sum(values)
+    if len(snaps) > 1:
+        base["memory_note"] = f"summed over {len(snaps)} GPUs"
+    return base
+
+
+def merge_cards(cards: list) -> dict:
+    """One adapter dict for a whole card group, or for the combined view."""
+    items = [card for card in cards if card]
+    return {
+        "sensors": aggregate_sensors([card.get("sensors") or {} for card in items]),
+        "pcie": aggregate_pcie([card.get("pcie") or {} for card in items]),
+        "snap": merge_snapshots([card.get("snap") for card in items]),
+        "error": next((card.get("error") for card in items if card.get("error")), None),
+    }
+
+
+class NvidiaSmi:
+    """Tiny, cached wrapper around `nvidia-smi --query-gpu` (64-bit vendor tool)."""
+
+    def __init__(self) -> None:
+        self.available = True
+        self.error: str | None = None
+        self._misses = 0
+        self.exe = find_nvidia_smi()
+
+    def inventory(self) -> list:
+        """All NVIDIA GPUs with their smi index and PCI bus id (one call)."""
+        if not self.available:
+            return []
+        try:
+            out = subprocess.run(
+                [self.exe, "--query-gpu=index,name,pci.bus_id",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW)
+            if out.returncode != 0:
+                return []
+        except Exception:
+            return []
+        rows = []
+        for line in out.stdout.strip().splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) >= 3 and parts[0].isdigit():
+                rows.append({"index": int(parts[0]), "name": parts[1], "bus": parts[2]})
+        return rows
+
+    @staticmethod
+    def index_for(adapter: dict, inventory: list):
+        """Match a DXGI adapter to the nvidia-smi index that describes it."""
+        pci = adapter.get("pci")
+        if pci and inventory:
+            device, function = pci[1] & 0xFFFF, pci[2] & 0xFFFF
+            for row in inventory:
+                parts = row["bus"].split(":")
+                if len(parts) != 2:
+                    continue
+                try:
+                    dev, fn = (int(value, 16) for value in parts[1].split("."))
+                except ValueError:
+                    continue
+                if (dev, fn) == (device, function):
+                    return row["index"]
+        wanted = norm_name(adapter.get("name"))
+        for row in inventory:
+            if norm_name(row["name"]) == wanted:
+                return row["index"]
+        return None
+
+    def query(self, index: int = 0) -> dict:
+        if os.environ.get("GPUTASKMAN_GUI_NO_NVIDIA") == "1":
+            return {}  # exercise the AMD/Intel fallback path on an NVIDIA box
+        if not self.available:
+            self._misses += 1
+            if self._misses < 30:
+                return {}
+            self.available, self._misses = True, 0
+        try:
+            out = subprocess.run(
+                [self.exe, f"--query-gpu={SMI_QUERY}",
+                 "--format=csv,noheader,nounits", "-i", str(index)],
+                capture_output=True, text=True, timeout=6,
+                creationflags=NO_WINDOW,
+            )
+            if out.returncode != 0 or not out.stdout.strip():
+                raise RuntimeError((out.stderr or out.stdout or "no output").strip()[:200])
+        except Exception as exc:
+            self.available, self.error = False, f"{type(exc).__name__}: {exc}"
+            return {}
+
+        self.error = None
+        row = next(csv.reader([out.stdout.strip().splitlines()[0]]))
+        row += [""] * (14 - len(row))
+        mem_total = _num(row[2])
+        return {
+            "name": row[0].strip(),
+            "driver": row[1].strip(),
+            "mem_total": int(mem_total * MIB) if mem_total else None,
+            "mem_used": (lambda v: int(v * MIB) if v is not None else None)(_num(row[3])),
+            "gpu_util": _num(row[4]),
+            "mem_util": _num(row[5]),
+            "temp": _num(row[6]),
+            "power": _num(row[7]),
+            "power_limit": _num(row[8]),
+            "sm_clock": _num(row[9]),
+            "mem_clock": _num(row[10]),
+            "fan": _num(row[11]),
+            "pcie_gen": _num(row[12]) if len(row) > 12 else None,
+            "pcie_gen_max": _num(row[13]) if len(row) > 13 else None,
+            "pcie_width": _num(row[14]) if len(row) > 14 else None,
+            "sensor_source": "nvidia-smi",
+        }
+
+
+def _smi_number(value):
+    """A number from amd-smi's JSON, which mixes ints, strings and dicts."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        return _num(value)
+    if isinstance(value, dict):
+        for key in ("clk", "value", "current", "average"):
+            if key in value:
+                found = _smi_number(value[key])
+                if found is not None:
+                    return found
+        for inner in value.values():
+            found = _smi_number(inner)
+            if found is not None:
+                return found
+        return None
+    if isinstance(value, (list, tuple)):
+        for inner in value:
+            found = _smi_number(inner)
+            if found is not None:
+                return found
+    return None
+
+
+def parse_amd_smi(payload, index: int = 0) -> dict:
+    """Values from ``amd-smi metric --json``, tolerating ROCm's schema drift.
+
+    Only units we are sure of are mapped (percent, watts, degrees C, MHz). The
+    memory section is ignored on purpose: ADL/DXGI already supply it and its
+    units have moved between ROCm releases.
+    """
+    if isinstance(payload, dict):
+        rows = payload.get("gpu_data") or payload.get("gpus") or payload.get("data") or []
+    elif isinstance(payload, list):
+        rows = payload
+    else:
+        return {}
+    if isinstance(rows, dict):
+        rows = [rows]
+    rows = [row for row in rows if isinstance(row, dict)]
+    if not rows:
+        return {}
+    row = next((item for item in rows if _smi_number(item.get("gpu")) == index), rows[0])
+
+    def section(name: str) -> dict:
+        value = row.get(name)
+        return value if isinstance(value, dict) else {}
+
+    usage, power = section("usage"), section("power")
+    temp, clock, fan = section("temperature"), section("clock"), section("fan")
+    out: dict = {}
+
+    def put(key: str, value) -> None:
+        number = _smi_number(value)
+        if number is not None:
+            out[key] = number
+
+    put("gpu_util", usage.get("gfx_activity", usage.get("gfx")))
+    put("mem_util", usage.get("mem_activity", usage.get("umc_activity")))
+    put("power", power.get("socket_power", power.get("average_socket_power")))
+    put("temp", temp.get("edge"))
+    put("hot_spot", temp.get("hotspot", temp.get("junction")))
+    put("sm_clock", clock.get("gfx_0", clock.get("gfx")))
+    put("fan", fan.get("fan_speed", fan.get("speed")))
+    return out
+
+
+class AmdSmi:
+    """Optional AMD SMI (ROCm) sampler - only where the user installed ROCm.
+
+    AMD has no `nvidia-smi`. On Windows the driver library (ADL) already feeds
+    the helper, and `amd-smi` exists only alongside a ROCm install; when it does
+    it can fill values ADL does not hand us (edge temperature, socket power),
+    so it is a gap-filler, never the primary source. Same idea as gputaskman's
+    optional AMD SMI fallback.
+    """
+
+    INTERVAL = 5.0
+    TIMEOUT = 2.0
+
+    def __init__(self) -> None:
+        self.exe = shutil.which("amd-smi")
+        self.available = bool(self.exe)
+        self.error: str | None = None
+        self._cache: dict = {}
+        self._misses = 0
+
+    def query(self, index: int = 0) -> dict:
+        if not self.available:
+            return {}
+        cached = self._cache.get(index)
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < self.INTERVAL:
+            return cached[1]
+        try:
+            out = subprocess.run([self.exe, "metric", "--json"], capture_output=True,
+                                 text=True, timeout=self.TIMEOUT,
+                                 creationflags=NO_WINDOW)
+            if out.returncode != 0:
+                raise RuntimeError((out.stderr or out.stdout or "no output").strip()[:200])
+            payload = json.loads(out.stdout or "{}")
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            self._misses += 1
+            if self._misses >= 3:      # a broken install must not be retried forever
+                self.available = False
+                log_event(f"amd-smi disabled: {self.error}")
+            return cached[1] if cached is not None else {}
+        self.error = None
+        self._misses = 0
+        values = parse_amd_smi(payload, index)
+        self._cache[index] = (now, values)
+        return values
+
+
+class PcieDmon(QThread):
+    """Streams real PCIe RX/TX throughput (MB/s) from `nvidia-smi dmon -s t`.
+
+    `nvidia-smi --query-gpu` exposes no byte counters, so a single long-lived
+    dmon process is used; it emits one line per second and we keep the newest.
+    """
+
+    def __init__(self, index: int = 0, exe: str | None = None, parent=None) -> None:
+        super().__init__(parent)
+        self.index = index
+        self.exe = exe or find_nvidia_smi()
+        self.latest: dict = {"rx_mbps": None, "tx_mbps": None}
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        if os.environ.get("GPUTASKMAN_GUI_NO_NVIDIA") == "1":
+            return
+        try:
+            proc = subprocess.Popen(
+                [self.exe, "dmon", "-s", "t", "-d", "1", "-i", str(self.index)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, text=True, bufsize=1,
+                creationflags=NO_WINDOW,
+            )
+        except Exception:
+            return
+
+        try:
+            for line in proc.stdout:
+                if self._stop.is_set():
+                    break
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    self.latest["rx_mbps"] = float(parts[1])
+                    self.latest["tx_mbps"] = float(parts[2])
+                except ValueError:
+                    continue
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+
+def helper_exe() -> str | None:
+    """The headless sensor helper: bundled (_MEIPASS) or next to the app."""
+    roots = []
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        roots.append(bundle)
+    roots.append(app_dir())
+    for root in roots:
+        candidate = os.path.join(root, "helper", "sensor-host.exe")
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def map_gpu_payload(gpu: dict) -> dict:
+    """Turn one GPU of the sensor host's JSON into the dashboard sensor dict.
+
+    LHM conventions: SmallData values are megabytes, Throughput values are
+    kilobytes per second, Load/Temperature/Clock/Power are plain units.
+    """
+    values = {}
+    for sensor in gpu.get("sensors") or []:
+        key = (sensor.get("type") or "", sensor.get("name") or "")
+        if key not in values and isinstance(sensor.get("value"), (int, float)):
+            values[key] = float(sensor["value"])
+
+    def number(stype: str, *names: str):
+        for candidate in names:
+            if (stype, candidate) in values:
+                return values[(stype, candidate)]
+        for (kind, _name), value in values.items():
+            if kind == stype:
+                return value
+        return None
+
+    fan_rpm = None
+    for (kind, name), value in values.items():
+        if kind == "Fan" and "GPU" in name:
+            fan_rpm = value
+            break
+
+    mem_used = number("SmallData", "GPU Memory Used")
+    mem_total = number("SmallData", "GPU Memory Total")
+    pcie_rx = number("Throughput", "GPU PCIe Rx")
+    pcie_tx = number("Throughput", "GPU PCIe Tx")
+
+    # Windows' GPU Engine counters expose per-engine D3D loads - the same ones
+    # Task Manager's per-engine graph shows. CUDA kernels land on "Cuda" on
+    # NVIDIA and on "Compute_N" for every vendor (AMD/Intel included), so the
+    # busiest of those is the compute activity worth charting.
+    engines = {name[4:]: value for (kind, name), value in values.items()
+               if kind == "Load" and name.startswith("D3D ")}
+    compute_load = max((value for name, value in engines.items()
+                        if name.startswith("Compute") or name == "Cuda"),
+                       default=None)
+
+    return {
+        "name": gpu.get("name") or "GPU",
+        "prefix": gpu.get("prefix") or "",
+        "driver": "",
+        "gpu_util": number("Load", "GPU Core", "D3D 3D"),
+        "mem_util": number("Load", "GPU Memory Controller", "GPU Memory"),
+        "temp": number("Temperature", "GPU Core", "GPU Hot Spot"),
+        "power": number("Power", "GPU Package", "GPU Power", "GPU Core"),
+        "sm_clock": number("Clock", "GPU Core", "GPU GFX"),
+        "mem_clock": number("Clock", "GPU Memory"),
+        "fan_rpm": fan_rpm,
+        "hot_spot": number("Temperature", "GPU Hot Spot"),
+        "mem_temp": number("Temperature", "GPU Memory Junction"),
+        "video_load": number("Load", "GPU Video Engine"),
+        "bus_load": number("Load", "GPU Bus"),
+        "compute_load": compute_load,
+        "copy_load": engines.get("Copy"),
+        "voltage": number("Voltage", "GPU Core Voltage"),
+        "mem_used": int(mem_used * MIB) if mem_used is not None else None,
+        "mem_total": int(mem_total * MIB) if mem_total is not None else None,
+        "pcie_rx_mbps": (pcie_rx / 1024.0) if pcie_rx is not None else None,
+        "pcie_tx_mbps": (pcie_tx / 1024.0) if pcie_tx is not None else None,
+        "sensor_source": helper_source_name(gpu),
+    }
+
+
+def helper_source_name(gpu: dict) -> str:
+    """Vendor API the helper reads this card through (NVAPI / ADL / IGCL)."""
+    text = f"{gpu.get('prefix') or ''} {gpu.get('name') or ''}".lower()
+    if "nvidia" in text:
+        return "NVAPI"
+    if "amd" in text or "ati" in text or "radeon" in text:
+        return "ADL"
+    if "intel" in text:
+        return "IGCL"
+    return "vendor driver"
+
+
+def map_host_payload(payload: dict) -> list:
+    """Map every GPU the helper reports."""
+    return [map_gpu_payload(gpu) for gpu in (payload.get("gpus") or [])]
+
+
+def match_helper_gpu(adapter: dict, helper_gpus: list, taken: set) -> dict:
+    """Pick the helper GPU that belongs to this DXGI adapter."""
+    wanted = norm_name(adapter.get("name"))
+    vendor = adapter.get("vendor") or ""
+
+    def score(candidate: dict) -> int:
+        name = norm_name(candidate.get("name"))
+        if not name:
+            return 0
+        prefix = candidate.get("prefix") or ""
+        same_vendor = bool(vendor) and vendor in prefix
+        if name == wanted:
+            return 5
+        if name.startswith(wanted) or wanted.startswith(name):
+            return 4
+        if same_vendor and (wanted[:6] in name or name[:6] in wanted):
+            return 3
+        return 2 if same_vendor else 0
+
+    best, best_score = None, 0
+    for candidate in helper_gpus:
+        if id(candidate) in taken:
+            continue
+        value = score(candidate)
+        if value > best_score:
+            best, best_score = candidate, value
+    if best is not None:
+        taken.add(id(best))
+    return best or {}
+
+
+def find_api_key(pid) -> str | None:
+    """llama-server is launched with `--api-key <key>`; LM Studio passes one."""
+    try:
+        import psutil
+        args = psutil.Process(pid).cmdline()
+    except Exception:
+        return None
+    for index, arg in enumerate(args[:-1]):
+        if arg in ("--api-key", "--api_key"):
+            return args[index + 1]
+    return None
+
+
+class LlmProbe(QThread):
+    """Polls llama.cpp's /slots for metrics the server does not publish as gauges.
+
+    LM Studio's llama-server requires the `--api-key` token it was started with
+    (everything except /health answers 401 without it) and returns 501 for
+    /metrics, so /slots is the only source of live per-slot state: prompt tokens,
+    generated tokens, prefix-cache hits and busy slots. Token rates are derived
+    from the deltas between two samples.
+    """
+
+    def __init__(self, url: str, api_key: str | None = None,
+                 interval: float = 0.8, parent=None) -> None:
+        super().__init__(parent)
+        self.base = url.rstrip("/")
+        self.api_key = api_key
+        self.interval = max(0.1, float(interval))
+        self.latest: dict = {}
+        self._stop = threading.Event()
+        self._previous = None  # (monotonic, decoded_total, processed_total)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    @property
+    def source(self):
+        return self.latest.get("source")
+
+    def _fetch(self) -> list:
+        request = urllib.request.Request(self.base + "/slots")
+        if self.api_key:
+            request.add_header("Authorization", "Bearer " + self.api_key)
+        with urllib.request.urlopen(request, timeout=1.5) as response:
+            return json.loads(response.read().decode("utf-8", "replace"))
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                slots = self._fetch()
+                if not isinstance(slots, list):
+                    raise ValueError("unexpected /slots payload")
+                now = time.monotonic()
+                busy = [slot for slot in slots if slot.get("is_processing")]
+                decoded = sum(int((slot.get("next_token") or [{}])[0].get("n_decoded") or 0)
+                              for slot in busy)
+                processed = sum(int(slot.get("n_prompt_tokens_processed") or 0)
+                                for slot in busy)
+
+                gen_rate = prompt_rate = None
+                if self._previous is not None:
+                    prev_t, prev_decoded, prev_processed = self._previous
+                    span = max(1e-3, now - prev_t)
+                    if decoded >= prev_decoded:
+                        gen_rate = (decoded - prev_decoded) / span
+                    if processed >= prev_processed:
+                        prompt_rate = (processed - prev_processed) / span
+                self._previous = (now, decoded, processed)
+
+                tokens = [int(slot.get("n_prompt_tokens") or 0)
+                          + int((slot.get("next_token") or [{}])[0].get("n_decoded") or 0)
+                          for slot in slots]
+                # n_ctx is the whole (often unified) pool on every slot - see
+                # kv_usage_percent(); summing it would divide by the slot count.
+                usage = kv_usage_percent(slots)
+
+                cached_hits = sum(int(slot.get("n_prompt_tokens_cache") or 0)
+                                  for slot in slots)
+                prompt_total = sum(int(slot.get("n_prompt_tokens") or 0) for slot in slots)
+
+                self.latest = {
+                    "source": "/slots",
+                    "error": None,
+                    "slots_total": len(slots),
+                    "slots_busy": len(busy),
+                    "requests_running": len(busy),
+                    "tokens_cached": sum(tokens),
+                    "kv_usage_pct": usage,
+                    "gen_tok_s": gen_rate if gen_rate and gen_rate > 0.05 else None,
+                    "prompt_tok_s": prompt_rate if prompt_rate and prompt_rate > 0.05 else None,
+                    "prefix_cache_pct": (cached_hits / prompt_total * 100.0) if prompt_total else None,
+                }
+            except urllib.error.HTTPError as exc:
+                self.latest = {"source": "/slots",
+                               "error": f"HTTP {exc.code} from {self.base}/slots"}
+                if exc.code in (401, 403):
+                    self._stop.set()
+            except Exception as exc:
+                self.latest = {"source": "/slots",
+                               "error": f"{type(exc).__name__}: {exc}"}
+
+            self._stop.wait(max(0.1, self.interval - (time.monotonic() - started)))
+
+
+class SensorHost(QThread):
+    """Runs helper/sensor-host.exe and consumes its JSON lines.
+
+    The helper reads GPU sensors through LibreHardwareMonitorLib (NVAPI/ADL/IGCL
+    - user mode, no kernel driver, no admin), prints one JSON line per sample
+    and is owned by us: it starts when the vendor tool is missing and dies with
+    the app. No window, no tray icon, no elevation.
+    """
+
+    def __init__(self, interval: float = 1.0, parent=None) -> None:
+        super().__init__(parent)
+        self.interval = max(0.1, float(interval))
+        self.latest: dict = {}
+        self.gpus: list = []
+        self.adapters_payload: list = []
+        self.proc_rows: dict = {}
+        self.adapter_memory: dict = {}
+        self.error: str | None = None
+        self._stop = threading.Event()
+        self._proc = None
+
+    def stop(self) -> None:
+        self._stop.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(1000)
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _pick(gpus: list) -> dict:
+        """Best single GPU for legacy callers (discrete before integrated)."""
+        def rank(gpu: dict) -> int:
+            prefix = gpu.get("prefix") or ""
+            if prefix.startswith("/gpu-amd"):
+                return 0
+            if prefix.startswith("/gpu-nvidia"):
+                return 1
+            return 2
+        return dict(sorted(gpus, key=rank)[0]) if gpus else {}
+
+    def _spawn(self):
+        exe = helper_exe()
+        if not exe:
+            raise RuntimeError("sensor helper is missing (helper/sensor-host.exe)")
+        return subprocess.Popen(
+            [exe, str(int(self.interval * 1000))],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, text=True, bufsize=1,
+            creationflags=NO_WINDOW,
+        )
+
+    def run(self) -> None:
+        restarts = 0
+        while not self._stop.is_set():
+            try:
+                self._proc = self._spawn()
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {exc}"
+                return
+
+            try:
+                for line in self._proc.stdout:
+                    if self._stop.is_set():
+                        break
+                    line = line.strip()
+                    if not line.startswith("DATA "):
+                        continue
+                    try:
+                        payload = json.loads(line[5:])
+                    except Exception:
+                        continue
+                    if payload.get("error"):
+                        self.error = str(payload["error"])
+                        continue
+                    parsed = map_host_payload(payload)
+                    if parsed:
+                        self.gpus = parsed
+                        self.latest = self._pick(parsed)
+                        self.error = None
+                    if payload.get("adapters"):
+                        self.adapters_payload = payload["adapters"]
+                    if payload.get("processes") is not None:
+                        self.proc_rows = payload["processes"]
+                    if payload.get("adapter_memory") is not None:
+                        self.adapter_memory = payload["adapter_memory"]
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {exc}"
+
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+
+            if self._stop.is_set() or restarts >= 2:
+                self.error = self.error or "sensor helper exited"
+                return
+            restarts += 1
+            self.error = "sensor helper exited — retrying"
+            self._stop.wait(8.0)
+
+
+class IntelIgpu:
+    """Reads Intel integrated GPU metrics from xe/i915 sysfs (Linux only)."""
+
+    def __init__(self) -> None:
+        self.available = not IS_WINDOWS
+        self._misses = 0
+
+    def query(self, index: int = 0) -> dict:
+        if not self.available:
+            return {}
+        try:
+            import glob
+            tile_dirs = glob.glob("/sys/devices/pci*/*/device/tile*/gt*")
+            if not tile_dirs:
+                return {}
+
+            best_gt = None
+            max_clock = 0
+            for d in sorted(tile_dirs, reverse=True):
+                gt_path = os.path.join(d, "gt")
+                if not os.path.isdir(gt_path):
+                    continue
+                clock_file = os.path.join(gt_path, "clk")
+                idle_file = os.path.join(gt_path, "gtidle", "idle_residency_ms")
+                if os.path.exists(clock_file) and os.path.exists(idle_file):
+                    with open(clock_file) as f:
+                        clk_mhz = int(f.read().strip())
+                    best_gt = gt_path
+                    max_clock = clk_mhz
+                    break
+
+            if not best_gt:
+                return {}
+
+            idle_file = os.path.join(best_gt, "gtidle", "idle_residency_ms")
+            with open(idle_file) as f:
+                idle_ms = int(f.read().strip())
+
+            time.sleep(0.05)
+            with open(idle_file) as f:
+                idle_ms_2 = int(f.read().strip())
+            dt_wall = 0.05
+            util_pct = max(0.0, min(100.0, (1.0 - (idle_ms_2 - idle_ms) / dt_wall) * 100))
+
+            vram_used: int | None = None
+            try:
+                import psutil
+                pids = [p.pid for p in psutil.process_iter() if "vllm" in p.name().lower()]
+                for pid in pids[:1]:
+                    fdinfo_path = f"/proc/{pid}/fdinfo"
+                    vram_total = None
+                    with open(f"{fdinfo_path}/mem") as mf:
+                        for line in mf:
+                            if "DRM" in line and "resident-vram0" in line:
+                                match = re.search(r'resident-vram0:\s*(\d+)', line)
+                                if match:
+                                    vram_total = int(match.group(1))
+                    if vram_total is not None:
+                        break
+            except Exception:
+                pass
+
+            return {
+                "name": f"Intel Iris Xe (GT{best_gt.split('/')[-2]})" if best_gt else "Intel iGPU",
+                "driver": "xe/i915 kernel driver",
+                "mem_total": None,
+                "mem_used": vram_used,
+                "gpu_util": util_pct,
+                "temp": None,
+                "power": None,
+                "sm_clock": max_clock,
+                "mem_clock": None,
+                "fan": None,
+                "sensor_source": "Intel sysfs",
+            }
+
+        except Exception:
+            self.available = False
+            return {}
+
+
+def _num(text) -> float | None:
+    text = (text or "").strip()
+    if not text or text.upper().startswith("N/A") or text == "[Not Supported]":
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+class SystemSampler:
+    """CPU / RAM / swap via psutil."""
+
+    def __init__(self) -> None:
+        self.psutil = None
+        try:
+            import psutil
+            psutil.cpu_percent(interval=None)  # prime the rate
+            self.psutil = psutil
+        except Exception:
+            self.psutil = None
+
+    def sample(self) -> dict:
+        if self.psutil is None:
+            return {}
+        try:
+            vm = self.psutil.virtual_memory()
+            sw = self.psutil.swap_memory()
+            return {
+                "cpu": self.psutil.cpu_percent(interval=None),
+                "ram_used": vm.total - vm.available,
+                "ram_total": vm.total,
+                "swap_used": sw.used,
+                "swap_total": sw.total,
+            }
+        except Exception:
+            return {}
+
+
+# ---------------------------------------------------------------------------
+# Sampling thread
+# ---------------------------------------------------------------------------
+
+class MonitorWorker(QThread):
+    """Samples *every* adapter off the UI thread and emits one payload per tick.
+
+    Fast values (helper sensors) follow the requested interval; the expensive
+    bits keep their own cadence: nvidia-smi subprocesses ~2/s, the helper's
+    process counters 2/s, so even a 0.1 s interval stays cheap.
+    """
+
+    data_ready = pyqtSignal(object)
+    status = pyqtSignal(str)
+
+    SNAP_INTERVAL = 0.5
+    SMI_INTERVAL = 0.4
+    INVENTORY_INTERVAL = 3.0
+
+    def __init__(self, adapters=None, interval: float = 0.5, parent=None) -> None:
+        super().__init__(parent)
+        self.adapters = [dict(adapter) for adapter in (adapters or [])]
+        self.interval = max(0.1, float(interval))
+        self._stop = threading.Event()
+        self._paused = False
+        self.helper = None
+        self._proc_cache: dict = {}
+        self._row_errors: set = set()
+        self._driver_cache: dict = {}
+        self._tooling_logged = False
+        self._smi_cache = {}
+        self._inventory = []
+        self._inventory_ts = 0.0
+
+    # -- lifecycle ---------------------------------------------------------
+    def stop(self) -> None:
+        if self._stop is not None:
+            self._stop.set()
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = paused
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def set_interval(self, value: float) -> None:
+        self.interval = max(0.1, float(value))
+
+    def stop_helper(self) -> None:
+        """Stop the sensor helper directly; collector teardown can be slow."""
+        helper = getattr(self, "helper", None)
+        if helper is not None:
+            helper.stop()
+            helper.wait(3000)
+            self.helper = None
+
+    # -- sampling helpers --------------------------------------------------
+    def _smi_sensors(self, smi, adapter: dict, now: float) -> dict:
+        index = adapter.get("smi_index")
+        if index is None:
+            return {}
+        cached = self._smi_cache.get(index)
+        if cached is not None and now - cached[0] < self.SMI_INTERVAL:
+            return cached[1]
+        values = smi.query(index)
+        if values:
+            self._smi_cache[index] = (now, values)
+            return values
+        # nvidia-smi can be rate-limited or time out; reuse the last good
+        # sample instead of blanking driver/source labels for a single tick
+        return cached[1] if cached is not None else {}
+
+    @staticmethod
+    def _amd_sensors(amd, adapter: dict) -> dict:
+        """amd-smi is optional and AMD-only; LHM/ADL wins wherever both answer."""
+        if adapter.get("vendor") != "amd":
+            return {}
+        return amd.query(int(adapter.get("index") or 0))
+
+    @staticmethod
+    def _merge_sensors(smi_values: dict, helper_gpu: dict,
+                       tool: str = "nvidia-smi") -> dict:
+        """The vendor CLI for driver/limits/link, the helper for live sensors."""
+        if not helper_gpu:
+            return dict(smi_values or {})
+        sensors = dict(smi_values or {})
+        for key, value in helper_gpu.items():
+            if value is None or (isinstance(value, str) and not value):
+                continue
+            sensors[key] = value
+        if smi_values:
+            vendor = helper_gpu.get("sensor_source") or "vendor sensors"
+            sensors["sensor_source"] = f"{tool} + {vendor}"
+        return sensors
+
+    @staticmethod
+    def _llm_target(cards: list):
+        """Busiest LLM server across all adapters - LLM metrics are server-wide."""
+        target, best = None, -1
+        for card in cards:
+            for proc in (card.get("snap") or {}).get("processes") or []:
+                url = ((proc.get("llm") or {}).get("server") or {}).get("url")
+                if not url:
+                    continue
+                weight = proc.get("vram_bytes") or 0
+                if weight > best:
+                    target, best = (url, proc.get("pid")), weight
+        return target
+
+    # -- snapshots from the helper ----------------------------------------
+    def _adopt_adapters(self) -> None:
+        """Take the adapter list (and LUIDs) from the helper's DXGI enumeration."""
+        payload = getattr(self.helper, "adapters_payload", []) if self.helper else []
+        if not payload:
+            return
+        fresh = []
+        for position, entry in enumerate(payload):
+            fresh.append({
+                "index": position,
+                "name": entry.get("name") or "GPU",
+                "vendor": adapter_vendor(int(entry.get("vendor_id") or 0)),
+                "luid": (entry.get("luid") or "").lower(),
+                "vram": entry.get("vram"),
+                "pci": None,
+            })
+        fresh.sort(key=lambda item: (item["vendor"] == "intel", -(item.get("vram") or 0)))
+        for position, adapter in enumerate(fresh):
+            adapter["index"] = position
+        if [a.get("luid") for a in fresh] != [a.get("luid") for a in self.adapters]:
+            self.adapters = fresh
+
+    POLLER_NAMES = {"nvidia-smi.exe", "sensor-host.exe", "gpu-observe.exe",
+                    "gputaskman.exe", "conhost.exe"}
+
+    def _process_row(self, pid: int, dedicated: int, shared: int, gpu_pct: float) -> dict:
+        info = self._proc_cache.get(pid)
+        now = time.monotonic()
+        if info is None or now - info[0] > 5.0:
+            try:
+                name = psutil.Process(pid).name()
+            except Exception:
+                name = ""
+            llm = llm_process_info(pid) if name else {}
+            info = (now, name, process_kind(pid, name), llm)
+            self._proc_cache[pid] = info
+        _stamp, name, kind, llm = info
+        if not name or name.lower() in self.POLLER_NAMES:
+            return {}
+        row = {"pid": pid, "name": name, "kind": kind,
+               "vram_bytes": max(0, int(dedicated)), "shared_bytes": max(0, int(shared)),
+               "gpu_pct": float(gpu_pct or 0.0)}
+        if llm:
+            row["kind"] = "llm"
+            row["llm"] = self._describe_llm(llm, row["vram_bytes"], row["shared_bytes"])
+        return row
+
+    @staticmethod
+    def _describe_llm(llm: dict, vram: int, shared: int = 0) -> dict:
+        """Attach placement-aware segments (see `llm_segments`)."""
+        out = dict(llm)
+        out["segments"] = llm_segments(out, vram, shared)
+        return out
+
+    def _snap_for(self, adapter: dict, rows: list, sensors: dict, driver,
+                  used) -> dict:
+        if not driver:
+            # AMD/Intel have no nvidia-smi: read the installed driver from the
+            # display class registry instead of showing "Driver --".
+            name = adapter.get("name") or ""
+            if name not in self._driver_cache:
+                self._driver_cache[name] = windows_driver_version(name)
+            driver = self._driver_cache[name]
+        processes = []
+        for row in rows:
+            if (row.get("pid") or 0) <= 0:
+                continue
+            try:
+                entry = self._process_row(row.get("pid") or 0,
+                                          row.get("dedicated") or 0,
+                                          row.get("shared") or 0,
+                                          row.get("gpu_pct") or 0.0)
+            except Exception as exc:
+                # one unreadable process (a model server mid-load, a vanished
+                # pid) must never stop the whole sampler
+                self._row_error(f"{type(exc).__name__}: {exc}")
+                continue
+            if not entry:
+                continue
+            # a row with no memory and no engine time is noise (or our own probe)
+            if not (entry["vram_bytes"] or entry["shared_bytes"] or entry["gpu_pct"]):
+                continue
+            processes.append(entry)
+        processes.sort(key=lambda item: item["vram_bytes"], reverse=True)
+        return {
+            "gpu": adapter.get("name"),
+            "backend": "wddm",
+            "driver": driver or "",
+            "adapter": {"name": adapter.get("name"), "pci": adapter.get("pci")},
+            "vram_used": used if used else sum(p["vram_bytes"] for p in processes),
+            "vram_total": sensors.get("mem_total") or adapter.get("vram"),
+            "processes": processes,
+            "attributed": sum(p["vram_bytes"] for p in processes),
+            "memory_note": None,
+        }
+
+    def _ensure_dmon(self, dmons: dict, adapter: dict, inventory: list) -> None:
+        if "smi_index" not in adapter:
+            adapter["smi_index"] = NvidiaSmi.index_for(adapter, inventory)
+        index = adapter.get("smi_index")
+        if index is None or adapter["index"] in dmons:
+            return
+        dmon = PcieDmon(index)
+        dmon.start()
+        dmons[adapter["index"]] = dmon
+
+    def _log_vendor_tools(self) -> None:
+        """Once per session on AMD/Intel: note which vendor CLIs exist.
+
+        AMD's Windows story is murky (HIP SDK ships `hipInfo`, not `rocm-smi`;
+        `amd-smi` is Linux-first), so a tester's log should tell us what was
+        actually installed rather than us guessing from the web.
+        """
+        if self._tooling_logged or not self.adapters:
+            return                       # wait for the helper's adapter list
+        self._tooling_logged = True
+        if not any(adapter.get("vendor") in ("amd", "intel") for adapter in self.adapters):
+            return
+        names = ("amd-smi", "rocm-smi", "hipInfo", "xpu-smi", "intel_gpu_top")
+        found = ", ".join(f"{name}={'yes' if shutil.which(name) else 'no'}"
+                          for name in names)
+        log_event(f"vendor tools: {found}")
+
+    def _row_error(self, text: str) -> None:
+        """Log a per-process read failure once (the table retries twice a second)."""
+        if text in self._row_errors:
+            return
+        self._row_errors.add(text)
+        log_event(f"skipping a process row: {text}")
+
+    # -- main loop ---------------------------------------------------------
+    def run(self) -> None:
+        smi = NvidiaSmi()
+        amd = AmdSmi()
+        host = SystemSampler()
+        probe = None
+        dmons = {}
+
+        try:
+            self.status.emit("Live")
+            while not self._stop.is_set():
+                if self._paused:
+                    self._stop.wait(0.1)
+                    continue
+
+                started = time.perf_counter()
+                now = time.monotonic()
+
+                # the helper is the collector now: sensors, adapters, processes
+                if (self.helper is None and not self._stop.is_set()
+                        and helper_exe() is not None):
+                    self.helper = SensorHost(self.interval)
+                    self.helper.start()
+                    self.status.emit("Starting the sensor helper…")
+
+                self._adopt_adapters()
+                self._log_vendor_tools()
+                if now - self._inventory_ts >= self.INVENTORY_INTERVAL or not self._inventory:
+                    fresh = smi.inventory()
+                    if fresh:            # keep the last good list on a failed call
+                        self._inventory = fresh
+                    self._inventory_ts = now
+                    # re-map here, before this tick samples: popping the index
+                    # for one tick used to flash the driver/source labels
+                    for adapter in self.adapters:
+                        adapter["smi_index"] = NvidiaSmi.index_for(
+                            adapter, self._inventory)
+
+                helper_gpus = list(self.helper.gpus) if self.helper is not None else []
+                proc_rows = getattr(self.helper, "proc_rows", {}) if self.helper else {}
+                adapter_memory = getattr(self.helper, "adapter_memory", {}) if self.helper else {}
+                taken = set()
+
+                cards = []
+                for adapter in self.adapters or [{"index": 0, "name": "GPU", "vendor": "",
+                                                  "luid": "", "vram": 0, "pci": None}]:
+                    helper_gpu = match_helper_gpu(adapter, helper_gpus, taken)
+                    smi_values = self._smi_sensors(smi, adapter, now)
+                    tool = "nvidia-smi"
+                    if not smi_values:
+                        smi_values = self._amd_sensors(amd, adapter)
+                        tool = "amd-smi"
+                    self._ensure_dmon(dmons, adapter, self._inventory)
+                    dmon = dmons.get(adapter["index"])
+                    sensors = self._merge_sensors(smi_values, helper_gpu, tool)
+                    luid = (adapter.get("luid") or "").lower()
+                    snap = self._snap_for(adapter, proc_rows.get(luid, []) if luid else [],
+                                          sensors, smi_values.get("driver"),
+                                          adapter_memory.get(luid))
+                    cards.append({
+                        "index": adapter["index"],
+                        "name": (helper_gpu.get("name") or smi_values.get("name")
+                                 or adapter.get("name") or "GPU"),
+                        "vendor": adapter.get("vendor") or "",
+                        "pci": adapter.get("pci"),
+                        "sensors": sensors,
+                        "pcie": dict(dmon.latest) if dmon is not None else {},
+                        "snap": snap,
+                        "error": None,
+                    })
+
+                target = self._llm_target(cards)
+                if target is None:
+                    if probe is not None:
+                        probe.stop()
+                        probe.wait(1200)
+                        probe = None
+                else:
+                    url, pid = target
+                    if probe is None or probe.base != url.rstrip("/") or not probe.isRunning():
+                        if probe is not None:
+                            probe.stop()
+                            probe.wait(1200)
+                        probe = LlmProbe(url, find_api_key(pid))
+                        probe.start()
+
+                self.data_ready.emit({
+                    "when": time.time(),
+                    "interval": self.interval,
+                    "adapters": cards,
+                    "system": host.sample(),
+                    "llm_live": dict(probe.latest) if probe is not None else {},
+                    "error": None,
+                })
+                elapsed = time.perf_counter() - started
+                self._stop.wait(max(0.02, self.interval - elapsed))
+        except Exception as exc:
+            self.status.emit(f"Sampler stopped: {type(exc).__name__}: {exc}")
+            log_event("sampler stopped:\n" + traceback.format_exc())
+            try:
+                traceback.print_exc()      # no console in the packaged build
+            except Exception:
+                pass
+        finally:
+            for dmon in dmons.values():
+                dmon.stop()
+                dmon.wait(1500)
+            if probe is not None:
+                probe.stop()
+                probe.wait(1500)
+            self.status.emit("Stopped")
+
+
+class SensorCard(QFrame):
+    """Compact readout: small caption, one big value, a muted sub-line."""
+
+    def __init__(self, caption: str, accent: str = "#e6edf3", parent=None) -> None:
+        super().__init__(parent)
+        self._accent = accent
+        self.setObjectName("SensorCard")
+        self.setMinimumHeight(74)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(1)
+
+        self.caption = QLabel(caption.upper())
+        self.caption.setObjectName("CardCaption")
+        self.value = QLabel("--")
+        self.value.setObjectName("CardValue")
+        self.value.setStyleSheet(f"color: {accent};")
+        self.sub = QLabel("")
+        self.sub.setObjectName("CardSub")
+
+        lay.addWidget(self.caption)
+        lay.addWidget(self.value)
+        lay.addWidget(self.sub)
+
+    def set(self, value: str, sub: str = "") -> None:
+        if self.value.text() != value:
+            self.value.setText(value)
+        if self.sub.text() != sub:
+            self.sub.setText(sub)
+
+    def set_accent(self, colour: str) -> None:
+        """Recolour the big value (brand tint); no-op when unchanged."""
+        if colour == self._accent:
+            return
+        self._accent = colour
+        self.value.setStyleSheet(f"color: {colour};")
+
+
+def grid_columns(count: int, width: int, height: int, *, min_height: int = 104,
+                 min_width: int = 250, max_columns: int = 4, spacing: int = 8,
+                 target_aspect: float = 2.0) -> int:
+    """How many chart columns fit in ``width`` x ``height`` without scrolling.
+
+    Two constraints, in order:
+
+    1. *Hard*: a grid row may never be shorter than ``min_height`` - Qt happily
+       paints a child outside its cell, so an over-tall layout overlaps charts.
+       That fixes the minimum column count.
+    2. *Soft*: among the column counts that fit, prefer the one whose cells are
+       closest to ``target_aspect`` (charts read best wide), and don't go below
+       ``min_width`` per chart unless the height budget demands it.
+    """
+    if count <= 1:
+        return 1
+    width = max(width, min_width)
+    height = max(height, min_height + spacing)
+
+    def rows_for(columns: int) -> int:
+        return -(-count // columns)
+
+    def fits(columns: int) -> bool:
+        rows = rows_for(columns)
+        return (height - (rows - 1) * spacing) / rows >= min_height
+
+    needed = 1
+    while not fits(needed):
+        needed += 1
+
+    widest = max(1, width // min_width)
+    limit = max(needed, min(max_columns, widest, count))
+    best, best_score = limit, None
+    for columns in range(needed, limit + 1):
+        rows = rows_for(columns)
+        cell_w = (width - (columns - 1) * spacing) / columns
+        cell_h = (height - (rows - 1) * spacing) / rows
+        score = abs(cell_w / cell_h - target_aspect)
+        if best_score is None or score < best_score:
+            best, best_score = columns, score
+    return best
+
+
+class AdaptiveGrid(QWidget):
+    """Grid of charts that re-flows so nothing falls below the fold.
+
+    Different cards broadcast a different number of values (a laptop iGPU may
+    post three charts, a discrete card a dozen), so a fixed 2-column grid either
+    wastes half the window or forces scrolling. The column count is derived from
+    the height we actually have: short windows get more, narrower columns, tall
+    windows get fewer, taller charts. Hidden charts are skipped entirely.
+    """
+
+    MIN_HEIGHT = 104     # smallest height a chart stays readable at
+    MIN_WIDTH = 250      # preferred minimum width per chart
+    MAX_COLUMNS = 4
+    SPACING = 8
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(self.SPACING)
+        self._items: list[QWidget] = []
+        self._flow = (0, 0)
+
+    def set_items(self, items: list[QWidget]) -> None:
+        self._items = [item for item in items if item is not None]
+        for item in self._items:
+            item.setParent(self)
+        self._flow = (0, 0)
+        self.refresh()
+
+    def visible_items(self) -> list:
+        """Charts currently being shown (hidden ones are skipped by the layout)."""
+        return [item for item in self._items if not item.isHidden()]
+
+    def refresh(self) -> None:
+        """Re-flow the visible charts (call after showing/hiding one)."""
+        visible = self.visible_items()
+        columns = self._columns_for(len(visible))
+        flow = (columns, len(visible))
+        if flow == self._flow:
+            return
+        self._flow = flow
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for index, item in enumerate(visible):
+            self._grid.addWidget(item, index // columns, index % columns)
+        rows = -(-len(visible) // columns) if visible else 0
+        for column in range(self.MAX_COLUMNS):
+            self._grid.setColumnStretch(column, 1 if column < columns else 0)
+        for row in range(max(rows, self._grid.rowCount())):
+            self._grid.setRowStretch(row, 1 if row < rows else 0)
+
+    def _columns_for(self, count: int) -> int:
+        return grid_columns(count, self.width(), self.height(),
+                            min_height=self.MIN_HEIGHT,
+                            min_width=self.MIN_WIDTH,
+                            max_columns=self.MAX_COLUMNS,
+                            spacing=self.SPACING)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.refresh()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        # keep the surrounding scroll area from reserving room for the tallest
+        # possible single-column arrangement - we always fit ourselves
+        return QSize(self.MIN_WIDTH, self.MIN_HEIGHT)
+
+
+class HistoryChart(QWidget):
+    """Hand-painted rolling line/area chart - flat style, no extra deps.
+
+    Holds one or more series: a single series shows its current value in the
+    header, several series share a colour-coded legend there instead.
+    """
+
+    WINDOW_SAMPLES = 180
+
+    def __init__(self, title: str, color: str, suffix: str = "%",
+                 fixed_max: float | None = None, decimals: int = 0,
+                 parent=None, first_series: str | None = None,
+                 min_top: float | None = None) -> None:
+        super().__init__(parent)
+        self.title = title
+        self.suffix = suffix
+        self.fixed_max = fixed_max
+        self.min_top = min_top
+        self.decimals = decimals
+        self.interval = 1.0
+        self._hover = None
+        self.warning = ""          # drawn inside the plot, red, when set
+        self.series: dict = {}
+        self.colors: dict = {}
+        self.add_series(first_series or title, color)
+        self.setMinimumHeight(AdaptiveGrid.MIN_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setToolTip("Hover to read the value at any point in the last few minutes")
+
+    # -- series ------------------------------------------------------------
+    def add_series(self, name: str, color: str) -> None:
+        self.series[name] = collections.deque(maxlen=self.WINDOW_SAMPLES)
+        self.colors[name] = QColor(color)
+
+    @property
+    def values(self):
+        """First series — kept for existing call sites."""
+        return next(iter(self.series.values()))
+
+    @property
+    def count(self) -> int:
+        return len(next(iter(self.series.values())))
+
+    @property
+    def live_series(self) -> list:
+        return [name for name, data in self.series.items()
+                if any(value == value for value in data)]
+
+    def _last_valid(self, name: str):
+        for value in reversed(self.series[name]):
+            if value == value:
+                return value
+        return None
+
+    def _top(self, live) -> float:
+        if self.fixed_max:
+            return float(self.fixed_max)
+        peak = 0.0
+        for name in live:
+            numbers = [value for value in self.series[name] if value == value]
+            if numbers:
+                peak = max(peak, max(numbers))
+        if self.min_top and peak <= self.min_top:
+            return float(self.min_top)   # a percentage axis stays 0-100 if it fits
+        top = max(peak * 1.2, self.min_top or 1.0)
+        magnitude = 10 ** (len(str(int(top))) - 1)
+        return float(int(top / magnitude + 0.999) * magnitude)
+
+    def push(self, value) -> None:
+        self.push_values({next(iter(self.series)): value})
+
+    def push_values(self, mapping: dict) -> None:
+        """Append one sample per series; a missing value leaves a gap (NaN)."""
+        touched = False
+        for name, data in self.series.items():
+            value = mapping.get(name)
+            if value is None:
+                data.append(float("nan"))
+            else:
+                data.append(float(value))
+                touched = True
+        if touched:
+            self.update()
+
+    def set_warning(self, text: str) -> None:
+        """A red chip inside the plot, used for the VRAM spill alarm.
+
+        Solid while the condition lasts; an empty string clears it.
+        """
+        if text != self.warning:
+            self.warning = text
+            self.update()
+
+    def set_series(self, spec) -> None:
+        """Re-shape the chart: [(name, colour), ...]; matching deques survive."""
+        keep = {}
+        for name, color in spec:
+            keep[name] = self.series.get(name, collections.deque(maxlen=self.WINDOW_SAMPLES))
+            self.colors[name] = QColor(color)
+        self.series = keep
+        self._hover = None
+        self.update()
+
+    def clear(self) -> None:
+        for data in self.series.values():
+            data.clear()
+        self._hover = None
+        self.update()
+
+    # -- hover -------------------------------------------------------------
+    def _metrics(self, size: int, bold: bool = False):
+        """Cached QFontMetrics - the header is measured on every paint."""
+        cache = getattr(self, "_fm_cache", None)
+        if cache is None:
+            cache = self._fm_cache = {}
+        key = (size, bold)
+        if key not in cache:
+            font = QFont("Segoe UI", size)
+            if bold:
+                font.setWeight(QFont.Weight.Bold)
+            cache[key] = QFontMetrics(font)
+        return cache[key]
+
+    def _legend_text(self, name: str) -> str:
+        last = self._last_valid(name)
+        return f"{name} {'--' if last is None else self._format(last)}"
+
+    def _legend_value(self, name: str) -> str:
+        last = self._last_valid(name)
+        return "--" if last is None else self._format(last)
+
+    def _header_plan(self) -> tuple[bool, list]:
+        """Work out how the value legend fits: one line, two lines, or values only.
+
+        The adaptive grid can put four charts side by side, and a card that
+        reports hot spot / memory junction / three engine loads leaves four
+        coloured values per chart. Narrow charts therefore have to give up the
+        series names before anything is painted over the title.
+        """
+        live = self.live_series
+        if len(live) < 2:
+            return False, []
+        metrics = self._metrics(8)
+        room = self.width() - 24
+        title = self._metrics(9).horizontalAdvance(self.title)
+        for labels in ([self._legend_text(name) for name in live],
+                       [self._legend_value(name) for name in live]):
+            width = sum(metrics.horizontalAdvance(label) + 14 for label in labels)
+            if width + title + 16 <= room:
+                return False, labels
+            if width <= room:
+                return True, labels
+        return True, [self._legend_value(name) for name in live]
+
+    def _header_two_lines(self) -> bool:
+        return self._header_plan()[0]
+
+    def _plot_rect(self):
+        outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        header = 32 + (14 if self._header_two_lines() else 0)
+        plot = QRectF(outer.left() + 40, outer.top() + header,
+                      outer.width() - 52, outer.height() - header - 14)
+        if plot.width() < 10 or plot.height() < 10:
+            return None
+        return plot
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        plot = self._plot_rect()
+        count = self.count
+        if plot is None or count < 2:
+            return
+        step = plot.width() / (count - 1)
+        index = int(round((event.position().x() - plot.left()) / step))
+        index = max(0, min(count - 1, index))
+        if index != self._hover:
+            self._hover = index
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+
+    # -- painting ----------------------------------------------------------
+    def _format(self, value) -> str:
+        return f"{value:.{self.decimals}f}{self.suffix}"
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor("#2a2d35"), 1))
+        p.setBrush(QColor("#16171b"))
+        p.drawRoundedRect(outer, 9, 9)
+
+        live = self.live_series
+        used = self._paint_header(p, outer, live)
+
+        # title last, clipped to whatever the value/legend left on line one
+        p.setPen(QColor("#98a2b3"))
+        p.setFont(QFont("Segoe UI", 9))
+        room = outer.width() - 24 - used - 6
+        if room > 20:
+            text = p.fontMetrics().elidedText(self.title, Qt.TextElideMode.ElideRight,
+                                              int(room))
+            p.drawText(QRectF(outer.left() + 12, outer.top() + 7, room, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+
+        plot = self._plot_rect()
+        if plot is None:
+            return
+
+        top = self._top(live)
+
+        if self.warning:
+            p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            width = p.fontMetrics().horizontalAdvance(self.warning) + 14
+            chip = QRectF(plot.right() - width, plot.top() + 3, width, 17)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(120, 22, 30, 235))
+            p.drawRoundedRect(chip, 4, 4)
+            p.setPen(QColor("#ffd7dc"))
+            p.drawText(chip, Qt.AlignmentFlag.AlignCenter, self.warning)
+
+        p.setFont(QFont("Segoe UI", 8))
+        for frac in (0.0, 0.5, 1.0):
+            y = plot.bottom() - frac * plot.height()
+            p.setPen(QPen(QColor("#23262d"), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            p.setPen(QColor("#6b7280"))
+            label = (f"{top * frac:.{self.decimals}f}" if self.decimals
+                     else (f"{top * frac:.0f}" if top >= 10 else f"{top * frac:.1f}"))
+            p.drawText(QRectF(outer.left() + 2, y - 7, 34, 14),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+
+        count = self.count
+        if not live or count < 2:
+            p.setPen(QColor("#5b6270"))
+            p.setFont(QFont("Segoe UI", 9))
+            p.drawText(plot, Qt.AlignmentFlag.AlignCenter, "waiting for samples…")
+            return
+
+        step = plot.width() / max(1, count - 1)
+        for name in live:
+            color = self.colors[name]
+            points = []
+            for index, value in enumerate(self.series[name]):
+                if value != value:
+                    points.append(None)
+                else:
+                    points.append((plot.left() + index * step,
+                                   plot.bottom() - min(1.0, value / top) * plot.height()))
+            runs = self._runs(points)
+            if len(live) == 1 and runs:
+                self._paint_area(p, max(runs, key=len), plot, color)
+            for run in runs:
+                if len(run) < 2:
+                    continue
+                path = QPainterPath()
+                path.moveTo(*run[0])
+                for point in run[1:]:
+                    path.lineTo(*point)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.drawPath(path)
+            newest = next((point for point in reversed(points) if point is not None), None)
+            if newest is not None:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(color)
+                p.drawEllipse(QRectF(newest[0] - 2.6, newest[1] - 2.6, 5.2, 5.2))
+
+        self._paint_hover(p, plot, live, count, step, top)
+
+    @staticmethod
+    def _runs(points):
+        """Split a point list (None = gap) into continuous runs."""
+        runs, current = [], []
+        for point in points:
+            if point is None:
+                if current:
+                    runs.append(current)
+                current = []
+            else:
+                current.append(point)
+        if current:
+            runs.append(current)
+        return runs
+
+    def _paint_area(self, p, valid, plot, color) -> None:
+        area = QPainterPath()
+        area.moveTo(valid[0][0], plot.bottom())
+        for x, y in valid:
+            area.lineTo(x, y)
+        area.lineTo(valid[-1][0], plot.bottom())
+        area.closeSubpath()
+        grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
+        fill = QColor(color)
+        fill.setAlpha(70)
+        grad.setColorAt(0.0, fill)
+        fill.setAlpha(6)
+        grad.setColorAt(1.0, fill)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawPath(area)
+
+    def _paint_header(self, p, outer, live) -> float:
+        """Paint the current value / legend; return the line-one width used."""
+        if not live:
+            return 0.0
+        if len(live) == 1:
+            name = live[0]
+            last = self._last_valid(name)
+            text = "--" if last is None else self._format(last)
+            p.setPen(self.colors[name])
+            p.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+            p.drawText(QRectF(outer.left() + 12, outer.top() + 7, outer.width() - 24, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
+            return p.fontMetrics().horizontalAdvance(text) + 12
+        p.setFont(QFont("Segoe UI", 8))
+        two_lines, labels = self._header_plan()
+        if two_lines:
+            rect = QRectF(outer.left() + 12, outer.top() + 21, outer.width() - 24, 14)
+        else:
+            rect = QRectF(outer.left() + 12, outer.top() + 7, outer.width() - 24, 16)
+        right = rect.right()
+        for name, label in zip(reversed(live), reversed(labels)):
+            width = p.fontMetrics().horizontalAdvance(label) + 14
+            p.setPen(self.colors[name])
+            p.drawText(QRectF(right - width, rect.top(), width, rect.height()),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+            right -= width
+        return 0.0 if two_lines else rect.right() - right + 6
+
+    def _paint_hover(self, p, plot, live, count, step, top) -> None:
+        if self._hover is None or not (0 <= self._hover < count):
+            return
+        hx = plot.left() + self._hover * step
+        p.setPen(QPen(QColor("#55607a"), 1, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(hx, plot.top()), QPointF(hx, plot.bottom()))
+
+        parts = []
+        for name in live:
+            value = self.series[name][self._hover]
+            if value != value:
+                continue
+            y = plot.bottom() - min(1.0, value / top) * plot.height()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self.colors[name])
+            p.drawEllipse(QRectF(hx - 3, y - 3, 6, 6))
+            parts.append(self._format(value) if len(live) == 1
+                         else f"{name} {self._format(value)}")
+        if not parts:
+            return
+
+        ago = (count - 1 - self._hover) * self.interval
+        text = "   ·   ".join(parts + [f"{ago:.0f}s ago"])
+        p.setFont(QFont("Segoe UI", 8))
+        width = p.fontMetrics().horizontalAdvance(text) + 14
+        left = min(max(plot.left(), hx - width / 2.0), plot.right() - width)
+        pill = QRectF(left, plot.top() + 2, width, 18)
+        p.setBrush(QColor(18, 20, 24, 235))
+        p.setPen(QPen(QColor("#3a3f4b"), 1))
+        p.drawRoundedRect(pill, 4, 4)
+        p.setPen(QColor("#e5e7eb"))
+        p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
+
+class MemoryMap(QWidget):
+    """Two disk-usage bars: the card, and the machine's RAM.
+
+    Row one is the card at its own capacity - weights (blue), the KV it holds
+    (violet), free. Row two is system RAM at *its* capacity - the model's spill
+    (KV in red, CPU-resident weights in amber), everything else running, free.
+    Each row is scaled to its own total, so the gutter carries the capacity and
+    the fill percentage; the shared palette is what links the two rows.
+    """
+
+    OTHER = "#59637a"
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.tiles: dict | None = None
+        self.caption = ""
+        self.layers = 0
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_map(self, tiles: dict | None, caption: str = "", layers: int = 0) -> None:
+        signature = (caption, int(layers),
+                     None if tiles is None else
+                     tuple(sorted((key,
+                                   round(value, 3) if isinstance(value, (int, float))
+                                   else str(value))
+                                  for key, value in tiles.items())))
+        if signature == getattr(self, "_map_sig", None):
+            return
+        self._map_sig = signature
+        self.tiles = tiles
+        self.caption = caption
+        self.layers = int(layers)
+        self.update()
+
+    def _row(self, p, rect: QRectF, segments, total: float) -> None:
+        path = QPainterPath()
+        path.addRoundedRect(rect, 5, 5)
+        p.save()
+        p.setClipPath(path)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#22252c"))
+        p.drawRect(rect)
+        if total > 0:
+            scale = rect.width() / total
+            x = rect.left()
+            for width, colour, text, dark_text in segments:
+                if width <= 0:
+                    continue
+                w = width * scale
+                p.setBrush(QColor(colour))
+                p.drawRect(QRectF(x, rect.top(), w, rect.height()))
+                if text:
+                    p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+                    if w >= p.fontMetrics().horizontalAdvance(text) + 10:
+                        p.setPen(QColor("#10131a" if dark_text else "#e2e8f0"))
+                        p.drawText(QRectF(x, rect.top(), w, rect.height()),
+                                   Qt.AlignmentFlag.AlignCenter, text)
+                x += w
+        p.restore()
+        p.setPen(QPen(QColor("#363c48"), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor("#2a2d35"), 1))
+        p.setBrush(QColor("#16171b"))
+        p.drawRoundedRect(outer, 9, 9)
+
+        p.setPen(QColor("#98a2b3"))
+        p.setFont(QFont("Segoe UI", 9))
+        p.drawText(QRectF(outer.left() + 12, outer.top() + 7, 200, 16),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   "Memory map")
+
+        tiles = self.tiles
+        if not tiles or tiles.get("content", 0) <= 0:
+            p.setPen(QColor("#5b6270"))
+            p.setFont(QFont("Segoe UI", 9))
+            p.drawText(QRectF(outer.left() + 12, outer.top() + 38, outer.width() - 24, 24),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       "waiting for processes on this GPU…")
+            return
+
+        entries = [(tiles.get("main_legend", "weights"), SEG_WEIGHTS)]
+        if tiles.get("vram_other", 0) > 0:
+            entries.append(("other apps", self.OTHER))
+        if tiles["kv_vram"] > 0:
+            entries.append(("KV in VRAM", SEG_KV))
+        if tiles.get("ram_kv", 0) > 0:
+            entries.append((tiles.get("spill_legend", "KV in system RAM"), SEG_KV_HOST))
+        if tiles.get("ram_weights", 0) > 0:
+            entries.append(("on CPU", SEG_CPU))
+        if tiles.get("ram_other", 0) > 0 and not tiles.get("vram_other", 0) > 0:
+            entries.append(("other apps", self.OTHER))
+        legend_x = outer.left() + 12 + p.fontMetrics().horizontalAdvance("Memory map") + 16
+        p.setFont(QFont("Segoe UI", 8))
+        for text, colour in entries:
+            width = p.fontMetrics().horizontalAdvance(text)
+            if legend_x + width > outer.right() - 16:
+                break
+            p.setPen(QColor(colour))
+            p.drawText(QRectF(legend_x, outer.top() + 8, width + 4, 14),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            legend_x += width + 16
+
+        gutter = outer.left() + 12
+        x0 = outer.left() + 106
+        x1 = outer.right() - 14
+        row_h = 26.0
+        row1 = outer.top() + 42.0
+        row2 = row1 + row_h + 18.0
+        if x1 - x0 < 60:
+            return
+
+        boundary = tiles.get("boundary")
+        weights = tiles["weights_vram"]
+        kv = tiles["kv_vram"]
+        vram_used = tiles.get("vram_used") or (weights + kv)
+        vram_total = boundary if boundary else vram_used
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        p.setPen(QColor("#c9d6e2"))
+        p.drawText(QRectF(gutter, row1 - 1, 92, 12),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "VRAM")
+        p.setFont(QFont("Segoe UI", 7))
+        p.setPen(QColor("#6b7280"))
+        share = f"{vram_used / vram_total * 100:.0f}% used" if vram_total else ""
+        p.drawText(QRectF(gutter, row1 + 11, 92, 11),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   f"{gb(vram_total)} - {share}" if share else gb(vram_total))
+        main_label = tiles.get("main_label", "weights")
+        spill_label = tiles.get("spill_label", "KV")
+        self._row(p, QRectF(x0, row1, x1 - x0, row_h), [
+            (weights, SEG_WEIGHTS, f"{main_label} {gb(weights)}", True),
+            (kv, SEG_KV, f"{spill_label} {gb(kv)}", True),
+            (tiles.get("vram_other", 0), self.OTHER,
+             f"other apps {gb(tiles.get('vram_other', 0))}", False),
+            (tiles["free_vram"], "#22252c", f"free {gb(tiles['free_vram'])}", False),
+        ], vram_total)
+
+        used = tiles.get("ram_used") or 0.0
+        ram_total = tiles.get("ram_total") or (tiles["ram_kv"] + tiles["ram_weights"]
+                                               + tiles["ram_other"])
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        p.setPen(QColor("#c9d6e2"))
+        p.drawText(QRectF(gutter, row2 - 1, 92, 12),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "SYSTEM RAM")
+        p.setFont(QFont("Segoe UI", 7))
+        p.setPen(QColor("#6b7280"))
+        share = f"{used / ram_total * 100:.0f}% used" if ram_total else ""
+        p.drawText(QRectF(gutter, row2 + 11, 92, 11),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   f"{gb(ram_total)} - {share}" if share else gb(ram_total))
+        self._row(p, QRectF(x0, row2, x1 - x0, row_h), [
+            (tiles["ram_kv"], SEG_KV_HOST, f"{spill_label} {gb(tiles['ram_kv'])}", True),
+            (tiles["ram_weights"], SEG_CPU, f"CPU {gb(tiles['ram_weights'])}", True),
+            (tiles["ram_other"], self.OTHER, f"other apps {gb(tiles['ram_other'])}", False),
+            (tiles["ram_free"], "#22252c", f"free {gb(tiles['ram_free'])}", False),
+        ], ram_total)
+
+        if self.caption:
+            p.setPen(QColor("#6e7686"))
+            p.setFont(QFont("Segoe UI", 8))
+            room = outer.width() - 24
+            text = p.fontMetrics().elidedText(self.caption, Qt.TextElideMode.ElideRight,
+                                              int(room))
+            p.drawText(QRectF(outer.left() + 12, outer.bottom() - 20, room, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+
+
+class PCIeChart(QWidget):
+    """PCIe bus traffic: RX and TX in MB/s, scaled to the session peak."""
+
+    RX = "#38bdf8"
+    TX = "#fb923c"
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.values_rx: collections.deque = collections.deque(maxlen=180)
+        self.values_tx: collections.deque = collections.deque(maxlen=180)
+        self.message = "waiting for nvidia-smi dmon…"
+        self.interval = 1.0
+        self._hover = None
+        self.setMinimumHeight(AdaptiveGrid.MIN_HEIGHT)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setToolTip("Hover to read PCIe RX/TX at any moment")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def _plot_rect(self):
+        outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        plot = QRectF(outer.left() + 46, outer.top() + 32,
+                      outer.width() - 58, outer.height() - 46)
+        if plot.height() < 8:
+            return None
+        return plot
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        plot = self._plot_rect()
+        count = max(len(self.values_rx), len(self.values_tx))
+        if plot is None or count < 2:
+            return
+        step = plot.width() / (count - 1)
+        index = int(round((event.position().x() - plot.left()) / step))
+        index = max(0, min(count - 1, index))
+        if index != self._hover:
+            self._hover = index
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+
+    def push(self, tx_mbps, rx_mbps) -> None:
+        if rx_mbps is not None:
+            self.values_rx.append(float(rx_mbps))
+        if tx_mbps is not None:
+            self.values_tx.append(float(tx_mbps))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        p.setPen(QPen(QColor("#2a2d35"), 1))
+        p.setBrush(QColor("#16171b"))
+        p.drawRoundedRect(outer, 9, 9)
+
+        last_rx = self.values_rx[-1] if self.values_rx else None
+        last_tx = self.values_tx[-1] if self.values_tx else None
+        values = f"TX {mbps(last_tx)}     RX {mbps(last_rx)}"
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        room = outer.width() - 24 - p.fontMetrics().horizontalAdvance(values) - 10
+        if room > 24:
+            p.setPen(QColor("#98a2b3"))
+            p.setFont(QFont("Segoe UI", 9))
+            title = p.fontMetrics().elidedText("PCIe traffic", Qt.TextElideMode.ElideRight,
+                                               int(room))
+            p.drawText(QRectF(outer.left() + 12, outer.top() + 7, room, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        p.setPen(QColor(self.TX))
+        p.drawText(QRectF(outer.left(), outer.top() + 7, outer.width() - 12, 16),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, values)
+
+        if not self.values_rx and not self.values_tx:
+            p.setPen(QColor("#5b6270"))
+            p.setFont(QFont("Segoe UI", 9))
+            p.drawText(outer, Qt.AlignmentFlag.AlignCenter, self.message)
+            return
+
+        plot = self._plot_rect()
+        if plot is None:
+            return
+
+        peak = max(list(self.values_rx) + list(self.values_tx) + [1.0])
+        top = peak * 1.15
+
+        p.setFont(QFont("Segoe UI", 8))
+        for frac in (0.0, 0.5, 1.0):
+            y = plot.bottom() - frac * plot.height()
+            p.setPen(QPen(QColor("#23262d"), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QRectF(plot.left(), y, plot.width(), 0).topLeft(),
+                       QRectF(plot.left(), y, plot.width(), 0).topRight())
+            p.setPen(QColor("#6b7280"))
+            label = f"{top * frac:.1f}" if top < 10 else f"{top * frac:.0f}"
+            p.drawText(QRectF(outer.left() + 2, y - 7, 40, 14),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+
+        for series, color in ((self.values_rx, self.RX), (self.values_tx, self.TX)):
+            if len(series) < 1:
+                continue
+            step = plot.width() / max(1, len(series) - 1)
+            points = [(plot.left() + i * step,
+                       plot.bottom() - min(1.0, value / top) * plot.height())
+                      for i, value in enumerate(series)]
+            area = QPainterPath()
+            area.moveTo(points[0][0], plot.bottom())
+            for x, y in points:
+                area.lineTo(x, y)
+            area.lineTo(points[-1][0], plot.bottom())
+            area.closeSubpath()
+            fill = QColor(color)
+            fill.setAlpha(40)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fill)
+            p.drawPath(area)
+            line = QPainterPath()
+            line.moveTo(*points[0])
+            for point in points[1:]:
+                line.lineTo(*point)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(color), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawPath(line)
+
+        p.setPen(QColor("#6b7280"))
+        p.setFont(QFont("Segoe UI", 8))
+        p.drawText(QRectF(plot.right() - 60, plot.bottom() - 14, 60, 12),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "MB/s")
+
+        if self._hover is not None:
+            count = max(len(self.values_rx), len(self.values_tx))
+            if 0 <= self._hover < count:
+                step = plot.width() / max(1, count - 1)
+                hx = plot.left() + self._hover * step
+                p.setPen(QPen(QColor("#55607a"), 1, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(hx, plot.top()), QPointF(hx, plot.bottom()))
+                rx = self.values_rx[self._hover] if self._hover < len(self.values_rx) else None
+                tx = self.values_tx[self._hover] if self._hover < len(self.values_tx) else None
+                ago = (count - 1 - self._hover) * self.interval
+                text = f"RX {mbps(rx)}   TX {mbps(tx)}   ·   {ago:.0f}s ago"
+                p.setFont(QFont("Segoe UI", 8))
+                width = p.fontMetrics().horizontalAdvance(text) + 14
+                left = min(max(plot.left(), hx - width / 2.0), plot.right() - width)
+                pill = QRectF(left, plot.top() + 2, width, 18)
+                p.setBrush(QColor(18, 20, 24, 235))
+                p.setPen(QPen(QColor("#3a3f4b"), 1))
+                p.drawRoundedRect(pill, 4, 4)
+                p.setPen(QColor("#e5e7eb"))
+                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
+
+APP_QSS = """
+
+QMainWindow, QWidget#Root { background: #101114; }
+QLabel { color: #d7dce5; background: transparent; }
+
+QFrame#Header {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                                stop:0 #1a1c22, stop:1 #15171c);
+    border: 1px solid #2a2d35;
+    border-radius: 12px;
+}
+QLabel#GpuName { font-size: 22px; font-weight: 700; color: #f4f7fb; }
+QLabel#HeaderMeta { color: #8b93a3; font-size: 11px; }
+QLabel#Badge {
+    background: #17321f; color: #6ee7a0; border: 1px solid #23543a;
+    border-radius: 9px; padding: 2px 9px; font-size: 10px; font-weight: 700;
+}
+
+QFrame#SensorCard {
+    background: #16171b; border: 1px solid #2a2d35; border-radius: 10px;
+}
+QLabel#CardCaption { color: #7d8697; font-size: 9px; font-weight: 700; letter-spacing: 1px; }
+QLabel#CardValue { font-size: 21px; font-weight: 700; }
+QLabel#CardSub { color: #6e7686; font-size: 10px; }
+
+QTabWidget::pane { border: 1px solid #2a2d35; border-radius: 10px; background: #131418; top: -1px; }
+QTabBar::tab {
+    background: #15171c; color: #98a2b3; padding: 9px 22px; margin-right: 3px;
+    border: 1px solid #2a2d35; border-bottom: none;
+    border-top-left-radius: 8px; border-top-right-radius: 8px;
+    font-size: 12px; font-weight: 600;
+}
+QTabBar::tab:selected {
+    color: #ffffff; background: #1f2530;
+    border-color: #3d5a7a; border-top: 2px solid #5b9bd5;
+}
+QTabBar::tab:hover:!selected { color: #e2e8f0; background: #1b1e25; }
+
+QTableWidget {
+    background: #131418; alternate-background-color: #171a1f;
+    border: none; gridline-color: transparent; color: #d7dce5;
+    selection-background-color: #24303f; selection-color: #ffffff;
+    font-size: 11px;
+}
+QHeaderView::section {
+    background: #1a1c22; color: #8b93a3; border: none;
+    border-bottom: 1px solid #2a2d35; padding: 6px 8px;
+    font-size: 10px; font-weight: 700;
+}
+QTableWidget::item { padding: 2px 8px; }
+
+QPushButton {
+    background: #23262e; color: #d7dce5; border: 1px solid #333744;
+    border-radius: 7px; padding: 5px 12px; font-size: 11px; font-weight: 600;
+}
+QPushButton:hover { background: #2b2f39; border-color: #3f4552; }
+QPushButton:checked { background: #2b3a2f; border-color: #3d6b4b; color: #86efac; }
+
+QComboBox {
+    background: #23262e; color: #d7dce5; border: 1px solid #333744;
+    border-radius: 7px; padding: 4px 8px; font-size: 11px;
+}
+QComboBox QAbstractItemView {
+    background: #1a1c22; color: #d7dce5; selection-background-color: #24303f;
+    border: 1px solid #333744;
+}
+
+QStatusBar { background: #0d0e11; color: #7d8697; font-size: 10px; }
+QStatusBar::item { border: none; }
+
+QScrollArea { background: transparent; border: none; }
+
+QScrollBar:vertical { background: #131418; width: 10px; margin: 0; }
+QScrollBar::handle:vertical { background: #333744; border-radius: 5px; min-height: 24px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+QScrollBar:horizontal { background: #131418; height: 10px; }
+QScrollBar::handle:horizontal { background: #333744; border-radius: 5px; }
+
+QGroupBox { font-size: 11px; font-weight: 600; color: #98a2b3; padding-top: 8px; margin-top: 8px;
+            border-bottom: 1px solid #2a2d35; }
+"""
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, view=None, interval: float | None = None) -> None:
+        super().__init__()
+        self.view = view                 # None = every GPU combined
+        # Until the first real adapter list arrives, view=None only means "not
+        # chosen yet": default_view() then picks the discrete card (see on_data).
+        self._view_chosen = view is not None
+        # --interval wins; otherwise restore whatever the user last picked
+        chosen = interval if interval is not None else (load_saved_interval() or 0.5)
+        self.interval = max(0.1, float(chosen))
+        self.adapters = list_adapters()
+        self.groups: list = []
+        self._gpu_sig = None
+        self._series_sig = None
+        self._mem_spill = False
+        self._view_snap: dict = {}
+        self._view_sensors: dict = {}
+        self.last_payload: dict = {}
+        self._llm_procs: list[dict] = []
+        self._llm_index = 0
+
+        self.setWindowTitle("GPU Observe")
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.resize(max(980, min(int(avail.width() * 0.94), 1640)),
+                        max(640, min(int(avail.height() * 0.94), 1080)))
+        else:
+            self.resize(1400, 920)
+        self.setMinimumSize(980, 640)
+        self.setStyleSheet(APP_QSS)
+
+        self.headless = False
+        self._build_ui()
+        self._start_worker(self.interval)
+        # one quiet check a few seconds in; --shot runs are marked headless, and
+        # GPU_OBSERVE_NO_UPDATE=1 keeps a smoke test from ever updating itself.
+        if getattr(sys, "frozen", False) and not os.environ.get("GPU_OBSERVE_NO_UPDATE"):
+            QTimer.singleShot(5000, self._check_updates)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        root = QWidget(objectName="Root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(14, 12, 14, 6)
+        outer.setSpacing(10)
+
+        outer.addWidget(self._build_header())
+        self.card_strip = QWidget()
+        strip = QHBoxLayout(self.card_strip)
+        strip.setContentsMargins(0, 0, 0, 0)
+        strip.addLayout(self._build_cards())
+        outer.addWidget(self.card_strip)
+
+        self.tabs = QTabWidget()
+        self.info_page = self._build_info_tab()
+        self.processes_page = self._build_processes_tab()
+        self.model_page = self._build_model_tab()
+        self.vram_page = self._build_vram_insights_tab()
+        self.llm_page = self._build_llm_insights_tab()
+        self.tabs.addTab(self.info_page, "Info")
+        self.tabs.addTab(self.vram_page, "VRAM Insights")
+        self.tabs.addTab(self.llm_page, "LLM Insights")
+
+        tips = (
+            "Every value this GPU broadcasts, one chart each — hover for exact numbers",
+            "Where the VRAM went: the memory map, the loaded model, every process",
+            "Inside the model server — KV pool, throughput, per-layer memory",
+        )
+        for index, tip in enumerate(tips):
+            self.tabs.setTabToolTip(index, tip)
+        self.tabs.tabBar().setCursor(Qt.CursorShape.PointingHandCursor)
+        for index in range(3):
+            shortcut = QShortcut(QKeySequence(f"Alt+{index + 1}"), self)
+            shortcut.activated.connect(lambda i=index: self.tabs.setCurrentIndex(i))
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        outer.addWidget(self.tabs, 1)
+        self._on_tab_changed(self.tabs.currentIndex())
+
+        bar = QStatusBar()
+        self.setStatusBar(bar)
+        self.status_left = QLabel("Connecting…")
+        self.status_right = QLabel("")
+        bar.addWidget(self.status_left, 1)
+        bar.addPermanentWidget(self.status_right)
+
+    def _build_header(self) -> QWidget:
+        header = QFrame(objectName="Header")
+        lay = QHBoxLayout(header)
+        lay.setContentsMargins(18, 12, 18, 12)
+        lay.setSpacing(12)
+
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(10)
+        self.gpu_name = QLabel("Detecting GPU…", objectName="GpuName")
+        self.vendor_badge = QLabel("GPU", objectName="Badge")
+        name_row.addWidget(self.gpu_name)
+        name_row.addWidget(self.vendor_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        name_row.addStretch(1)
+        left.addLayout(name_row)
+
+        self.header_meta = QLabel("", objectName="HeaderMeta")
+        left.addWidget(self.header_meta)
+        lay.addLayout(left, 1)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(6)
+        self.gpu_box = QComboBox()
+        self.gpu_box.setMinimumWidth(160)
+        self.gpu_box.setToolTip("Which GPU the tabs describe — 'All GPUs' combines "
+                                "every adapter into the same charts")
+        self.gpu_box.currentIndexChanged.connect(self._on_gpu_view)
+        controls.addWidget(self.gpu_box)
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setCheckable(True)
+        self.pause_btn.toggled.connect(self._on_pause)
+        controls.addWidget(self.pause_btn)
+
+        self.interval_box = QComboBox()
+        options = {0.1, 0.25, 0.5, 1.0, 2.0, 5.0, round(self.interval, 3)}
+        for value in sorted(options):
+            self.interval_box.addItem(f"{value:g} s", value)
+        default = next((index for index in range(self.interval_box.count())
+                        if abs(float(self.interval_box.itemData(index)) - self.interval) < 1e-6), 2)
+        self.interval_box.setCurrentIndex(default)
+        self.interval_box.currentIndexChanged.connect(self._on_interval)
+        controls.addWidget(self.interval_box)
+
+        self.version_btn = QPushButton(f"v{VERSION_FULL}")
+        self.version_btn.setFlat(True)
+        self.version_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tip = "Check GitHub for a newer release"
+        if BUILD_NUMBER:              # which build is this? testers need to know
+            tip += f"\nBuild {VERSION_FULL} ({BUILD_CHANNEL}, {BUILD_TIME})"
+        self.version_btn.setToolTip(tip)
+        self.version_btn.clicked.connect(lambda: self._check_updates(manual=True))
+        controls.addWidget(self.version_btn)
+        lay.addLayout(controls)
+        return header
+
+    def _build_cards(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.card_load = SensorCard("GPU load", "#4ade80")
+        self.card_mem = SensorCard("Memory", "#60a5fa")
+        self.card_temp = SensorCard("Temperature", "#f97316")
+        self.card_power = SensorCard("Board power", "#facc15")
+        self.card_sm = SensorCard("SM clock", "#f59e0b")
+        self.card_memclk = SensorCard("Memory clock", "#a78bfa")
+        self.card_pcie = SensorCard("PCIe bandwidth", "#fb923c")
+        for card in (self.card_load, self.card_mem, self.card_temp,
+                     self.card_power, self.card_sm, self.card_memclk, self.card_pcie):
+            row.addWidget(card)
+        return row
+
+    def _build_info_tab(self) -> QWidget:
+        """Info: every value the GPU broadcasts, one chart per metric."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(6)
+
+        self.sensor_caption = QLabel("Waiting for the first sample…")
+        self.sensor_caption.setObjectName("HeaderMeta")
+        lay.addWidget(self.sensor_caption)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }"
+                             "QScrollArea > QWidget > QWidget { background: #131418; }")
+        scroll.viewport().setStyleSheet("background: #131418;")
+        self.info_grid = AdaptiveGrid()
+        self.info_grid.setStyleSheet("background: #131418;")
+
+        self.chart_load = HistoryChart("GPU utilisation", "#4ade80", "%", fixed_max=100)
+        self.chart_mem = HistoryChart("VRAM usage", "#60a5fa", " GB", decimals=2)
+
+        self.chart_temp = HistoryChart("Temperatures", "#f87171", " °C",
+                                       decimals=1, first_series="GPU")
+        self.chart_temp.add_series("Hot Spot", "#fb923c")
+        self.chart_temp.add_series("Memory", "#facc15")
+
+        self.chart_sm = HistoryChart("GPU clock", "#f59e0b", " MHz")
+        self.chart_memclk = HistoryChart("Memory clock", "#a78bfa", " MHz")
+
+        self.chart_engine = HistoryChart("Engine loads", "#2dd4bf", "%",
+                                         fixed_max=100, first_series="Memory controller")
+        self.chart_engine.add_series("Video engine", "#38bdf8")
+        self.chart_engine.add_series("Bus interface", "#818cf8")
+
+        # CUDA / compute queues and DMA copy engines, from the D3D counters.
+        # No fixed_max: per-engine counters sum every queue, so a busy card can
+        # read >100% (144% was measured during a llama.cpp generation).
+        self.chart_compute = HistoryChart("Compute activity", "#22d3ee", "%",
+                                          first_series="Compute", min_top=100)
+        self.chart_compute.add_series("Copy", "#94a3b8")
+
+        self.chart_power = HistoryChart("Board power draw", "#f472b6", " W", decimals=1)
+        self.chart_voltage = HistoryChart("GPU voltage", "#e879f9", " V", decimals=3)
+        self.chart_fan = HistoryChart("Fan speed", "#94a3b8", " RPM")
+        self.chart_ram = HistoryChart("System memory used", "#22d3ee", " GB", decimals=1)
+        self.chart_pcie = PCIeChart()
+
+        self.info_grid.set_items([
+            self.chart_load, self.chart_mem, self.chart_temp, self.chart_engine,
+            self.chart_compute, self.chart_sm, self.chart_memclk,
+            self.chart_power, self.chart_voltage, self.chart_pcie,
+            self.chart_ram, self.chart_fan,
+        ])
+
+        scroll.setWidget(self.info_grid)
+        lay.addWidget(scroll, 1)
+        return page
+
+    def _build_processes_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(6)
+
+        self.proc_caption = QLabel("")
+        self.proc_caption.setObjectName("HeaderMeta")
+        lay.addWidget(self.proc_caption)
+
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["PID", "Process", "Kind", "VRAM", "Shared", "GPU", "Models / contents"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().setDefaultSectionSize(26)
+        head = self.table.horizontalHeader()
+        for col in (0, 2, 3, 4, 5):
+            head.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        # Qt 6 no longer scales the default section width, which elided every
+        # process name; give the name column a readable width up front.
+        self.table.setColumnWidth(1, 220)
+        head.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        head.setHighlightSections(False)
+        self.table.itemSelectionChanged.connect(self._on_proc_selected)
+        self.table.cellDoubleClicked.connect(self._on_proc_activated)
+        lay.addWidget(self.table, 1)
+
+        self.proc_detail = QLabel(
+            "Click a row for its full breakdown · double-click an LLM row to open its model")
+        self.proc_detail.setObjectName("HeaderMeta")
+        self.proc_detail.setWordWrap(True)
+        self.proc_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.proc_detail.setMinimumHeight(32)
+        lay.addWidget(self.proc_detail)
+        return page
+
+    def _build_model_tab(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(10, 8, 10, 10)
+        outer.setSpacing(8)
+
+        pick = QHBoxLayout()
+        pick.setSpacing(8)
+        pick.addWidget(QLabel("Process:"))
+        self.model_picker = QComboBox()
+        self.model_picker.setMinimumWidth(320)
+        self.model_picker.currentIndexChanged.connect(self._on_model_pick)
+        pick.addWidget(self.model_picker, 1)
+        outer.addLayout(pick)
+
+        inner = QWidget()
+        inner.setStyleSheet("background-color: #131418;")
+        self.model_body = QVBoxLayout(inner)
+        self.model_body.setContentsMargins(4, 4, 4, 4)
+        self.model_body.setSpacing(10)
+        outer.addWidget(inner, 1)
+
+        self.model_title = QLabel("No model detected")
+        self.model_title.setStyleSheet("font-size: 17px; font-weight: 700; color: #f4f7fb;")
+        self.model_title.setWordWrap(True)
+        self.model_sub = QLabel("")
+        self.model_sub.setObjectName("HeaderMeta")
+        self.model_sub.setWordWrap(True)
+        self.model_body.addWidget(self.model_title)
+        self.model_body.addWidget(self.model_sub)
+
+        self.model_grid = QGridLayout()
+        self.model_grid.setHorizontalSpacing(18)
+        self.model_grid.setVerticalSpacing(6)
+        self.model_body.addLayout(self.model_grid)
+        self._model_cells: dict[str, QLabel] = {}
+
+        for idx, key in enumerate(("Architecture", "Quantisation", "Parameters",
+                                   "Layers", "Context", "KV per token", "Server",
+                                   "Evidence")):
+            cap = QLabel(key.upper())
+            cap.setObjectName("CardCaption")
+            val = QLabel("--")
+            val.setStyleSheet("font-size: 12px; color: #d7dce5;")
+            row, col = divmod(idx, 4)
+            self.model_grid.addWidget(cap, row * 2, col)
+            self.model_grid.addWidget(val, row * 2 + 1, col)
+            self._model_cells[key] = val
+
+        self.model_notes = QLabel("")
+        self.model_notes.setObjectName("HeaderMeta")
+        self.model_notes.setWordWrap(True)
+        self.model_body.addWidget(self.model_notes)
+        self.model_body.addStretch(1)
+        return page
+
+    def _build_vram_insights_tab(self) -> QWidget:
+        """Where the VRAM went: the always-on memory map, then every process.
+
+        The map needs no model, so a game spilling into system RAM reads exactly
+        like an LLM whose KV cache does not fit; the model details live at the
+        bottom of the LLM Insights tab instead.
+        """
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 8, 10, 0)
+        lay.setSpacing(6)
+
+        self.vram_map = MemoryMap()
+        self.vram_map.setMaximumHeight(172)
+        lay.addWidget(self.vram_map)
+        lay.addWidget(self.processes_page, 1)
+        return page
+
+    def _build_llm_insights_tab(self) -> QWidget:
+        """Live metrics from *inside* the model server that owns the GPU.
+
+        Fed by the server probe (llama.cpp / LM Studio gauges) plus
+        estimates derived from the GGUF metadata it parses.
+        """
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+
+        self.llm_caption = QLabel("Looking for an LLM server on this GPU…")
+        self.llm_caption.setObjectName("HeaderMeta")
+        self.llm_caption.setWordWrap(True)
+        outer.addWidget(self.llm_caption)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(8)
+        self.llm_card_kv = SensorCard("KV cache occupied", SEG_KV)
+        self.llm_card_tokens = SensorCard("Tokens cached", "#38bdf8")
+        self.llm_card_gen = SensorCard("Generation", "#4ade80")
+        self.llm_card_prompt = SensorCard("Prompt", "#facc15")
+        self.llm_card_slots = SensorCard("Slots", "#fb923c")
+        for card in (self.llm_card_kv, self.llm_card_tokens, self.llm_card_gen,
+                     self.llm_card_prompt, self.llm_card_slots):
+            cards.addWidget(card)
+        outer.addLayout(cards)
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.kv_util_chart = HistoryChart("KV-cache pool usage", SEG_KV, "%",
+                                          fixed_max=100, decimals=1)
+        self.gen_tok_chart = HistoryChart("Generation speed", "#4ade80", " tok/s")
+        self.prompt_tok_chart = HistoryChart("Prompt processing", "#facc15", " tok/s")
+        grid.addWidget(self.kv_util_chart, 0, 0)
+        grid.addWidget(self.gen_tok_chart, 0, 1)
+        grid.addWidget(self.prompt_tok_chart, 0, 2)
+
+        self.memory_map = MemoryMap()
+        self.memory_map.setMinimumHeight(150)
+        grid.setRowStretch(0, 1)
+
+        charts = QWidget()
+        chart_lay = QVBoxLayout(charts)
+        chart_lay.setContentsMargins(0, 0, 0, 0)
+        chart_lay.setSpacing(8)
+        chart_lay.addLayout(grid, 3)
+        chart_lay.addWidget(self.memory_map, 2)
+
+        # The model details moved here from their own tab; a splitter lets the
+        # charts give up room without collapsing below their minimum height.
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(charts)
+        split.addWidget(self.model_page)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 2)
+        split.setSizes([430, 320])
+        outer.addWidget(split, 1)
+
+        self.llm_notes = QLabel("")
+        self.llm_notes.setObjectName("HeaderMeta")
+        self.llm_notes.setWordWrap(True)
+        outer.addWidget(self.llm_notes)
+        return page
+
+    # -------------------------------------------------------------- worker
+    def _start_worker(self, interval: float) -> None:
+        self.worker = MonitorWorker(self.adapters, interval, self)
+        self.worker.data_ready.connect(self.on_data)
+        self.worker.status.connect(self.on_status)
+        self.worker.start()
+
+    PALETTE = ("#4ade80", "#60a5fa", "#f59e0b", "#a78bfa",
+               "#f472b6", "#22d3ee", "#fb923c", "#facc15")
+
+    def _populate_gpu_box(self) -> None:
+        """Dropdown entries: All GPUs, then one per card (SLI pairs as one card)."""
+        signature = [(group["id"], group["label"]) for group in self.groups]
+        if signature == self._gpu_sig:
+            return
+        self._gpu_sig = signature
+        blocked = self.gpu_box.blockSignals(True)
+        self.gpu_box.clear()
+        if self.groups:
+            label = ("All GPUs" if len(self.groups) == 1
+                     else f"All GPUs ({len(self.groups)} cards)")
+            self.gpu_box.addItem(label, None)
+            for group in self.groups:
+                self.gpu_box.addItem(group["label"], group["id"])
+            position = 0
+            if self.view is not None:
+                for index in range(self.gpu_box.count()):
+                    if self.gpu_box.itemData(index) == self.view:
+                        position = index
+            self.gpu_box.setCurrentIndex(position)
+        self.gpu_box.blockSignals(blocked)
+        self.gpu_box.setVisible(self.gpu_box.count() > 1)
+
+    def _on_gpu_view(self, _index: int) -> None:
+        self.view = self.gpu_box.itemData(self.gpu_box.currentIndex())
+        self._view_chosen = True         # the user picked; never re-apply the default
+        self._series_sig = None
+        set_label_text(self.status_left, "View changed — updating…")
+
+    def _configure_chart_series(self, entries: list, mode: str) -> None:
+        """One series per card in combined mode, the rich breakdown for one card."""
+        brand = getattr(self, "_brand_colour", "#4ade80")
+        spill = bool(getattr(self, "_mem_spill", False))
+        signature = (mode, tuple(entry["label"] for entry in entries), brand, spill)
+        if signature == self._series_sig:
+            return
+        self._series_sig = signature
+        if mode == "single":
+            # the utilisation line wears the card maker's colour
+            self.chart_load.set_series([("utilisation", brand)])
+            # a red VRAM line is the alarm: the card is paging to system RAM
+            self.chart_mem.set_series([("VRAM used", "#ef4444" if spill else "#60a5fa"),
+                                       ("system RAM", "#f87171")])
+            self.chart_temp.set_series([("GPU", "#f87171"), ("Hot Spot", "#fb923c"),
+                                        ("Memory", "#facc15")])
+            self.chart_sm.set_series([("clock", "#f59e0b")])
+            self.chart_memclk.set_series([("clock", "#a78bfa")])
+            self.chart_engine.set_series([("Memory controller", "#2dd4bf"),
+                                          ("Video engine", "#38bdf8"),
+                                          ("Bus interface", "#818cf8")])
+            self.chart_compute.set_series([("Compute", "#22d3ee"),
+                                           ("Copy", "#94a3b8")])
+            self.chart_power.set_series([("power", "#f472b6")])
+            self.chart_voltage.set_series([("volts", "#e879f9")])
+            self.chart_fan.set_series([("fan", "#94a3b8")])
+            self.chart_ram.set_series([("used", "#22d3ee")])
+            return
+        spec = [(entry["label"], self.PALETTE[index % len(self.PALETTE)])
+                for index, entry in enumerate(entries)]
+        for chart in (self.chart_load, self.chart_temp, self.chart_sm,
+                      self.chart_memclk, self.chart_engine, self.chart_compute,
+                      self.chart_power, self.chart_voltage, self.chart_fan):
+            chart.set_series(spec)
+        self.chart_mem.set_series(spec + [("system RAM", "#f87171")])
+        self.chart_ram.set_series([("used", "#22d3ee")])
+
+    # ---------------------------------------------------------------- updates
+    def _check_updates(self, manual: bool = False) -> None:
+        if self.headless:
+            return
+        if not getattr(sys, "frozen", False):
+            if manual:
+                QMessageBox.information(
+                    self, "Updates",
+                    "Update checks run in the installed build.\n"
+                    "This is a source run, so just pull the repository.")
+            return
+        if getattr(self, "_update_check", None) is not None and self._update_check.isRunning():
+            return
+        self._update_manual = manual
+        self._update_check = UpdateCheck(self)
+        self._update_check.found.connect(self._offer_update)
+        self._update_check.nothing.connect(self._no_update)
+        self._update_check.start()
+
+    def _no_update(self, tag: str) -> None:
+        if getattr(self, "_update_manual", False):
+            latest = tag or VERSION_FULL
+            QMessageBox.information(self, "Updates",
+                                    f"GPU Observe {latest} is the latest version.")
+
+    def _offer_update(self, release: dict) -> None:
+        tag = str(release.get("tag_name") or "a new version")
+        if tag == load_skipped_update() and not getattr(self, "_update_manual", False):
+            return
+        asset = pick_update_asset(release)
+        if asset is None:
+            QMessageBox.information(
+                self, "Update available",
+                f"{tag} is available, but that release has no {UPDATE_ASSET} "
+                "asset. See the release page on GitHub.")
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"GPU Observe {tag} is available (you have {VERSION_FULL}).")
+        box.setInformativeText("Download it now? The app restarts when the "
+                               "download finishes.")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes
+                               | QMessageBox.StandardButton.No)
+        skip = box.addButton("Skip this version", QMessageBox.ButtonRole.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is skip:
+            save_skipped_update(tag)
+            log_event(f"update: {tag} skipped until a newer release")
+            return
+        if box.clickedButton() is not box.button(QMessageBox.StandardButton.Yes):
+            return
+        self._start_download(tag, asset)
+
+    def _start_download(self, tag: str, asset: dict) -> None:
+        self._update_dialog = QProgressDialog(
+            f"Downloading GPU Observe {tag}…", "Cancel", 0, 100, self)
+        self._update_dialog.setWindowTitle("Update")
+        self._update_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._update_dialog.setMinimumDuration(0)
+        self._update_dialog.setAutoClose(False)
+        self._update_dialog.setAutoReset(False)
+        self._update_dialog.setValue(0)
+        self._update_dialog.canceled.connect(self._cancel_download)
+        self._update_dialog.show()
+
+        self._update_download = UpdateDownload(asset.get("browser_download_url"), self)
+        self._update_download.progress.connect(self._update_progress)
+        self._update_download.done.connect(self._apply_update)
+        self._update_download.failed.connect(self._update_failed)
+        self._update_download.cancelled.connect(self._download_cancelled)
+        self._update_download.start()
+
+    def _close_update_dialog(self) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        if dialog is not None:
+            dialog.close()
+            self._update_dialog = None
+
+    def _update_progress(self, percent: int) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        if dialog is not None:
+            dialog.setValue(int(percent))
+        set_label_text(self.status_left, f"Downloading update… {percent}%")
+
+    def _cancel_download(self) -> None:
+        download = getattr(self, "_update_download", None)
+        if download is not None and download.isRunning():
+            download.cancel()
+        self._close_update_dialog()
+
+    def _download_cancelled(self) -> None:
+        self._close_update_dialog()
+        set_label_text(self.status_left, "Update cancelled")
+
+    def _update_failed(self, message: str) -> None:
+        self._close_update_dialog()
+        QMessageBox.warning(self, "Update failed",
+                            "Could not download the update:\n" + message)
+
+    def _apply_update(self, path: str) -> None:
+        self._close_update_dialog()
+        if not install_update(path):
+            QMessageBox.information(self, "Update downloaded",
+                                    "The new build is at:\n" + path)
+            return
+        log_event("update: restarting to apply")
+        self.close()
+        QApplication.quit()
+
+    def _on_pause(self, paused: bool) -> None:
+        self.worker.set_paused(paused)
+        self.pause_btn.setText("Resume" if paused else "Pause")
+
+    def _on_tab_changed(self, _index: int) -> None:
+        """The Info tab charts every value, so the summary strip would duplicate it."""
+        self.card_strip.setVisible(self.tabs.currentWidget() is not self.info_page)
+
+    def _on_interval(self, _index: int) -> None:
+        value = float(self.interval_box.currentData() or 1.0)
+        self.interval = value
+        save_interval(value)
+        self.worker.set_interval(value)
+        for name in ("chart_load", "chart_mem", "chart_temp", "chart_sm",
+                     "chart_memclk", "chart_engine", "chart_compute", "chart_power",
+                     "chart_voltage", "chart_fan", "chart_ram", "chart_pcie",
+                     "kv_util_chart", "gen_tok_chart", "prompt_tok_chart"):
+            chart = getattr(self, name, None)
+            if chart is not None:
+                chart.interval = value
+
+    def on_status(self, text: str) -> None:
+        set_label_text(self.status_left, text)
+
+    # ---------------------------------------------------------------- data
+    def on_data(self, payload: dict) -> None:
+        self.last_payload = payload
+        system = payload.get("system") or {}
+        adapters = payload.get("adapters") or []
+
+        self.groups = group_adapters(adapters)
+        if not self._view_chosen and len(self.groups) >= 2:
+            self._view_chosen = True
+            chosen = default_view(self.groups)
+            if chosen is not None:
+                self.view = chosen
+                label = next(g["label"] for g in self.groups if g["id"] == chosen)
+                log_event(f"default view: {label}")
+        self._populate_gpu_box()
+
+        view_groups = self.groups
+        if self.view is not None:
+            view_groups = [g for g in self.groups if g["id"] == self.view] or self.groups
+        combined = merge_cards([card for group in view_groups for card in group["cards"]])
+        everywhere = merge_cards(adapters)      # LLM + model are server-wide
+
+        snap, sensors, pcie = combined["snap"], combined["sensors"], combined["pcie"]
+        self._view_snap, self._view_sensors = snap, sensors
+
+        self._update_header(snap, sensors)
+        if self.view is None and len(self.groups) > 1:
+            set_label_text(self.gpu_name, f"All GPUs ({len(self.groups)} cards)")
+            vendors = {group["vendor"] for group in self.groups if group["vendor"]}
+            set_label_text(self.vendor_badge,
+                           vendors.pop().upper() if len(vendors) == 1 else "MIXED")
+            set_label_text(self.header_meta,
+                           "   ·   ".join(group["label"] for group in self.groups))
+
+        self._apply_brand()
+        self._update_cards(snap, sensors, pcie)
+        self._update_charts(view_groups, system)
+        self._update_processes(snap)
+        self._update_model(everywhere["snap"])
+        self._update_llm_insights(everywhere["snap"])
+        self._update_info_caption(snap, sensors, pcie, system)
+
+        stamp = time.strftime("%H:%M:%S", time.localtime(payload.get("when") or time.time()))
+        backend = snap.get("backend") or "?"
+        bits = [f"backend {backend}", f"updated {stamp}",
+                f"{payload.get('interval', self.interval):g} s"]
+        if system.get("ram_total"):
+            bits.append(f"RAM {gb(system.get('ram_used'))} / {gb(system.get('ram_total'), 0)}")
+        if system.get("cpu") is not None:
+            bits.append(f"CPU {system['cpu']:.0f}%")
+        if payload.get("error"):
+            bits.append(f"⚠ {payload['error']}")
+        elif self.worker.paused:
+            bits.append("paused")
+        set_label_text(self.status_left, "  ·  ".join(bits))
+
+        source = sensors.get("sensor_source") or (
+            "no vendor sensors" if not sensors else "vendor sensors")
+        sources = ["wddm counters", source]
+        if len(self.groups) > 1:
+            sources.insert(1, f"{len(self.groups)} cards")
+        sources.append("psutil")
+        set_label_text(self.status_right, "  ·  ".join(sources))
+
+    def _update_info_caption(self, snap: dict, sensors: dict, pcie: dict,
+                             system: dict) -> None:
+        """Caption above the charts; hide the cards this GPU does not report."""
+        source = sensors.get("sensor_source") or "no vendor sensors"
+        name = sensors.get("name") or snap.get("gpu") or "GPU"
+        if self.view is None and len(self.groups) > 1:
+            name = f"All GPUs ({len(self.groups)} cards)"
+        live = self.info_grid.visible_items()   # one source of truth with the layout
+        set_label_text(
+            self.sensor_caption,
+            f"{name}   ·   {len(live)} live charts   ·   source: {source}")
+
+        tx = pcie.get("tx_mbps")
+        if tx is None:
+            tx = sensors.get("pcie_tx_mbps")
+        rx = pcie.get("rx_mbps")
+        if rx is None:
+            rx = sensors.get("pcie_rx_mbps")
+
+        now = time.monotonic()
+        self._card_last = getattr(self, "_card_last", {})
+        availability = {
+            "load": sensors.get("gpu_util") is not None,
+            "mem": True,
+            "temp": sensors.get("temp") is not None,
+            "power": sensors.get("power") is not None,
+            "sm": sensors.get("sm_clock") is not None,
+            "memclk": sensors.get("mem_clock") is not None,
+            "pcie": tx is not None or rx is not None,
+        }
+        cards = {
+            "load": self.card_load, "mem": self.card_mem, "temp": self.card_temp,
+            "power": self.card_power, "sm": self.card_sm,
+            "memclk": self.card_memclk, "pcie": self.card_pcie,
+        }
+        if not self._card_last:
+            for key in cards:
+                self._card_last[key] = now
+        for key, card in cards.items():
+            if availability[key]:
+                self._card_last[key] = now
+            card.setVisible(now - self._card_last.get(key, 0.0) < 6.0)
+
+    def _apply_brand(self) -> None:
+        """Tint the vendor badge and the GPU-load card with the maker's colour.
+
+        Runs after the header text is final (so the combined "MIXED" badge gets a
+        neutral tint) and only touches the stylesheet when the colour changes.
+        """
+        key = self.vendor_badge.text().strip().lower()
+        colour = BRAND_COLORS.get(key, BRAND_NEUTRAL)
+        if getattr(self, "_brand_colour", None) == colour:
+            return
+        self._brand_colour = colour
+        self.vendor_badge.setStyleSheet(
+            "QLabel#Badge { "
+            f"color: {colour}; background: {hex_rgba(colour)}; "
+            f"border: 1px solid {colour}; border-radius: 9px; "
+            "padding: 2px 9px; font-size: 10px; font-weight: 700; }")
+        self.card_load.set_accent(colour)
+
+    def _update_header(self, snap: dict, sensors: dict) -> None:
+        adapter = snap.get("adapter") or {}
+        name = sensors.get("name") or snap.get("gpu") or adapter.get("name") or "GPU"
+        set_label_text(self.gpu_name, name)
+
+        set_label_text(self.vendor_badge, brand_of(name).upper())
+
+        driver = sensors.get("driver") or snap.get("driver") or "--"
+        parts = [f"Driver {driver}", f"Backend {snap.get('backend') or '?'}"]
+        if snap.get("cuda"):
+            parts.append(f"CUDA {snap['cuda']}")
+        bus = adapter.get("pci_address")
+        if isinstance(bus, (list, tuple)) and len(bus) == 3:
+            parts.append(f"PCI {bus[0]:02x}:{bus[1]:02x}.{bus[2]:x}")
+        link = self._pcie_link_label(sensors)
+        if link:
+            parts.append(f"PCIe {link}")
+        set_label_text(self.header_meta, "   ·   ".join(parts))
+
+    def _memory_totals(self, snap: dict, sensors: dict) -> tuple[float | None, float | None]:
+        used = snap.get("vram_used")
+        total = sensors.get("mem_total") or snap.get("vram_total")
+        if used and total and used > total:
+            total = max(total, used)
+        return used, total
+
+    def _update_cards(self, snap: dict, sensors: dict, pcie: dict) -> None:
+        used, total = self._memory_totals(snap, sensors)
+        share = (used / total * 100.0) if (used and total) else None
+
+        load = sensors.get("gpu_util")
+        mem_util = sensors.get("mem_util")
+        self.card_load.set(pct(load), "" if mem_util is None else f"memory controller {mem_util:.0f}%")
+
+        shared = sum(float(p.get("shared_bytes") or 0)
+                     for p in (snap.get("processes") or []))
+        sub = f"of {gb(total)}" + (f"  ·  {share:.0f}%" if share is not None else "")
+        if shared > 64 * MIB:
+            sub += f"  ·  +{gb(shared)} shared"
+        self.card_mem.set(gb(used), sub)
+
+        fan = sensors.get("fan")
+        fan_rpm = sensors.get("fan_rpm")
+        if fan_rpm is not None:
+            fan_text = f"fan {fan_rpm:.0f} RPM"
+        elif fan is not None:
+            fan_text = f"fan {fan:.0f}%"
+        else:
+            fan_text = ""
+        self.card_temp.set(celsius(sensors.get("temp")), fan_text)
+
+        limit = sensors.get("power_limit")
+        self.card_power.set(f"{watts(sensors.get('power'))} W",
+                            "" if not limit else f"limit {limit:.0f} W")
+
+        self.card_sm.set(f"{mhz(sensors.get('sm_clock'))} MHz", "graphics")
+        self.card_memclk.set(f"{mhz(sensors.get('mem_clock'))} MHz", "memory")
+
+        tx_mbps = pcie.get("tx_mbps")
+        rx_mbps = pcie.get("rx_mbps")
+        if tx_mbps is None and rx_mbps is None:
+            # LibreHardwareMonitor reports PCIe throughput too (AMD/Intel)
+            tx_mbps = sensors.get("pcie_tx_mbps")
+            rx_mbps = sensors.get("pcie_rx_mbps")
+        link = self._pcie_link_label(sensors)
+        if tx_mbps is None and rx_mbps is None:
+            self.card_pcie.set("--", link or "no traffic counters")
+        else:
+            self.card_pcie.set(f"{mbps(rx_mbps)} RX / {mbps(tx_mbps)} TX", link)
+
+    @staticmethod
+    def _pcie_link_label(sensors: dict) -> str:
+        gen = sensors.get("pcie_gen")
+        width = sensors.get("pcie_width")
+        gen_max = sensors.get("pcie_gen_max")
+        if not gen or not width:
+            return ""
+        label = f"Gen{gen:.0f} ×{width:.0f}"
+        if gen_max and gen_max > gen:
+            label += f" (max Gen{gen_max:.0f})"
+        return label
+
+    CHART_KEYS = ("load", "mem", "temp", "sm", "memclk", "engine",
+                  "compute", "power", "voltage", "fan", "ram", "pcie")
+
+    def _show_chart(self, key: str, chart, live: bool) -> None:
+        """Hide charts for values this card does not broadcast (6 s hysteresis)."""
+        seen = getattr(self, "_chart_seen", None)
+        if seen is None:
+            seen = {name: time.monotonic() for name in self.CHART_KEYS}
+            self._chart_seen = seen
+        if live:
+            seen[key] = time.monotonic()
+        want = time.monotonic() - seen.get(key, 0.0) < 6.0
+        if chart.isHidden() == want:      # about to change state
+            chart.setVisible(want)
+            grid = getattr(self, "info_grid", None)
+            if grid is not None:
+                grid.refresh()
+
+    def _update_charts(self, groups: list, system: dict) -> None:
+        """Combined view: one series per card. Single view: the rich breakdown."""
+        entries = []
+        for group in groups:
+            merged = merge_cards(group["cards"])
+            entries.append({
+                "label": group["label"],
+                "sensors": merged["sensors"],
+                "pcie": merged["pcie"],
+                "snap": merged["snap"],
+            })
+        live = [entry for entry in entries
+                if any(isinstance(value, (int, float))
+                       for value in entry["sensors"].values())]
+        entries = live or entries
+        mode = "fleet" if len(entries) > 1 else "single"
+        # system-backed GPU memory (WDDM shared) across the cards on screen
+        shared_total = sum(float(p.get("shared_bytes") or 0)
+                           for entry in entries
+                           for p in (entry["snap"].get("processes") or []))
+        self._mem_spill = shared_total > 256 * MIB
+        self._configure_chart_series(entries, mode)
+
+        ram_used, ram_total = system.get("ram_used"), system.get("ram_total")
+        self.chart_ram.push(ram_used / GIB if ram_used else None)
+        if ram_total:
+            self.chart_ram.fixed_max = max(1.0, ram_total / GIB)
+
+        if mode == "single":
+            sensors = entries[0]["sensors"]
+            pcie = entries[0]["pcie"]
+            used, total = self._memory_totals(entries[0]["snap"], sensors)
+            shared = sum(float(p.get("shared_bytes") or 0)
+                         for p in (entries[0]["snap"].get("processes") or []))
+            self.chart_load.push(sensors.get("gpu_util"))
+            self.chart_mem.push_values({"VRAM used": used / GIB if used else None,
+                                        "system RAM": shared / GIB if shared else None})
+            # a spill can exceed the card size; keep the line on the chart
+            self.chart_mem.fixed_max = max(1.0, max(total or 0, shared) / GIB)
+            self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
+                                       if shared > 256 * MIB else "")
+            self.chart_temp.push_values({"GPU": sensors.get("temp"),
+                                         "Hot Spot": sensors.get("hot_spot"),
+                                         "Memory": sensors.get("mem_temp")})
+            self.chart_sm.push(sensors.get("sm_clock"))
+            self.chart_memclk.push(sensors.get("mem_clock"))
+            self.chart_engine.push_values({
+                "Memory controller": sensors.get("mem_util"),
+                "Video engine": sensors.get("video_load"),
+                "Bus interface": sensors.get("bus_load"),
+            })
+            self.chart_compute.push_values({
+                "Compute": sensors.get("compute_load"),
+                "Copy": sensors.get("copy_load"),
+            })
+            self.chart_power.push(sensors.get("power"))
+            self.chart_voltage.push(sensors.get("voltage"))
+            fan_rpm, fan_pct = sensors.get("fan_rpm"), sensors.get("fan")
+            if fan_rpm is not None:
+                self.chart_fan.suffix = " RPM"
+                self.chart_fan.push(fan_rpm)
+            elif fan_pct is not None:
+                self.chart_fan.suffix = " %"
+                self.chart_fan.push(fan_pct)
+            else:
+                self.chart_fan.push(None)
+
+            tx = pcie.get("tx_mbps")
+            if tx is None:
+                tx = sensors.get("pcie_tx_mbps")
+            rx = pcie.get("rx_mbps")
+            if rx is None:
+                rx = sensors.get("pcie_rx_mbps")
+            self.chart_pcie.push(tx, rx)
+            if not self.chart_pcie.values_rx and not self.chart_pcie.values_tx:
+                if sensors.get("sensor_source") == "nvidia-smi":
+                    self.chart_pcie.message = "waiting for nvidia-smi dmon…"
+                elif sensors:
+                    self.chart_pcie.message = "this adapter exposes no PCIe byte counters"
+                else:
+                    self.chart_pcie.message = "no vendor sensor source detected"
+        else:
+            def push_map(chart, getter) -> None:
+                chart.push_values({entry["label"]: getter(entry) for entry in entries})
+
+            push_map(self.chart_load, lambda e: e["sensors"].get("gpu_util"))
+            push_map(self.chart_temp, lambda e: e["sensors"].get("temp"))
+            push_map(self.chart_sm, lambda e: e["sensors"].get("sm_clock"))
+            push_map(self.chart_memclk, lambda e: e["sensors"].get("mem_clock"))
+            push_map(self.chart_engine, lambda e: e["sensors"].get("mem_util"))
+            push_map(self.chart_compute, lambda e: e["sensors"].get("compute_load"))
+            push_map(self.chart_power, lambda e: e["sensors"].get("power"))
+            push_map(self.chart_voltage, lambda e: e["sensors"].get("voltage"))
+            push_map(self.chart_fan,
+                     lambda e: (e["sensors"].get("fan_rpm")
+                                if e["sensors"].get("fan_rpm") is not None
+                                else e["sensors"].get("fan")))
+
+            capacity = 0.0
+            memory_values = {}
+            for entry in entries:
+                used, total = self._memory_totals(entry["snap"], entry["sensors"])
+                memory_values[entry["label"]] = (used / GIB) if used else None
+                capacity += total or 0
+            memory_values["system RAM"] = (shared_total / GIB) if shared_total else None
+            self.chart_mem.push_values(memory_values)   # one call: all series aligned
+            self.chart_mem.fixed_max = max(1.0, max(capacity, shared_total) / GIB)
+            self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
+                                       if shared_total > 256 * MIB else "")
+
+            tx_values, rx_values = [], []
+            for entry in entries:
+                tx = entry["pcie"].get("tx_mbps")
+                if tx is None:
+                    tx = entry["sensors"].get("pcie_tx_mbps")
+                rx = entry["pcie"].get("rx_mbps")
+                if rx is None:
+                    rx = entry["sensors"].get("pcie_rx_mbps")
+                tx_values.append(tx)
+                rx_values.append(rx)
+            total_tx = [value for value in tx_values if value is not None]
+            total_rx = [value for value in rx_values if value is not None]
+            self.chart_pcie.push(sum(total_tx) if total_tx else None,
+                                 sum(total_rx) if total_rx else None)
+            self.chart_fan.suffix = (" RPM" if any(entry["sensors"].get("fan_rpm") is not None
+                                                   for entry in entries) else " %")
+
+        every = [entry["sensors"] for entry in entries]
+
+        def any_value(*keys) -> bool:
+            return any(sensor.get(key) is not None for sensor in every for key in keys)
+
+        self._show_chart("load", self.chart_load, any_value("gpu_util"))
+        self._show_chart("mem", self.chart_mem, True)
+        self._show_chart("temp", self.chart_temp, any_value("temp", "hot_spot", "mem_temp"))
+        self._show_chart("sm", self.chart_sm, any_value("sm_clock"))
+        self._show_chart("memclk", self.chart_memclk, any_value("mem_clock"))
+        self._show_chart("engine", self.chart_engine,
+                         any_value("mem_util", "video_load", "bus_load"))
+        self._show_chart("compute", self.chart_compute,
+                         any_value("compute_load", "copy_load"))
+        self._show_chart("power", self.chart_power, any_value("power"))
+        self._show_chart("voltage", self.chart_voltage, any_value("voltage"))
+        self._show_chart("fan", self.chart_fan, any_value("fan_rpm", "fan"))
+        self._show_chart("ram", self.chart_ram, bool(ram_used))
+        self._show_chart("pcie", self.chart_pcie,
+                         any_value("pcie_tx_mbps", "pcie_rx_mbps")
+                         or any(entry["pcie"].get("tx_mbps") is not None
+                                or entry["pcie"].get("rx_mbps") is not None
+                                for entry in entries))
+
+    def _update_vram_map(self, snap: dict, procs: list) -> None:
+        """The always-on map: whatever holds the most GPU memory right now."""
+        if not procs:
+            self.vram_map.set_map(None, "")
+            return
+        top = max(procs, key=lambda p: (p.get("vram_bytes") or 0)
+                  + (p.get("shared_bytes") or 0))
+        name = top.get("name") or f"PID {top.get('pid')}"
+        dedicated = float(top.get("vram_bytes") or 0)
+        shared = float(top.get("shared_bytes") or 0)
+        system = self.last_payload.get("system") or {}
+        tiles = memory_map_tiles(weights_total=dedicated,
+                                 vram_total=snap.get("vram_total"),
+                                 vram_used=snap.get("vram_used"),
+                                 kv_host=shared,
+                                 ram_used=system.get("ram_used") or 0,
+                                 ram_total=system.get("ram_total"),
+                                 main_label=name, spill_label="shared",
+                                 main_legend="VRAM used")
+        caption = f"{name}: {gb(dedicated)} VRAM"
+        if shared > 64 * MIB:
+            caption += f"  ·  {gb(shared)} in system RAM"
+        if shared > 256 * MIB:
+            caption += "  ·  ⚠ spilling out of VRAM"
+        caption += (f"  ·  {len(procs)} process{'es' if len(procs) != 1 else ''}"
+                    " on this GPU")
+        self.vram_map.set_map(tiles, caption)
+
+    def _update_processes(self, snap: dict) -> None:
+        procs = list(snap.get("processes") or [])
+        procs.sort(key=lambda p: (p.get("vram_bytes") or 0), reverse=True)
+        self._update_vram_map(snap, procs)
+        used, total = self._memory_totals(snap, self._view_sensors)
+
+        rows = procs[:40]
+        pids = [proc.get("pid") for proc in rows]
+        # the Windows process counters only refresh 2/s; repainting 40x7 cells at
+        # 10 Hz bought nothing and made the table feel jittery
+        now = time.monotonic()
+        if (pids == getattr(self, "_table_pids", None)
+                and now - getattr(self, "_table_ts", 0.0) < 0.35):
+            return
+        self._table_ts = now
+
+        attributed = snap.get("attributed") or 0
+        set_label_text(
+            self.proc_caption,
+            f"{len(procs)} process{'es' if len(procs) != 1 else ''} on this GPU   ·   "
+            f"attributed {gb(attributed)} of {gb(used)} used"
+            + (f"   ·   {min(len(procs), 40)} shown" if len(procs) > 40 else ""))
+
+        selected = self._selected_proc()
+        selected_pid = selected.get("pid") if selected else None
+        rebuilt = pids != getattr(self, "_table_pids", None)
+        self.table.blockSignals(True)
+        self.table.setUpdatesEnabled(False)
+        if rebuilt:
+            self.table.setRowCount(len(rows))
+        for row, proc in enumerate(rows):
+            vram = proc.get("vram_bytes") or 0
+            cells = [
+                str(proc.get("pid", "")),
+                proc.get("name") or "",
+                proc.get("kind") or "",
+                human_mem(vram),
+                human_mem(proc.get("shared_bytes")),
+                pct(proc.get("gpu_pct"), 0) if proc.get("gpu_pct") is not None else "--",
+                self._proc_detail(proc),
+            ]
+            for col, text in enumerate(cells):
+                # same rows: mutate the existing items instead of recreating them
+                # on every tick (that flickered badly above ~5 Hz)
+                item = self.table.item(row, col)
+                if item is None:
+                    item = QTableWidgetItem(text)
+                    if col in (0, 2, 3, 4, 5):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    if col in (0, 2):
+                        item.setForeground(QColor(
+                            kind_color(proc.get("kind")) if col == 2 else "#98a2b3"))
+                    self.table.setItem(row, col, item)
+                elif item.text() != text:
+                    item.setText(text)
+                if col == 1:
+                    tip = [f"PID {proc.get('pid')}", proc.get("name") or ""]
+                    if proc.get("committed_bytes"):
+                        tip.append(f"committed {gb(proc.get('committed_bytes'))}")
+                    if proc.get("paged_out_bytes"):
+                        tip.append(f"paged out {gb(proc.get('paged_out_bytes'))}")
+                    if proc.get("ports"):
+                        tip.append("ports " + ", ".join(str(p) for p in proc["ports"]))
+                    item.setToolTip("\n".join(tip))
+                elif col == 6 and text:
+                    item.setToolTip(text)
+        self.table.setUpdatesEnabled(True)
+        self._table_pids = pids
+        self._rows = rows
+        if selected_pid is not None and (rebuilt or not self.table.selectedItems()):
+            for index, proc in enumerate(rows):
+                if proc.get("pid") == selected_pid:
+                    self.table.selectRow(index)
+                    break
+        self.table.blockSignals(False)
+        self._on_proc_selected()
+
+    def _selected_proc(self):
+        model = self.table.selectionModel()
+        if model is None:
+            return None
+        selected = model.selectedRows()
+        if not selected:
+            return None
+        row = selected[0].row()
+        rows_cache = getattr(self, "_rows", [])
+        if 0 <= row < len(rows_cache):
+            return rows_cache[row]
+        return None
+
+    def _on_proc_selected(self) -> None:
+        proc = self._selected_proc()
+        if not proc:
+            set_label_text(
+                self.proc_detail,
+                "Click a row for its full breakdown · double-click an LLM row to open its model")
+            return
+        bits = [f"PID {proc.get('pid')}", proc.get("name") or "", f"{proc.get('kind')}"]
+        bits.append(f"dedicated {human_mem(proc.get('vram_bytes'))}")
+        bits.append(f"shared {human_mem(proc.get('shared_bytes'))}")
+        if proc.get("committed_bytes"):
+            bits.append(f"committed {human_mem(proc['committed_bytes'])}")
+        if proc.get("paged_out_bytes"):
+            bits.append(f"paged out {human_mem(proc['paged_out_bytes'])}")
+        if proc.get("ports"):
+            bits.append("ports " + ", ".join(str(port) for port in proc["ports"]))
+        inside = (proc.get("inside") or "").strip()
+        if inside:
+            bits.append(inside)
+        files = [os.path.basename(f.get("path") or "")
+                 for f in (proc.get("model_files") or [])]
+        files = [name for name in files if name]
+        if files:
+            bits.append(", ".join(files[:2]))
+        set_label_text(self.proc_detail, "   ·   ".join(str(bit) for bit in bits if bit))
+
+    def _on_proc_activated(self, row: int, _column: int) -> None:
+        rows_cache = getattr(self, "_rows", [])
+        if not (0 <= row < len(rows_cache)):
+            return
+        pid = rows_cache[row].get("pid")
+        for index, proc in enumerate(self._llm_procs):
+            if proc.get("pid") == pid:
+                self.model_picker.setCurrentIndex(index)
+                self.tabs.setCurrentWidget(self.model_page)
+                return
+        set_label_text(
+            self.status_left,
+            f"PID {pid} ({rows_cache[row].get('name')}) has no model attribution — "
+            "Model and LLM Insights only apply to LLM processes")
+
+    @staticmethod
+    def _proc_detail(proc: dict) -> str:
+        inside = (proc.get("inside") or "").strip()
+        if inside:
+            return inside
+        files = proc.get("model_files") or []
+        if files:
+            names = [os.path.basename(f.get("path") or "") for f in files[:2]]
+            return ", ".join(n for n in names if n)
+        runtimes = proc.get("runtimes") or []
+        return ", ".join(runtimes)
+
+    # --------------------------------------------------------------- model
+    def _update_model(self, snap: dict) -> None:
+        procs = [p for p in (snap.get("processes") or []) if p.get("llm")]
+        procs.sort(key=lambda p: (p.get("vram_bytes") or 0), reverse=True)
+
+        signature = [(p.get("pid"), (p.get("llm") or {}).get("n_ctx")) for p in procs]
+        previous = [self.model_picker.itemData(i) for i in range(self.model_picker.count())]
+
+        if signature != previous:
+            self.model_picker.blockSignals(True)
+            self.model_picker.clear()
+            for proc in procs:
+                label = self._proc_detail(proc) or f"{proc.get('name')} ({proc.get('pid')})"
+                self.model_picker.addItem(f"{proc.get('name')}  ·  {label}", (proc.get("pid"), (proc.get("llm") or {}).get("n_ctx")))
+            self._llm_index = min(self._llm_index, max(0, len(procs) - 1))
+            if self.model_picker.count():
+                # keep signals blocked: _on_model_pick indexes _llm_procs, which
+                # still holds the previous list until the line below
+                self.model_picker.setCurrentIndex(self._llm_index)
+            self.model_picker.blockSignals(False)
+            log_event("llm view: " + (", ".join(f"{p.get('name')}({p.get('pid')})"
+                                                for p in procs) or "none"))
+
+        self._llm_procs = procs
+        if not procs:
+            set_label_text(self.model_title, "No model detected")
+            set_label_text(
+                self.model_sub,
+                "GPU-Observe reads the command line, the loaded GGUF header and the LLM "
+                "server's API to attribute VRAM to weights, KV cache and runtime. Start an "
+                "LLM (LM Studio, llama.cpp, vLLM, …) and this tab fills in automatically.")
+            for cell in self._model_cells.values():
+                set_label_text(cell, "--")
+            set_label_text(self.model_notes, "")
+            self.model_picker.setEnabled(False)
+            return
+
+        self.model_picker.setEnabled(True)
+        self._llm_index = min(self.model_picker.currentIndex(), len(procs) - 1)
+        self._render_model(procs[self._llm_index], snap)
+
+    def _on_model_pick(self, index: int) -> None:
+        if 0 <= index < len(self._llm_procs):
+            self._llm_index = index
+            snap = self._view_snap
+            self._render_model(self._llm_procs[index], snap)
+
+    def _render_model(self, proc: dict, snap: dict) -> None:
+        llm = proc.get("llm") or {}
+        models = llm.get("models") or []
+        model = models[0] if models else {}
+
+        title = model.get("name") or self._proc_detail(proc) or proc.get("name") or "Model"
+        if model.get("quant"):
+            title = f"{title}  ·  {model['quant']}"
+        set_label_text(self.model_title, title)
+
+        sub_bits = []
+        if model.get("label"):
+            sub_bits.append(model["label"])
+        sub_bits.append(f"PID {proc.get('pid')} · {proc.get('name')}")
+        if proc.get("vram_bytes"):
+            sub_bits.append(f"{gb(proc['vram_bytes'])} VRAM")
+        if proc.get("shared_bytes"):
+            sub_bits.append(f"{gb(proc['shared_bytes'])} in system RAM")
+        set_label_text(self.model_sub, "   ·   ".join(sub_bits))
+
+        # Placement needs the live occupancy, which the worker payload does not
+        # carry: without it the whole reserved pool would count as used.
+        live = self.last_payload.get("llm_live") or {}
+        kv_per_token = llm.get("kv_bytes_per_token")
+        tokens = live.get("tokens_cached")
+        kv_used = (kv_per_token * tokens) if (kv_per_token and tokens) else None
+        segments = llm_segments(llm, proc.get("vram_bytes"), proc.get("shared_bytes"),
+                                kv_used_bytes=kv_used)
+        params = model.get("params")
+        params_txt = f"{params / 1e9:.2f} B" if params else "--"
+        kv = llm.get("kv_bytes_per_token")
+        kv_txt = f"{kv / 1024:.1f} KiB/token" if kv else "--"
+        server = llm.get("server") or {}
+        server_port = server.get("port") if isinstance(server, dict) else None
+        if server_port is None and proc.get("ports"):
+            server_port = proc["ports"][0]
+        ctx = llm.get("n_ctx")
+        evidence = llm.get("server_source") or llm.get("log_source") or "process scan"
+
+        cells = {
+            "Architecture": model.get("arch") or "--",
+            "Quantisation": model.get("quant") or "--",
+            "Parameters": params_txt,
+            "Layers": str(model.get("layers") or "--"),
+            "Context": f"{ctx:,}" if ctx else "--",
+            "KV per token": kv_txt,
+            "Server": f"port {server_port}" if server_port else "--",
+            "Evidence": str(evidence),
+        }
+        for key, value in cells.items():
+            set_label_text(self._model_cells[key], value)
+
+        notes = []
+        cpu_weights = sum(s["bytes"] for s in segments if s.get("kind") == "weights_cpu")
+        host_kv = sum(s["bytes"] for s in segments if s.get("kind") == "kv_host")
+        if cpu_weights > 512 * MIB:
+            notes.append(f"⚠ {gb(cpu_weights)} of weights run on the CPU")
+        if host_kv > 512 * MIB:
+            notes.append(f"⚠ {gb(host_kv)} of the KV cache is in system RAM")
+        flags = llm.get("flags") or {}
+        for key in ("ctx", "ctk", "ctv", "n_gpu_layers", "n_batch",
+                    "flash_attn", "tensor_split"):
+            if flags.get(key) is not None:
+                notes.append(f"{key}={flags[key]}")
+        if llm.get("n_ctx") and model.get("ctx_train"):
+            notes.append(f"trained ctx {model['ctx_train']:,}")
+        notes.extend(str(note) for note in (llm.get("notes") or []))
+        if proc.get("engine_unavailable_reason"):
+            notes.append(proc["engine_unavailable_reason"])
+        if snap.get("memory_note"):
+            notes.append(str(snap["memory_note"]))
+        set_label_text(self.model_notes, "   ·   ".join(notes))
+
+    # --------------------------------------------------------------- LLM insights
+    def _update_llm_insights(self, snap: dict) -> None:
+        """Render live server state (probed from /slots) and the per-layer estimate."""
+        procs = [p for p in (snap.get("processes") or []) if p.get("llm")]
+        procs.sort(key=lambda p: (p.get("vram_bytes") or 0), reverse=True)
+
+        if not procs:
+            set_label_text(
+                self.llm_caption,
+                "No LLM process found on any GPU. Start a model (LM Studio, llama.cpp, vLLM) and "
+                "this tab shows its KV-cache pool, token throughput and per-layer footprint.")
+            for card in (self.llm_card_kv, self.llm_card_tokens, self.llm_card_gen,
+                         self.llm_card_prompt, self.llm_card_slots):
+                card.set("--", "")
+            self.memory_map.set_map(None, "")
+            set_label_text(self.llm_notes, "")
+            return
+
+        proc = procs[0]
+        llm = proc.get("llm") or {}
+        server = llm.get("server") or {}
+        model = (llm.get("models") or [{}])[0]
+        flags = llm.get("flags") or {}
+        live = self.last_payload.get("llm_live") or {}
+        n_ctx = llm.get("n_ctx") or server.get("n_ctx") or 0
+        kv_per_token = llm.get("kv_bytes_per_token")
+        layers = model.get("layers") or 0
+
+        # total weights, not the segment: `segments` only holds the GPU share
+        weights_bytes = model.get("size_bytes") or model.get("gpu_weight_bytes")
+
+        kv_pool_bytes = kv_per_token * n_ctx if (kv_per_token and n_ctx) else None
+
+        # KV occupancy: the live /slots probe wins, then any server gauge
+        kv_usage = live.get("kv_usage_pct")
+        if kv_usage is None:
+            kv_usage = server.get("kv_cache_usage")
+            if isinstance(kv_usage, (int, float)) and kv_usage <= 1.0:
+                kv_usage = kv_usage * 100.0
+        kv_usage = float(kv_usage) if isinstance(kv_usage, (int, float)) else None
+
+        tokens_cached = live.get("tokens_cached")
+        if tokens_cached is None and kv_usage is not None and n_ctx:
+            tokens_cached = int(round(n_ctx * kv_usage / 100.0))
+        kv_used_bytes = (kv_per_token * tokens_cached
+                         if (kv_per_token and tokens_cached) else None)
+
+        gen = live.get("gen_tok_s") or server.get("gen_tok_s")
+        prompt = live.get("prompt_tok_s") or server.get("prompt_tok_s")
+        slots_busy = live.get("slots_busy")
+        if slots_busy is None:
+            slots_busy = server.get("slots_busy")
+        slots_total = live.get("slots_total") or server.get("slots_total")
+        running = live.get("requests_running")
+        if running is None:
+            running = server.get("requests_running")
+        prefix = live.get("prefix_cache_pct")
+
+        bits = []
+        if server.get("kind"):
+            bits.append(str(server["kind"]))
+        if server.get("url"):
+            bits.append(str(server["url"]))
+        if model.get("name"):
+            bits.append(str(model["name"]))
+        if n_ctx:
+            bits.append(f"ctx {n_ctx:,}")
+        if kv_per_token:
+            dtype = flags.get("ctk") or flags.get("ctv")
+            bits.append(f"KV {kv_per_token / 1024:.0f} KiB/token" + (f" ({dtype})" if dtype else ""))
+        if layers:
+            bits.append(f"{layers} layers")
+        bits.append("live via /slots" if live.get("source") else "server reports no live gauges")
+        set_label_text(self.llm_caption, "   ·   ".join(bits))
+
+        kv_sub = f"of {gb(kv_pool_bytes)} pool" if kv_pool_bytes else "pool size unknown"
+        if prefix is not None:
+            kv_sub += f"   ·   prefix cache {prefix:.0f}%"
+        self.llm_card_kv.set(pct(kv_usage, 1), kv_sub)
+
+        self.llm_card_tokens.set(
+            f"{int(tokens_cached):,}" if tokens_cached is not None else "--",
+            f"of {n_ctx:,} tokens" if n_ctx else "not reported",
+        )
+        reachable = bool(live.get("source"))
+        if gen:
+            self.llm_card_gen.set(f"{gen:.1f} tok/s", "decode phase")
+        else:
+            self.llm_card_gen.set("idle" if reachable else "--",
+                                  "decode phase" if reachable else "no live gauges")
+        if prompt:
+            self.llm_card_prompt.set(f"{prompt:.0f} tok/s", "prefill phase")
+        else:
+            self.llm_card_prompt.set("idle" if reachable else "--",
+                                     "prefill phase" if reachable else "no live gauges")
+        busy_txt = "--" if slots_busy is None else f"{slots_busy:g}"
+        total_txt = "--" if not slots_total else f"{slots_total:g}"
+        slot_sub = "busy / total"
+        if running is not None:
+            slot_sub += f"   ·   {running:g} running"
+        self.llm_card_slots.set(f"{busy_txt} / {total_txt}", slot_sub)
+
+        # when the server is live but idle, record 0 so the timeline stays continuous
+        idle_zero = 0.0 if reachable else None
+        self.kv_util_chart.push(kv_usage)
+        self.gen_tok_chart.push(gen if gen is not None else idle_zero)
+        self.prompt_tok_chart.push(prompt if prompt is not None else idle_zero)
+
+        # Only KV that is actually resident competes with the weights for VRAM,
+        # so the auto-fit estimate must not subtract the whole (reserved) pool.
+        split = offload_split(flags, layers, weights_bytes=weights_bytes,
+                              vram_bytes=proc.get("vram_bytes"),
+                              overhead_bytes=min(kv_pool_bytes or 0, kv_used_bytes or 0),
+                              ready=reachable)
+        weights_in_vram = weights_bytes
+        if split["known"] and split["total"]:
+            weights_in_vram = (weights_bytes or 0) * split["gpu"] / split["total"]
+        placement = kv_placement(kv_pool_bytes, weights_in_vram, proc.get("vram_bytes"))
+        # Prefer what the driver actually reports (shared GPU memory) over the
+        # theoretical overflow: untouched pool pages cost no system RAM, so the
+        # estimate would paint a 15 GB spill where the driver sees 3.5 GB.
+        host_used = min(kv_used_bytes or 0, proc.get("shared_bytes") or 0)
+
+        if layers and (weights_bytes or kv_pool_bytes):
+            weights_cpu = ((weights_bytes or 0) * split["cpu"] / split["total"]
+                           if split["known"] and split["total"] else 0.0)
+            # snap["vram_total"] is the view's capacity; exact for the single-card
+            # view the LLM view opens on, summed when "All GPUs" is selected.
+            system = self.last_payload.get("system") or {}
+            ram_total = system.get("ram_total")
+            ram_used = system.get("ram_used") or 0
+            tiles = memory_map_tiles(weights_total=weights_bytes or 0,
+                                     weights_cpu=weights_cpu,
+                                     kv_used=kv_used_bytes or 0,
+                                     kv_pool=kv_pool_bytes or 0,
+                                     vram_total=snap.get("vram_total"),
+                                     vram_used=proc.get("vram_bytes"),
+                                     kv_host=host_used,
+                                     ram_used=ram_used,
+                                     ram_total=ram_total)
+            caption = f"{gb(weights_bytes)} weights"
+            if kv_pool_bytes:
+                caption += (f"  ·  {gb(kv_used_bytes or 0)} of {gb(kv_pool_bytes)} "
+                            "KV in use")
+            if host_used > 512 * MIB:
+                share = (f" ({host_used / ram_total * 100:.0f}% of system RAM)"
+                         if ram_total else "")
+                caption += f"  ·  {gb(host_used)} of it in system RAM{share}"
+            if split["known"] and split["cpu"]:
+                approx = "≈" if split.get("estimated") else ""
+                caption += (f"  ·  {approx}{split['cpu']}/{split['total']} layers on CPU"
+                            f" (~{gb(weights_cpu)} in system RAM)")
+            self.memory_map.set_map(tiles, caption, layers=int(layers))
+        else:
+            self.memory_map.set_map(None, "")
+
+        notes = []
+        if live.get("error"):
+            notes.append("⚠ " + str(live["error"]))
+        if split["known"] and split["cpu"] and weights_bytes and layers:
+            spilled = (weights_bytes / layers) * split["cpu"]
+            if split.get("estimated"):
+                notes.append(f"⚠ ≈{split['cpu']} of {split['total']} layers run on the CPU "
+                             f"(estimated from VRAM) — ~{gb(spilled)} of weights "
+                             "live in system memory")
+            else:
+                notes.append(f"⚠ {split['cpu']} of {split['total']} layers run on the CPU "
+                             f"— ~{gb(spilled)} of weights live in system memory")
+        shared = proc.get("shared_bytes") or 0
+        spill = placement["host"] if placement["known"] else 0.0
+        if shared > 512 * MIB:
+            note = f"⚠ {gb(shared)} of GPU memory is backed by system RAM"
+            if spill > 512 * MIB:
+                note += (f" — the {gb(placement['pool'])} KV pool does not fit in the "
+                         f"{gb(placement['headroom'])} left after weights")
+            notes.append(note)
+        elif spill > 512 * MIB:
+            notes.append(f"⚠ the {gb(placement['pool'])} KV pool does not fit in the "
+                         f"{gb(placement['headroom'])} left after weights - the surplus "
+                         "is backed by system memory")
+        notes.extend(str(note) for note in (llm.get("notes") or []))
+        set_label_text(self.llm_notes, "   ·   ".join(notes))
+
+    # ------------------------------------------------------------- closing
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """Stop threads *and* the sensor helper: the collector's teardown can
+        take seconds, so the helper is stopped directly, not via the worker."""
+        log_event("window closing")
+        download = getattr(self, "_update_download", None)
+        if download is not None and download.isRunning():
+            download.cancel()
+            download.wait(3000)
+        try:
+            self.worker.stop()
+            self.worker.stop_helper()
+            self.worker.wait(8000)
+        finally:
+            super().closeEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="GPU-Observe — live GPU observability.")
+    ap.add_argument("--gpu", type=int, default=None,
+                    help="show only this adapter (default: every GPU combined)")
+    ap.add_argument("-i", "--interval", type=float, default=None,
+                    help="sampling interval in seconds (default: last used, minimum 0.1)")
+    ap.add_argument("--once", action="store_true", help="print one sample as JSON and exit (no window)")
+    ap.add_argument("--shot", metavar="PATH",
+                    help="save a PNG of the window to PATH after a few seconds, then exit")
+    ap.add_argument("--tab", type=int, default=0,
+                    help="tab to show with --shot: 0 info, 1 vram insights, 2 llm insights")
+    ap.add_argument("--shot-delay", type=float, default=4.0,
+                    help="seconds to wait before --shot (default 4)")
+    ap.add_argument("--out", metavar="PATH",
+                    help="with --once: write the JSON snapshot to PATH")
+    ap.add_argument("--no-nvidia", action="store_true",
+                    help="ignore nvidia-smi and use the bundled sensor helper "
+                         "(AMD/Intel machines, or support diagnostics)")
+    return ap.parse_args(argv)
+
+
+def print_once(gpu_index: int = 0, out_path: str | None = None) -> int:
+    """Headless sanity check: one helper sample plus nvidia-smi, no GUI."""
+    smi = NvidiaSmi()
+    host = SystemSampler()
+    collector = SensorHost(0.5)
+    collector.start()
+
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline and not (collector.gpus and collector.proc_rows
+                                               and collector.adapters_payload):
+        time.sleep(0.2)
+
+    live = {}
+    for rows in (collector.proc_rows or {}).values():
+        for row in rows:
+            info = llm_process_info(row.get("pid") or 0)
+            url = (info.get("server") or {}).get("url")
+            if not url:
+                continue
+            probe = LlmProbe(url, find_api_key(row["pid"]))
+            probe.start()
+            wait_until = time.monotonic() + 3.0
+            while time.monotonic() < wait_until and probe.source is None:
+                time.sleep(0.2)
+            probe.stop()
+            probe.wait(1500)
+            live = dict(probe.latest)
+            break
+        if live:
+            break
+
+    payload = {
+        "gpus": collector.gpus,
+        "adapters": collector.adapters_payload,
+        "adapter_memory": collector.adapter_memory,
+        "processes": collector.proc_rows,
+        "sensors": smi.query(gpu_index),
+        "system": host.sample(),
+        "llm_live": live,
+    }
+    collector.stop()
+    collector.wait(3000)
+
+    text = json.dumps(payload, indent=2, default=str)
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        print("wrote " + out_path)
+    else:
+        print(text)
+    return 0
+
+
+def require_64bit(show_dialog: bool = True) -> bool:
+    """The shipped app is x64-only: the helper's LibreHardwareMonitor build is
+    PE32+ and cannot load in a 32-bit process.
+
+    Source runs are only warned (a 32-bit interpreter just gets no sensors); a
+    packaged build that ends up 32-bit is a packaging bug and refuses to start.
+    """
+    if struct.calcsize("P") == 8:
+        return True
+    text = (f"{APP_NAME} requires 64-bit Python: the sensor helper and its "
+            "LibreHardwareMonitor build are x64-only.")
+    log_event(f"32-bit interpreter detected ({sys.version.split()[0]})")
+    if not getattr(sys, "frozen", False):
+        try:
+            sys.stderr.write("warning: " + text + "\n")
+        except Exception:
+            pass
+        return True
+    if not show_dialog:            # --once: fail fast instead of blocking
+        return False
+    try:
+        from PyQt6.QtWidgets import QMessageBox
+        if QApplication.instance() is None:
+            QApplication([])
+        QMessageBox.critical(None, APP_NAME, text)
+    except Exception:
+        pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Updates (GitHub Releases)
+# ---------------------------------------------------------------------------
+
+def version_tuple(text: str) -> tuple:
+    """'v0.3.1' / '0.3.1-beta' -> (0, 3, 1); anything unusable -> (0,)."""
+    numbers = re.findall(r"\d+", str(text or ""))
+    return tuple(int(part) for part in numbers[:3]) or (0,)
+
+
+def is_newer(latest: str, current: str = VERSION_FULL) -> bool:
+    return version_tuple(latest) > version_tuple(current)
+
+
+def pick_update_asset(release: dict) -> dict | None:
+    """The EXE the release workflow attached, if there is one."""
+    for asset in (release or {}).get("assets") or []:
+        if asset.get("name") == UPDATE_ASSET:
+            return asset
+    return None
+
+
+def fetch_latest_release(repo: str = GITHUB_REPO, timeout: float = 6.0) -> dict:
+    request = urllib.request.Request(
+        UPDATE_API.format(repo=repo),
+        headers={"User-Agent": f"{APP_NAME}/{VERSION_FULL}",
+                 "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", "replace"))
+
+
+class UpdateCancelled(Exception):
+    """Raised when the user cancels a download."""
+
+
+def download_asset(url: str, target: str, progress=None, timeout: float = 30.0,
+                   cancelled=None) -> None:
+    """Stream a release asset to *target*; refuses anything that is not the app.
+
+    ``cancelled`` is polled between chunks so the progress dialog's Cancel
+    button can stop a slow download instead of waiting it out.
+    """
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"{APP_NAME}/{VERSION_FULL}"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        with open(target, "wb") as handle:
+            while True:
+                if cancelled is not None and cancelled():
+                    raise UpdateCancelled()
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                done += len(chunk)
+                if progress is not None and total:
+                    progress(min(100, done * 100 // total))
+    if os.path.getsize(target) < 5 * 1024 * 1024:
+        raise ValueError("downloaded file is too small to be the app")
+
+
+class UpdateCheck(QThread):
+    """One GitHub API call, off the UI thread."""
+
+    found = pyqtSignal(dict)
+    nothing = pyqtSignal(str)
+
+    def run(self) -> None:  # noqa: D401
+        log_event(f"update: checking {GITHUB_REPO}")
+        try:
+            release = fetch_latest_release()
+        except Exception as exc:
+            log_event(f"update: check failed ({type(exc).__name__}: {exc})")
+            self.nothing.emit("")
+            return
+        tag = str(release.get("tag_name") or "")
+        if is_newer(tag):
+            log_event(f"update: {tag} available (running {VERSION_FULL})")
+            self.found.emit(release)
+        else:
+            log_event(f"update: up to date (latest {tag or '?'})")
+            self.nothing.emit(tag)
+
+
+class UpdateDownload(QThread):
+    """Download the release EXE into %TEMP% and report where it landed."""
+
+    progress = pyqtSignal(int)
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, url: str, parent=None) -> None:
+        super().__init__(parent)
+        self.url = url
+        self._stop = threading.Event()
+
+    def cancel(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:  # noqa: D401
+        target = os.path.join(tempfile.gettempdir(), "GPU-Observe-update.exe")
+        try:
+            download_asset(self.url, target, self.progress.emit,
+                           cancelled=self._stop.is_set)
+        except UpdateCancelled:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            log_event("update: download cancelled")
+            self.cancelled.emit()
+            return
+        except Exception as exc:
+            log_event(f"update: download failed ({type(exc).__name__}: {exc})")
+            self.failed.emit(str(exc))
+            return
+        log_event(f"update: downloaded to {target}")
+        self.done.emit(target)
+
+
+SWAP_SCRIPT = r"""param([int]$ProcessId, [string]$Source, [string]$Target)
+# Windows locks a running exe: wait for the old process, swap, relaunch.
+try { Wait-Process -Id $ProcessId -Timeout 30 -ErrorAction SilentlyContinue } catch {}
+Start-Sleep -Milliseconds 800
+try {
+    Copy-Item -LiteralPath $Source -Destination $Target -Force
+    Start-Process -FilePath $Target
+} catch {
+    Add-Content -LiteralPath "$env:TEMP\gpu-observe-update.log" -Value $_.Exception.Message
+}
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+"""
+
+
+def install_update(new_exe: str) -> bool:
+    """Swap the running EXE for *new_exe* once this process exits.
+
+    The replacement cannot happen in-process (the binary is locked), so a
+    detached PowerShell script waits for our PID, copies the new build over the
+    old one, relaunches it and deletes itself. Returns False for a source run.
+    """
+    if not getattr(sys, "frozen", False):
+        return False
+    script_path = os.path.join(tempfile.gettempdir(), "gpu-observe-update.ps1")
+    with open(script_path, "w", encoding="utf-8") as handle:
+        handle.write(SWAP_SCRIPT)
+    subprocess.Popen(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", script_path,
+         "-ProcessId", str(os.getpid()),
+         "-Source", new_exe, "-Target", sys.executable],
+        creationflags=NO_WINDOW, close_fds=True)
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    install_crash_handler()
+    install_qt_logging()
+    args = parse_args(argv)
+    log_event(f"start {APP_NAME} {VERSION_FULL} python={sys.version.split()[0]} "
+              f"frozen={getattr(sys, 'frozen', False)} build={build_stamp()}")
+    if not require_64bit(show_dialog=not args.once):
+        return 2
+    if args.no_nvidia:
+        # force the AMD/Intel fallback path (support diagnostics on NVIDIA boxes)
+        os.environ["GPUTASKMAN_GUI_NO_NVIDIA"] = "1"
+    if args.once:
+        return print_once(args.gpu or 0, args.out)
+
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName(APP_NAME)
+    icon = icon_path()
+    if icon:
+        app.setWindowIcon(QIcon(icon))
+    app.setFont(QFont("Segoe UI", 9))
+    window = MainWindow(args.gpu, args.interval)
+    window.headless = bool(args.shot)      # no update prompt in screenshot runs
+    app.aboutToQuit.connect(lambda: log_event("event loop finished"))
+    window.show()
+
+    if args.shot:
+        def grab() -> None:
+            if 0 <= args.tab < window.tabs.count():
+                window.tabs.setCurrentIndex(args.tab)
+                QApplication.processEvents()
+
+            def save() -> None:
+                window.grab().save(args.shot)
+                print(f"saved {args.shot}")
+                window.close()
+                QApplication.quit()
+
+            QTimer.singleShot(700, save)
+
+        QTimer.singleShot(int(max(0.5, args.shot_delay) * 1000), grab)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

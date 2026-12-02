@@ -1,0 +1,60 @@
+#!/bin/sh
+# GPU Observe pre-push gate.
+#
+# Installed by  tools\install-hooks.ps1  (which sets core.hooksPath).
+#
+# Two things happen before anything leaves this machine:
+#   1. pushing is opt-in - it only proceeds when the user has said so and the
+#      command carries GPU_OBSERVE_PUSH_APPROVED=1 (local commits are always ok);
+#   2. tools/preflight.py must pass, in --release mode when a v* tag is pushed.
+#
+# Bypass once with:  GPU_OBSERVE_PUSH_APPROVED=1 git push
+# Skip checks too:   GPU_OBSERVE_PUSH_APPROVED=1 SKIP_PREFLIGHT=1 git push
+set -u
+
+if [ "${GPU_OBSERVE_PUSH_APPROVED:-0}" != "1" ]; then
+    echo "" >&2
+    echo "push blocked: publishing to GitHub needs the user's explicit go-ahead." >&2
+    echo "Local commits are fine; ask first, then push with:" >&2
+    echo "    GPU_OBSERVE_PUSH_APPROVED=1 git push" >&2
+    echo "" >&2
+    exit 1
+fi
+
+if [ "${SKIP_PREFLIGHT:-0}" = "1" ]; then
+    echo "preflight: skipped (SKIP_PREFLIGHT=1)"
+    exit 0
+fi
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$root" || exit 0
+
+# stdin: <local ref> <local sha> <remote ref> <remote sha>, one line per ref
+mode=""
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+    case "$remote_ref" in
+        refs/tags/v*) mode="--release" ;;
+    esac
+done
+
+if command -v py >/dev/null 2>&1; then
+    PY="py -3.13"
+elif command -v python3 >/dev/null 2>&1; then
+    PY="python3"
+elif command -v python >/dev/null 2>&1; then
+    PY="python"
+else
+    echo "preflight: no Python interpreter found - skipping (set SKIP_PREFLIGHT=1 to silence)" >&2
+    exit 0
+fi
+
+# shellcheck disable=SC2086  # PY holds "py -3.13", so it must word-split
+$PY tools/preflight.py $mode
+status=$?
+if [ "$status" -ne 0 ]; then
+    echo "" >&2
+    echo "push aborted by preflight (see the failures above)." >&2
+    echo "Fix them, or bypass once with:" >&2
+    echo "    GPU_OBSERVE_PUSH_APPROVED=1 SKIP_PREFLIGHT=1 git push" >&2
+fi
+exit "$status"

@@ -1,0 +1,255 @@
+# Architecture
+
+GPU Observe is a single-file PyQt6 window on top of a tiny C# sensor helper.
+This document is the map: what runs where, how data reaches the screen, and how
+a release is built, installed and updated. Day-to-day rules for changing the
+code live in [AGENTS.md](AGENTS.md); this file is the newcomer's tour.
+
+---
+
+## 1. What runs where
+
+```
+┌───────────────────────────── GPU-Observe.exe (PyQt6) ─────────────────────────────┐
+│                                                                                   │
+│  SensorHost (QThread) ── spawns ──▶ helper/sensor-host.exe (C#, x64, no window)    │
+│        ▲  reads "DATA {json}" lines │  LibreHardwareMonitorLib: NVAPI/ADL/IGCL     │
+│        │                            │  DXGI adapters + VRAM, PDH GPU counters      │
+│  NvidiaSmi / PcieDmon (QThreads) ───┘  (one-shot queries / dmon streaming)         │
+│                                                                                   │
+│  SystemSampler (psutil)  ─┐                                                       │
+│  LlmProbe (QThread)      ─┼──▶  MonitorWorker (QThread)                           │
+│    HTTP /slots + cmdline ┘        merges adapters → cards, attaches processes,    │
+│                                   emits one payload per interval (pyqtSignal)     │
+│                                              │                                    │
+│                                              ▼                                    │
+│                                   MainWindow.on_data                              │
+│                     charts · cards · memory maps · tables · model details         │
+└───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+There is **no kernel driver**. Everything the helper reads comes from vendor
+user-mode APIs (NVAPI / ADL / IGCL) and Windows' own GPU performance counters.
+The helper is a child process and dies with the app.
+
+## 2. Repository map
+
+| Path | Role |
+|---|---|
+| `gpu_observe.py` | The whole application: collector threads, widgets, updater, CLI |
+| `helper/sensor_host.cs` | C# 5 collector; prints one `DATA {…}` JSON line per sample |
+| `helper/sensor-host.exe` | Compiled collector (`/platform:x64`) |
+| `helper/*.dll` | LibreHardwareMonitorLib and dependencies (MPL-2.0, unmodified) |
+| `tools/build-helper.bat` | Compiles the helper with Windows' `csc.exe` |
+| `tools/build-app.bat` | PyInstaller one-file build → `dist\GPU-Observe.exe` |
+| `install/install.ps1` | Per-user installer: latest release, shortcuts, uninstall entry |
+| `tests/test_gpu_observe.py` | Pure-function test suite (no GPU, no Qt window needed) |
+| `.github/workflows/build.yml` | CI: pyflakes + tests, build, verify x64, publish on `v*` tags |
+| `docs/` | Screenshots used by the README |
+| `AGENTS.md` | Working rules and gotchas for agents/contributors |
+| `TESTING.md` | Manual checklist for handing a build to a tester |
+| `CHANGELOG.md` | User-visible changes per release |
+
+## 3. Data pipeline
+
+1. **SensorHost** spawns `sensor-host.exe <interval-ms>` with
+   `CREATE_NO_WINDOW`, reads stdout line by line and keeps the last sample.
+   Lines not starting with `DATA ` are ignored (the library occasionally logs).
+2. **NvidiaSmi** supplies values LHM does not expose on NVIDIA (power limit,
+   PCIe link speed, driver version). **PcieDmon** streams PCIe byte counters.
+3. **MonitorWorker** runs on its own thread at the user's interval. It:
+   - merges the helper's GPUs with the vendor data per adapter,
+   - walks the per-process GPU counters into process rows (dedicated/shared
+     bytes, GPU %), including the LLM process detection (`llama-server`,
+     `vllm`, LM Studio's runtime),
+   - asks **LlmProbe** for live `llama.cpp` gauges over HTTP (`/slots`),
+   - emits **one payload** – see the contract in [AGENTS.md](AGENTS.md).
+4. **MainWindow.on_data** groups identical adapters (SLI/NVLink), applies the
+   selected view (`All GPUs` or one card), and updates the three tabs.
+
+The UI never blocks on collection: every source is a thread, every update is a
+signal, and missing values are dropped rather than shown as `--`.
+
+## 4. UI structure
+
+Three tabs, all driven by the same payload:
+
+| Tab | What it answers |
+|---|---|
+| **Info** | "What is this card doing?" One chart per value the card broadcasts, in an adaptive grid that re-flows instead of scrolling. The VRAM chart is also the spill alarm: a red line and a solid "⚠ Warning: VRAM capacity exceeded" chip when system-backed memory exceeds 256 MiB. |
+| **VRAM Insights** | "Where did the VRAM go?" A live memory map (biggest GPU process vs everything else; a VRAM bar above a system-RAM bar) and the process table. Needs no model, so it is never blank. |
+| **LLM Insights** | "What is the model doing?" KV occupancy, throughput, the model's memory map, and the GGUF details panel at the bottom. |
+
+### Memory map maths
+
+`memory_map_tiles()` (pure, unit-tested) produces two bars scaled to their own
+capacities:
+
+- **VRAM row** – weights (blue) + KV held in VRAM (violet) + other apps (grey) +
+  free. The fill uses the driver's measured dedicated usage; the weights/KV
+  *split* is derived because no driver reports it.
+- **SYSTEM RAM row** – the model's spill (KV in red, CPU-resident weights in
+  amber) + other apps + free, scaled to `system.ram_total`.
+
+The card's capacity is the one exact number, so it is authoritative; the caption
+always quotes the *measured* numbers (the driver pages some memory without
+itemising it, so the two can differ slightly).
+
+## 5. Build, release, update
+
+### Local build
+
+```bat
+build.bat                  :: finds Python, installs deps, builds all three below
+tools\build-helper.bat     :: C# helper -> helper\sensor-host.exe
+tools\build-app.bat        :: PyInstaller one-file -> dist\GPU-Observe.exe, then the Setup EXE
+tools\build-installer.bat  :: Inno Setup -> dist\GPU-Observe-<version>.<build>-Setup.exe
+```
+
+`build-installer.bat` reads `APP_VERSION` (via `tools/version.py`), needs Inno
+Setup 6 (`ISCC.exe` on PATH or in Program Files; override with `ISCC=…`) and
+refuses to run until the portable EXE exists. Both builds take the icon from
+`assets/gpu-observe.ico` (`--icon` for PyInstaller, `SetupIconFile` for Inno).
+Edit `assets/gpu-observe.svg` and re-export the ICO (16/24/32/48/64/128/256
+frames) if you change it.
+
+`build-app.bat` refuses a 32-bit interpreter: Qt 6 has no 32-bit Windows builds
+and LibreHardwareMonitorLib is a PE32+ assembly. The EXE embeds the helper, Qt,
+Python and the licence texts; it writes `gpu-observe.ini` and
+`gpu-observe.log` next to itself on first run.
+
+### The gate
+
+`tools/preflight.py` is the single "is this ready to publish?" command. The git
+hook, CI and the release flow all call it instead of re-implementing checks.
+
+| Mode | Adds |
+|---|---|
+| `py -3.13 tools/preflight.py` | everything, including local git state (clean tree, in sync with `origin/main`) |
+| `--ci` | drops the developer-machine checks - the step `build.yml` runs |
+| `--release` | nothing uncommitted, `APP_VERSION` is the newest CHANGELOG section, the newest `v<version>.<build>` tag points at HEAD |
+| `--artifacts` | `dist\GPU-Observe.exe` and the Setup EXE exist, report `APP_VERSION`, and are newer than their inputs |
+| `--no-tests` | skips pyflakes + pytest (fast edit loop) |
+
+Always checked: 64-bit interpreter, the files the build and release need,
+version agreement (`APP_VERSION`, `version_info.txt`, CHANGELOG, README,
+installer), **no stale version literal** (every `x.y.z` in the shipped text files
+must be `APP_VERSION`, so an old release number cannot sit in the docs or the
+Inno header after a bump; history, tests and third-party versions are
+allowlisted), one repository slug everywhere, no build output or runtime state
+in git, README links, code invariants (PyQt6 only, the diagnostics strings, the
+x64 guard) and that `build.yml` still runs the gate and still attaches the
+release assets.
+
+`.githooks/pre-push` (installed by `tools\install-hooks.ps1`, which sets
+`core.hooksPath`) runs the gate before every push, and switches to `--release`
+when a `v*` tag is being pushed. Bypass once with `SKIP_PREFLIGHT=1 git push`.
+The gate's own helpers are unit-tested in `tests/test_preflight.py`.
+
+### CI
+
+`.github/workflows/build.yml` runs the gate (`preflight.py --ci`, which includes
+pyflakes and pytest) and the tag/version guard on every push/PR, builds
+the EXE, verifies the PE machine type of both the app and the helper, takes a
+`--once` snapshot, installs Inno Setup and builds the Setup EXE, then uploads
+both artifacts. On a `v*` tag it attaches `GPU-Observe.exe` (what the updater
+downloads), the Setup EXE, the PowerShell installer and the licence to a GitHub
+Release.
+
+### Version and build numbers
+
+The version is `major.minor.patch` and **the patch is the build number**, so
+every build names itself: 1.1.1, 1.1.2, 1.1.3. `APP_VERSION` holds the release
+line (`1.1`) and changes only for a minor/major release - which is also the only
+moment CHANGELOG.md gains a section (`## [1.1]`), reused by every build of that
+line as its release notes. Tags are `v<major>.<minor>.<build>` (v1.1.3).
+
+`tools/version.py --next-build` reserves the number - from `GPU_OBSERVE_BUILD`
+when CI sets it to `github.run_number`, otherwise from the gitignored
+`.build-number` counter - and `--stamp N` writes three generated files:
+`_build_stamp.py` (imported by the app: `VERSION_FULL`),
+`.build/version_info.txt` (the version resource PyInstaller embeds; the patch
+field carries N) and `.build/build-number.txt` (read by `build-installer.bat`,
+so the Setup EXE carries the same build as the EXE it wraps). The log opens with
+`1.1.N <when> (ci|local)` and the version chip reads `v1.1.N`. Nothing
+generated is ever committed.
+
+### Version bump
+
+Only a **minor/major release** touches the version files (1.1 -> 1.2):
+
+1. `APP_VERSION` in `gpu_observe.py` (`"1.2"`)
+2. `version_info.txt` (the template stays `<line>.0.0` - the patch is stamped)
+3. `CHANGELOG.md` - move Unreleased into the new section (`## [1.2]`)
+4. `py -3.13 tools\preflight.py --release` - must end with `READY`
+5. commit, then ask the user before publishing: `git tag -a v1.2.<build>` and
+   push with `GPU_OBSERVE_PUSH_APPROVED=1`
+
+Every other build needs no version edit at all: the patch moves by itself.
+
+## 6. Auto-update
+
+The app checks GitHub Releases **once, ~5 s after start** (frozen builds only;
+`--shot` runs are marked headless and skip it). The version button in the header
+(`v<version>`) triggers the same check manually.
+
+```
+GET api.github.com/repos/<GITHUB_REPO>/releases/latest
+    tag_name newer than APP_VERSION?
+        → ask the user
+        → download assets[GPU-Observe.exe] to %TEMP%\GPU-Observe-update.exe
+        → write %TEMP%\gpu-observe-update.ps1
+        → quit the app; the script waits for our PID, copies over the exe,
+          relaunches it and deletes itself
+```
+
+`GITHUB_REPO` is baked in at build time: CI writes `_build_info.py` from
+`${{ github.repository }}` before PyInstaller runs, so a released EXE always
+checks the repository it came from (forks included). Local builds use the
+default in the committed `_build_info.py`, and `GPU_OBSERVE_REPO` overrides at
+run time.
+
+The prompt offers **Yes / No / Skip this version** (`skip_update` is stored in
+the ini and only suppresses that tag). Downloads run in a modal
+`QProgressDialog` with a Cancel button that aborts mid-stream. Every step is
+written to `gpu-observe.log` (`update: …`), so a failed check is diagnosable
+without a debugger. Network failures are silent unless the user asked for the
+check.
+
+## 7. Installing
+
+End users have three options:
+
+- **Setup EXE**: `GPU-Observe-<version>.<build>-Setup.exe` (Inno Setup). Per-user by
+default (no admin) into `%LOCALAPPDATA%\Programs\GPU-Observe`, Start Menu icon,
+optional Desktop icon, and a standard uninstaller under
+`HKCU\…\Uninstall\{B7E3B6A2-…}_is1`. `[UninstallDelete]` also removes the
+app's `gpu-observe.ini` / `gpu-observe.log`. Administrators can pick an
+all-users install in the wizard (`PrivilegesRequiredOverridesAllowed=dialog`).
+- **Portable**: download `GPU-Observe.exe` and run it. Nothing is written
+  outside the app folder except `%LOCALAPPDATA%\GPU-Observe\app.log` when the
+  folder is read-only.
+- **Script**: `install\install.ps1` (PowerShell, no admin) downloads the latest
+  release if `GPU-Observe.exe` is not beside it, copies it into place, creates
+  shortcuts, writes `uninstall.ps1` beside the app and registers it under
+  `HKCU\…\Uninstall\GPU-Observe`.
+
+No path is code-signed, so SmartScreen may ask for "More info → Run anyway" on
+first launch. The Setup EXE has no icon of its own (Inno's default) because the
+project ships no `.ico`; point `[Setup] SetupIconFile` at one if you add it.
+
+## 8. Invariants worth keeping
+
+- **64-bit only.** Helper `/platform:x64`, build script refuses 32-bit Python,
+  frozen builds refuse to start 32-bit.
+- **PyQt6 only**, and no dependencies beyond PyQt6 + psutil (the helper carries
+  the rest).
+- **Vendor-neutral LLM data.** LLM Insights comes from the server's command
+  line, the GGUF header, WDDM counters and `/slots` — never from a vendor SDK.
+- **Diagnostics are a feature.** Anything that stops silently must leave a line
+  in `gpu-observe.log`.
+- **Pure functions are tested.** Parsing, tiling, version comparison and colour
+  maths live as module-level functions so the suite runs without a GPU.
+
+For the full list of traps (C# 5, GGUF array metadata, `/slots` n_ctx semantics,
+locked binaries, …) read [AGENTS.md](AGENTS.md).

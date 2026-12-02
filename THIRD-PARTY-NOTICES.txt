@@ -1,0 +1,11 @@
+Full credits and licences: CREDITS.md
+
+GPU-Observe is licensed GPL-3.0-or-later - see LICENSE.
+
+PyQt6 / Qt 6      GPLv3. Licence text: licenses\pyqt6\LICENSE-GPLv3.txt.
+PyQt6-sip         BSD-style (Riverbank). Licence text: licenses\pyqt6-sip\LICENSE.txt.
+Python 3.13 (x64) PSF licence - see PYTHON-LICENSE.txt.
+PyInstaller       bootloader licence - see licenses\pyinstaller (incl. exception).
+LibreHardwareMonitorLib (helper\)   MPL-2.0 - see helper\LICENSE-MPL-2.0.txt and
+                  helper\NOTICE.txt. Source:
+                  https://github.com/LibreHardwareMonitor/LibreHardwareMonitor

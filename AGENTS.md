@@ -1,0 +1,515 @@
+# AGENTS.md — cold start
+
+Everything a fresh agent needs to work on GPU-Observe without re-deriving it.
+If something here contradicts the code, the code wins — then fix this file.
+
+## TL;DR
+
+A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.0k lines, v1.1) plus a
+tiny C# helper (`helper/sensor_host.cs`) that does all the measuring. The helper
+prints one JSON line per sample on stdout; Python reads it and feeds the UI.
+No Python dependencies beyond **PyQt6** and **psutil**, no kernel driver.
+Everything is 64-bit: Qt 6 has no 32-bit Windows builds and the helper's
+LibreHardwareMonitor assembly is PE32+.
+
+* Run from source: `Run GPU-Observe.bat` (needs `pip install -r requirements.txt`)
+* Build everything: `build.bat` - it finds a 64-bit Python, installs the pip
+  dependencies, compiles the helper, then builds the app **and** the Setup EXE
+  → `dist\GPU-Observe.exe` + `dist\GPU-Observe-<version>.<build>-Setup.exe`
+  (`tools\build-app.bat` always chains the installer; `GPU_OBSERVE_NO_INSTALLER=1` skips it)
+* Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
+* Render any tab headless: `... --shot out.png --tab 0..2`
+* Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
+* Tests: `py -3.13 -m pytest tests -q` — 119, none need a GPU
+* Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
+  builds increment `.build-number` (`tools/version.py --next-build`)
+* **Never push unless the user asks.** The pre-push hook refuses anything without
+  `GPU_OBSERVE_PUSH_APPROVED=1`; local commits are always fine
+* Smoke-testing an older build: `GPU_OBSERVE_NO_UPDATE=1` stops it updating itself
+
+Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
+and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
+(`All GPUs` is one click away in the dropdown). `TESTING.md` is the manual
+checklist to hand to whoever tests a build.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `gpu_observe.py` | the entire app |
+| `helper/sensor_host.cs` | the collector (C# **5** — see gotchas) |
+| `helper/sensor-host.exe` | compiled collector (`/platform:x64`) |
+| `helper/*.dll` | LibreHardwareMonitorLib + deps, unmodified (MPL-2.0) |
+| `tools/build-helper.bat` | compiles the helper with Windows' `csc.exe` |
+| `tools/build-app.bat` | PyInstaller **one-file** build → `dist\GPU-Observe.exe` (refuses 32-bit Python; honours `%PYTHON%`) |
+| `build.bat` | **the build**: Python + pip deps + Inno Setup resolution, then helper → app → installer |
+| `Run GPU-Observe.bat` | run from source (64-bit interpreter + PyQt6 check) |
+| `install/gpu-observe.iss` | Inno Setup script → `dist\GPU-Observe-<version>.<build>-Setup.exe` |
+| `install/install.ps1` | script installer (no EXE): latest release or local EXE, shortcuts, HKCU uninstall entry, uninstaller beside the app |
+| `tools/build-installer.bat` | runs ISCC with the version read from `tools/version.py` |
+| `tools/version.py` | prints `APP_VERSION`; `--next-build` / `--stamp N` write the build stamp |
+| `_build_stamp.py`, `.build/`, `.build-number` | **generated per build, gitignored** - build number + stamped version resource |
+| `tools/publish.ps1` | adds `origin`, pushes `main` + tags, prints the Actions/releases URLs |
+| `tools/preflight.py` | the pre-push / pre-release gate (`--ci`, `--release`, `--artifacts`) |
+| `.githooks/pre-push` + `tools/install-hooks.ps1` | run the gate on every `git push` (sets `core.hooksPath`) |
+| `tests/test_gpu_observe.py`, `tests/test_preflight.py`, `tests/test_version.py` | pure-logic tests, the gate's own tests, build-stamp tests |
+| `assets/gpu-observe.svg` | icon source (editable vector) |
+| `assets/gpu-observe.ico` | multi-size icon (16–256 px) used by PyInstaller, Inno Setup and source runs |
+| `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
+| `dist/` | build output (gitignored) — `GPU-Observe.exe` plus its ini/log |
+| `docs/` | screenshots used by the README |
+| `TESTING.md` | tester-facing checklist and bug-report instructions |
+| `LICENSE`, `CREDITS.md`, `THIRD-PARTY-NOTICES.txt`, `licenses/` | GPLv3 + third-party texts (`licenses/pyqt6`, `licenses/pyqt6-sip`, `licenses/pyinstaller`) |
+
+## Architecture
+
+```
+helper/sensor-host.exe  ──stdout: "DATA {json}" every interval──▶  SensorHost (QThread)
+      │ sensors (LibreHardwareMonitorLib: NVAPI/ADL/IGCL)               │ .gpus, .proc_rows,
+      │ adapters (DXGI COM), VRAM (DXGI)                               │ .adapter_memory,
+      │ process VRAM/% (Windows GPU perf counters, background thread)   │ .adapters_payload
+      ▼                                                                 ▼
+nvidia-smi / dmon (NvidiaSmi, PcieDmon)  ─────────────────────▶  MonitorWorker (QThread)
+psutil (SystemSampler)                                            builds per-adapter cards,
+llama.cpp /slots (LlmProbe, QThread)                              emits one payload per tick
+                                                                        │ pyqtSignal(object)
+                                                                        ▼
+                                                             MainWindow.on_data → charts/cards/
+                                                             tables/model/LLM insights
+```
+
+### Worker payload (the UI contract)
+
+```python
+{"when": float, "interval": float, "system": {...}, "llm_live": {...}, "error": None,
+ "adapters": [{"index": int, "name": str, "vendor": "nvidia|amd|intel", "pci": None,
+               "sensors": {temp, hot_spot, mem_temp, gpu_util, mem_util, video_load,
+                           bus_load, compute_load, copy_load, power, power_limit,
+                           voltage, sm_clock, mem_clock, fan, fan_rpm, mem_used,
+                           mem_total, pcie_rx_mbps, pcie_tx_mbps, pcie_gen,
+                           pcie_width, driver, name, sensor_source},
+               "pcie": {"rx_mbps": float|None, "tx_mbps": float|None},
+               "snap": {gpu, backend, driver, adapter, vram_used, vram_total,
+                        processes: [{pid, name, kind, vram_bytes, shared_bytes,
+                                     gpu_pct, llm?}], attributed, memory_note},
+               "error": None}]}
+```
+
+* `sensors.mem_total` is the dedicated VRAM total — that is what `_group_vram()`
+  reads to find the discrete card; the card dict has no `vram` key.
+* `llm` (when a process looks like a model server) carries `flags`, `server`
+  (`url`/`port`/`host`/`n_ctx`), `n_ctx`, `models` (GGUF metadata), `segments`
+  (weights / KV / runtime), `kv_bytes_per_token`, `server_source`, `notes`.
+* `compute_load` / `copy_load` come from the D3D engine counters (see UI model).
+
+### Helper payload (stdout)
+
+```
+DATA {"time":ms,
+      "gpus":[{"name","prefix","sensors":[{"id","name","type","value"}]}],
+      "adapters":[{"index","name","vendor_id","vram","luid":"0x00012c33"}],
+      "adapter_memory":{"0x00012c33": bytes},
+      "processes":{"0x00012c33":[{"pid","dedicated","shared","gpu_pct"}]}}
+```
+
+* `type` is LibreHardwareMonitor's enum name (`Temperature`, `Load`, `Clock`,
+  `Power`, `Voltage`, `Fan`, `SmallData` (MB), `Throughput` (KB/s)).
+* LUIDs are **lower-cased hex**; DXGI adapters and PDH instances must match on
+  the low 32 bits (`0x00012c33`). `GpuCounterSource.LuidOf` handles both
+  `pid_…_luid_…` and `luid_…` instance shapes.
+* Lines that do not start with `DATA ` must be ignored (the library occasionally
+  writes stray output).
+
+## UI model
+
+* `MainWindow.on_data` builds **groups** (`group_adapters`: identical model names
+  collapse — that is the SLI/NVLink case), picks the view (`None` = All GPUs,
+  else a group id), merges (`merge_cards`), then calls the `_update_*` methods.
+* **Default view = the primary discrete GPU** (`default_view()` +
+  `gpu_kind()`); `_view_chosen` applies it once, so a dropdown choice sticks.
+  `--gpu N` starts on one adapter.
+* Charts are multi-series (`HistoryChart.set_series`); `_configure_chart_series`
+  reconfigures only when the mode, the series labels or the brand colour change
+  (`_series_sig`). **Combined mode**: one series per card. **Single mode**: the
+  rich breakdown (GPU/Hot Spot/Memory temps, three engine loads).
+* **Compute activity** is its own chart (`compute_load` / `copy_load`) from the
+  helper's `D3D Compute_N` / `D3D Cuda` / `D3D Copy` loads - the Windows GPU
+  Engine counters Task Manager graphs, so it covers NVIDIA and AMD/Intel compute
+  queues alike. They sum every queue and legitimately exceed 100% (144% seen
+  during a llama.cpp generation), hence no `fixed_max`, only a 100% floor
+  (`min_top`).
+* Cards and charts disappear when the underlying value stops being reported
+  (`_show_chart` + 6 s hysteresis; same for the card strip). Because a card can
+  broadcast 4 values or 12, the chart area is an `AdaptiveGrid` that re-flows on
+  resize and whenever a chart is shown/hidden - no scrolling, no gaps.
+* **Brand tint**: the header badge, the GPU-load card and (single view) the
+  utilisation line wear the vendor colour; `MIXED` falls back to neutral.
+* **LLM Insights** draws **two capacity-scaled rows** (`MemoryMap`, tiled by
+  `memory_map_tiles()`), like a pair of disk-usage bars: **VRAM** (weights blue /
+  the KV it holds violet / free) and **SYSTEM RAM** (the model's spill - KV in red,
+  CPU-resident weights in amber - then *other apps* and free). Each row is
+  scaled to its own total, so the gutter carries the capacity and fill
+  percentage; the shared palette is what links them. The VRAM row uses the
+  driver's measured dedicated usage for its fill (so a 96%-full card shows a
+  free sliver) but the *split* is derived from the capacity, while the RAM row
+  uses the measured `kv_host` (WDDM shared memory) and `system.ram_used` /
+  `ram_total`, so "other apps" is what the OS reports minus the model. The
+  caption keeps the measured numbers; a ⚠ warning appears when either spill
+  happens. The weight split is estimated from VRAM residency for auto-fit
+  servers, labelled `≈` and never painted as a confident amber block.
+* **VRAM Insights = memory map + processes.** `self.vram_map` is fed from every
+  payload by `_update_vram_map()`: it takes the process with the most
+  dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
+  shared spill red on the SYSTEM RAM row, every other app's VRAM grey, other
+  apps' RAM grey). It needs no model, so the tab is never blank.
+* **Model details live at the bottom of LLM Insights**, below a vertical
+  splitter (`charts + memory map` above, `model_page` below, 2:2 stretch). The
+  old `SegmentBar` and its legend are gone - the two capacity bars already show
+  placement, so the single bar duplicated them and `_render_model` no longer
+  builds a legend. `model_page` has no inner scroll area; its content is the
+  page's minimum height.
+* **No system-memory strip under the tabs.** It duplicated the map's RAM row and
+  the Info tab's system chart; `SystemInfoCard` and `_update_system()` are
+  deleted. The status bar still carries `RAM x / y · CPU n%`.
+* **The VRAM chart is the spill alarm.** `chart_mem` carries two series, *VRAM
+  used* (`#60a5fa`, or `#ef4444` while spilling) and *system RAM* (`#f87171`,
+  sum of per-process `shared_bytes`). Above 256 MiB of shared memory the axis
+  grows to fit the spill if it exceeds the card, and `set_warning()` draws a
+  solid red chip in the plot's top-right corner: "⚠ Warning: VRAM capacity
+  exceeded". It clears the moment the spill stops (empty string) - no timer, no
+  flicker. The MEMORY card adds `+X shared` under the total. `_mem_spill` is
+  part of `_series_sig` so the colour flips exactly once per state change.
+* The card strip is hidden on the Info tab (it would duplicate the charts).
+* LLM Insights and the VRAM-Insights model section are **server-wide** (merged
+  across adapters) and **vendor-neutral**: they come from the server's command line (psutil), the GGUF
+  header on disk, the WDDM per-process counters and llama.cpp's `/slots` over
+  HTTP. No vendor tool or driver library is involved, so an AMD card running a
+  ROCm/Vulkan/CUDA llama-server fills them in identically; only the Info tab's
+  device sensors (LHM → ADL/IGCL/NVAPI) are vendor-dependent.
+
+## Gotchas (ranked by how likely they are to bite)
+
+1. **GGUF metadata is not always scalar.** `attention.head_count` (and friends)
+   are legal *arrays* in some architectures - Inkling-2-Mini stores them per
+   layer. Always run metadata through `_scalar_int()`; a raw list in the KV maths
+   is exactly what used to kill the sampler whenever that model loaded.
+2. **The helper is C# 5.** Only `csc.exe` from
+   `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319` is guaranteed here — no string
+   interpolation, no expression-bodied members, no `nameof`, no tuples. Compile
+   with `tools\build-helper.bat`.
+3. **Windows locks running binaries.** `copy`/`move` of `sensor-host.exe` or
+   `GPU-Observe.exe` fails with "Device or resource busy" if any instance (or
+   the helper it spawned) is alive. Kill `sensor-host.exe` first; when the target
+   exe is busy, build with `--name GPU-Observe-next` and swap when it frees up.
+4. **Performance-counter startup is slow** (seconds on a cold session). The
+   helper samples them on a background thread and swaps snapshots under a lock;
+   never move that back into the sensor loop — it delayed the first sample by
+   ~10 s once.
+5. **GPU counters are read through PDH, by English path.** `GpuCounterSource`
+   uses `PdhAddEnglishCounterW` (what Task Manager uses) against
+   `GPU Process Memory` / `GPU Engine` / `GPU Adapter Memory`, so the process
+   table works on any UI language. Never go back to
+   `System.Diagnostics.PerformanceCounter`: it resolves category names through
+   the UI language *and* cannot see the PerfLib v2 providers the GPU counters
+   live in, which left the table empty even on English Windows (106 rows
+   returned the moment it was replaced). `Pdh.Collect()` throttles to 200 ms
+   because rates need two samples, so the first sample reads 0 - that is
+   expected. `PDH_MORE_DATA` is `0x800007D2` (the off-by-two cost a round).
+6. **Not every card broadcasts everything.** No fan RPM / hot spot / PCIe byte
+   counters on many laptops; Intel iGPUs often report nothing through LHM, and
+   `D3D Compute_*` / `D3D Cuda` / `D3D Copy` are absent where the driver exposes
+   no engine counters (the Compute activity chart then hides itself). The UI is
+   designed to drop those silently — do not "fix" it by showing `--`.
+7. **`/slots` reports the whole pool on every slot.** `n_ctx` is the unified KV
+   capacity, identical on all `--parallel` slots, so summing the capacities for
+   an occupancy percentage divides it by the slot count (a 21% cache read as
+   5%). `kv_usage_percent()` uses the largest capacity as the denominator and
+   sums the tokens. Cross-check against the process's `shared_bytes`: for a
+   llama-server it usually equals tokens x KV/token minus the VRAM that fits.
+8. **A silent stop must leave a trace.** `gpu-observe.log` records
+   `start … build=YYYY-MM-DD HH:MM`, `default view:`, `llm view:`,
+   `window closing`, `event loop finished`, `qt <level>: …`, `thread crashed`,
+   `sampler stopped`, `skipping a process row`, `vendor tools:` (AMD/Intel).
+   Ask a tester for that file first: a *missing* log means the binary never ran,
+   an `event loop finished` tail means a normal close, and anything else is the
+   crash. PyQt6 aborts on an unhandled exception in a slot, so `sys.excepthook`
+   runs (and logs) first.
+9. **Shutdown ordering.** `closeEvent` stops the worker *then* the helper;
+   `MonitorWorker.run` refuses to spawn a helper once `_stop` is set. Reversing
+   that order resurrects a helper after exit.
+10. **Logs** go to `gpu-observe.log` next to the exe (falls back to
+   `%LOCALAPPDATA%\GPU-Observe\app.log` when the folder is read-only).
+11. `--shot` grabs the window in-process (no focus stealing) — use it to verify
+    UI changes while a game is running. Tab order: 0 Info, 1 VRAM Insights,
+    2 LLM Insights.
+
+## Decisions already made — don't redo them
+
+* **gputaskman was removed** (it is GPL-3.0; this project is GPLv3, so it was
+  compatible, but the dependency was unnecessary). Its collectors were replaced
+  by DXGI + the Windows GPU performance counters — the same numbers Task Manager
+  shows, verified against `Get-Counter`. Do not re-add it: checked against its
+  own docs (PyPI, 0.4.5), on **Windows** gputaskman's AMD path is **ADL** — the
+  very library LibreHardwareMonitorLib already uses for us — and its Intel path
+  is only the **WDDM counters**, which we read directly. Re-linking it would
+  duplicate telemetry (no new sensors), add a GPL-3.0 Python dependency and a
+  second sampling stack. The only ideas worth borrowing are (a) reading the
+  driver version from the *exact PnP device* key (we match the display-class
+  `DriverDesc` instead) and (b) the optional AMD SMI fallback, which exists only
+  where someone installed ROCm — hence the `vendor tools:` log line.
+* **The LibreHardwareMonitor GUI is not shipped.** It needed a window and UAC.
+  The helper links the MPL-2.0 *library* only, runs unelevated (vendor
+  user-mode APIs), and is a child process that dies with the app.
+* **No kernel driver.** Motherboard/CPU sensors would need PawnIO; deliberately
+  out of scope. GPU sensors are the limit of what we show.
+* **Discrete-by-default, combined on demand.** `gpu_kind(name)` classifies an
+  adapter by *identity*: NVIDIA always discrete; Intel "Arc(TM) Graphics" (Core
+  Ultra) and UHD/Iris integrated while "Arc A770/B580" are cards; AMD discrete
+  only for RX / Radeon Pro / FirePro / VII / Instinct. That matters because an
+  APU reports its BIOS carve-out as *dedicated* VRAM, so a size-only rule sees
+  two real cards. `default_view(groups)` opens on the discrete card with the most
+  dedicated VRAM, falling back to the VRAM spread only when nothing identifies as
+  discrete. `_view_chosen` applies it once; SLI grouping by normalised model name
+  is unchanged.
+* **The version is `major.minor.patch`, and the patch is the build.**
+  `APP_VERSION` is the release line (`1.1`) and moves only for a minor/major
+  release - the only time CHANGELOG.md gains a section (`## [1.1]`), which
+  every build of that line reuses as its release notes. Each build stamps its
+  own patch: `tools/version.py --next-build` returns `GPU_OBSERVE_BUILD` when
+  set (CI passes `github.run_number`, monotonic per repository) and otherwise
+  increments `.build-number`; `--stamp N` writes `_build_stamp.py` (imported
+  by the app as `VERSION_FULL = "1.1.N"`), `.build/version_info.txt` (patch
+  field, handed to PyInstaller) and `.build/build-number.txt` (reused by
+  `build-installer.bat`, so the app and the Setup EXE report the same build).
+  All three are gitignored, so a build never dirties the tree. The log opens
+  with `1.1.N <when> (local|ci)` and the version chip reads `v1.1.N`.
+  `--artifacts` fails if the EXE's patch field is 0 or disagrees with the stamp.
+* **0.5 s default interval**; sensors follow it (helper floor 100 ms), while
+  `nvidia-smi` (≤2/s) and process counters (2/s) are decoupled so 0.1 s is cheap.
+  The choice persists in `gpu-observe.ini` (per-user `QSettings` if read-only).
+* **GGUF is parsed from the header only** (`read_gguf`): arch, layers, heads,
+  embedding, params, quant, train context. Tensor data is never read. Large
+  metadata arrays (tokenizer tokens/merges, 100k+ entries) must be consumed in
+  full — truncating them desynchronises the whole header. Parses are memoised per
+  `(path, mtime, size)` because the poller re-checks processes often. Quant is
+  the dominant tensor type **by element count** (a MoE file is not "F32" just
+  because it has many tiny F32 tensors).
+* **Context length** prefers `--ctx-size` / `--fit-ctx` (LM Studio auto-fit) and
+  only falls back to the trained context from the GGUF.
+* **Driver version comes from the exact PnP device.** `nvidia-smi` wins on
+  NVIDIA. Otherwise `windows_driver_version()` enumerates the *present* display
+  devices under `Enum\PCI` (removed cards and stale drivers are not listed),
+  follows each device's `Driver` pointer into the display class key and matches
+  by device description — `_resource_desc()` unwraps the `@oem12.inf,%x%;Name`
+  strings, and the PCI instance itself rarely carries `DriverVersion`, which is
+  why `_class_driver_version()` exists. The display-class name scan is the
+  fallback; both are cached per adapter, and only if both miss does the header
+  say `Driver --`. Formats differ (registry `32.0.16.2140` vs `nvidia-smi`
+  `621.40`) — the smi value wins so NVIDIA keeps its familiar form.
+* **ROCm on Windows is a runtime, not a toolset.** LM Studio really does run AMD
+  cards on Windows through a ROCm/HIP backend - it downloads
+  `llama.cpp-win-x86_64-amd-rocm-avx2-*` plus a vendor package carrying
+  `amdhip64_7.dll`/`rocblas.dll`, so no HIP SDK install is required. That is a
+  runtime: it puts neither `rocm-smi` nor `amd-smi` on `PATH`, and our monitoring
+  does not care which backend the model runs on. AMD's own Windows component
+  table lists **`hipInfo`** as the HIP SDK's system-management tool (Linux gets
+  ROCm SMI/RDC/rocminfo); `rocm-smi` is deprecated and no longer built even on
+  Linux; `amd-smi` is documented Linux-first with limited Windows monitoring in
+  recent ROCm. So `nvidia-smi` stays the only vendor CLI we shell out to: an
+  adapter gets an `smi_index` only when its PCI bus/device/function matches a row
+  from `nvidia-smi`'s own GPU list, which AMD/Intel can never do. Their telemetry
+  comes from the driver libraries through LHM (ADL / IGCL). When `amd-smi` *is*
+  present (a ROCm install), `AmdSmi` uses it as a gap-filler - gfx/mem activity,
+  edge and hotspot temperature, socket power, GFX clock, fan - never overriding
+  LHM, with a 5 s cache, a 2 s timeout and self-disable after 3 failures; the
+  source label then reads `amd-smi + ADL`. `parse_amd_smi()` is deliberately
+  lenient about ROCm's schema drift and ignores memory (unit changes). The
+  worker also logs `vendor tools: amd-smi=… rocm-smi=… hipInfo=… xpu-smi=…`
+  once per session on AMD/Intel hardware. The only NVIDIA-only values
+  are power limit, PCIe link (gen/width) and the dmon-fed PCIe byte chart - and
+  that chart also accepts LHM `Throughput` sensors, so a vendor that reports
+  them gets it for free.
+* **Sensor-source labels name the vendor API** (`NVAPI`/`ADL`/`IGCL`, plus
+  `nvidia-smi` when it contributes), not the linked library. Keep it that way in
+  UI text; the library attribution lives in CREDITS.md.
+* **The portable build is one 64-bit file.** `helper_exe()` checks `sys._MEIPASS`
+  first (the helper lives in the unpacked bundle), then the app folder.
+* **x64 only, deliberately.** Three layers: `tools\build-helper.bat` compiles the
+  helper with `/platform:x64` (LibreHardwareMonitorLib is a 64-bit assembly, so a
+  32-bit host could never load it), `tools\build-app.bat` aborts unless
+  `platform.architecture()[0] == '64bit'`, and `require_64bit()` refuses to start
+  a *frozen* build that ended up 32-bit (`--once` exits 2, no dialog). Source
+  runs on a 32-bit interpreter only warn. This machine has a 32-bit Python first
+  on `PATH`, so the scripts default to `py -3.13` and accept
+  `set PYTHON=C:\path\to\python.exe`; note `py -V:3.13` cannot take a script
+  path, only `-c`/`-m`, so the scripts use `py -3.13`.
+* **PyQt6, not PyQt5.** Scoped enums (`Qt.AlignmentFlag.*`,
+  `QPainter.RenderHint.*`, `QHeaderView.ResizeMode.*`), `QShortcut` from
+  `QtGui`, `QAbstractItemView.*` for table modes, `QFontMetrics.horizontalAdvance`
+  instead of `width()`, `QSettings.Format.IniFormat`, no `AA_*HighDpi*`
+  attributes (Qt 6 scales by default). Do not add PyQt5 imports back.
+* **The Info tab fits itself, it never scrolls.** `grid_columns(count, w, h)`
+  (pure, unit-tested) picks the column count: rows may never be shorter than
+  `AdaptiveGrid.MIN_HEIGHT` (Qt paints children outside their cell instead of
+  clipping, so an over-tall grid overlaps charts), and among the column counts
+  that fit it picks the cells closest to a 2:1 aspect. Chart headers degrade in
+  three steps - legend beside the title, legend on a second line, values only.
+* **Brand tint.** `BRAND_COLORS` (NVIDIA `#76b900`, AMD `#f05252`, Intel
+  `#2f8fe0`, `BRAND_NEUTRAL` for MIXED) feeds `_apply_brand()`, which only
+  restyles when the colour changes so it costs nothing at 0.1 s refresh.
+* **Two different spills are drawn, and they are not the same thing.**
+  `offload_split(flags, layers)` reads llama.cpp's `-ngl`; weights beyond it are
+  amber (`SEG_CPU`) and the caption says `N/M layers on CPU`. That is the
+  *weights* case. Separately, the KV cache can exceed the VRAM left after
+  the weights while every weight layer stays on the GPU (LM Studio auto-fit:
+  `-ngl 999999` with a 150k context on 8 GB). `kv_placement()` computes the
+  headroom and the theoretical overflow, but the red share actually drawn comes
+  from the measured `shared_bytes` (WDDM shared GPU memory) capped at the used
+  KV, because untouched pool pages cost no RAM. The Insights map tiles the KV
+  block against the card's capacity instead (`memory_map_tiles()`, pure and
+  unit-tested; boundary = the view's `vram_total` - exact for the single-card
+  LLM view, summed under *All GPUs*), and its second row puts the model's RAM
+  footprint next to *other apps* on a bar scaled to `system.ram_total`, so a
+  spill reads as "this much of my 32 GB" rather than a floating number. The old
+  per-layer histogram is gone: its 32 bars were identical whenever the model was
+  uniform. LM Studio's auto-fit passes no `-ngl`, so
+  once serving, the weight split is estimated from VRAM residency *minus the
+  resident KV* (not the whole pool - that used to claim zero GPU layers) and
+  labelled `≈`; without a ready server or a layer count, `known=False`.
+  `kv_usage_percent()` exists because `/slots` repeats the whole `n_ctx` on every
+  slot (see gotcha 7). The Model tab's stacked bar tells the same story through
+  `llm_segments()` with the same palette - including an amber *weights on CPU
+  (N/M layers)* segment - so the two tabs never disagree.
+* **Segment colours are shared.** `SEG_WEIGHTS` / `SEG_KV` / `SEG_KV_HOST` /
+  `SEG_CPU` / `SEG_ACTIVATION` / `SEG_UNKNOWN` (with `segment_color()`) drive the
+  Model tab bar and legend and the LLM-Insights memory map. They are deliberately
+  saturated (a test asserts ≥ 4.5:1 contrast on the `#131418` panel).
+* **Diagnostics are part of the product.** Qt messages, thread crashes, sampler
+  failures, LLM/native/default-view transitions and the build stamp all go to
+  `gpu-observe.log`. Keep it that way: when a tester says "it just stopped", that
+  file is the only evidence we get.
+
+## Distribution & updates
+
+* **Auto-update** (`UpdateCheck` / `UpdateDownload` / `install_update`) checks
+  `api.github.com/repos/<GITHUB_REPO>/releases/latest` once, 5 s after start, in
+  frozen builds only. A newer tag shows a Yes / No / *Skip this version* prompt
+  (the skip is stored as `skip_update` in the ini), then a modal
+  `QProgressDialog` streams the EXE to `%TEMP%\GPU-Observe-update.exe` with a
+  working Cancel, then a detached `gpu-observe-update.ps1` waits for our PID,
+  copies over `sys.executable`, relaunches and deletes itself. Every step logs
+  `update: …`, including the repository slug. `--shot` runs set
+  `window.headless`. **`GITHUB_REPO` comes from `_build_info.py`, which CI
+  rewrites with the real `github.repository` before building**, so forks and
+  renames self-target; local builds keep the committed default and
+  `GPU_OBSERVE_REPO` overrides at run time. Source runs skip the check.
+* **Installer (EXE, Inno Setup)** `install/gpu-observe.iss`, built by
+  `tools\build-installer.bat` → `dist\GPU-Observe-<version>.<build>-Setup.exe`.
+  Per-user by default (`PrivilegesRequired=lowest`,
+  `{localappdata}\Programs\GPU-Observe`), Start Menu + optional Desktop icon,
+  `[UninstallDelete]` removes
+  `gpu-observe.ini` / `gpu-observe.log`; `SetupIconFile` reuses
+  `assets/gpu-observe.ico`. `AppId` is a fixed GUID
+  `{B7E3B6A2-…}` so upgrades replace instead of stacking. Verified silent
+  install → uninstall (files, shortcuts, HKCU key) on this machine.
+  **Gotcha:** from Git Bash, prefix `/VERYSILENT`-style args with
+  `MSYS_NO_PATHCONV=1` or they get rewritten as Windows paths and the wizard
+  opens interactively.
+* **Script installer** (`install/install.ps1`) does the same without Inno for
+  people who prefer a script: latest release or local EXE, shortcuts,
+  `uninstall.ps1` beside the app, `HKCU\…\Uninstall\GPU-Observe`. Its `-Repo`
+  default is `JustJoshinYaBud/GPU-Observe` and is *not* rewritten by CI, so a fork must
+  edit that line (or pass `-Repo owner/name`) — the Setup EXE has no such
+  limitation because its updater slug is baked at build time.
+* **One version, three files, three guards.** `APP_VERSION` in `gpu_observe.py`
+  is the source of truth; `tools/version.py` reads it for the build scripts.
+  The version test plus the gate's "Version" and "No stale versions" sections
+  fail if `version_info.txt` (`1.1.0.0`), the CHANGELOG section, the README
+  chip, the installer defaults or any old `x.y.z` literal in a shipped file
+  disagree, and CI's `Tag is a build of APP_VERSION` step refuses a tag that is
+  not `v<APP_VERSION>.<build>`. Never hard-code a version fallback in a script:
+  read it from the binary or the release tag (that is how `install/install.ps1`
+  ended up writing a year-old version into *Apps & features*).
+* **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
+  `GPU-Observe-<version>.<build>-Setup.exe`, `install/install.ps1`, `LICENSE`. The
+  release body is the matching `## [<version>]` section of CHANGELOG.md
+  (extracted by a workflow step into `release-notes.md`), and the title is
+  `GPU Observe <tag>`. Bump `APP_VERSION`, `version_info.txt` and CHANGELOG
+  before tagging.
+* **Publishing** is `tools/publish.ps1 -Repo owner/GPU-Observe` after creating
+  the empty repo: it adds `origin`, pushes `main` and the tags. The first push
+  is where Git Credential Manager asks for the GitHub sign-in.
+* **.gitignore policy:** `build/`, `dist/`, `*.spec`, caches, runtime state
+  (`gpu-observe.ini`, `gpu-observe.log`, `_*.png`) and **`context.md`** are
+  never published. `docs/*.png` are part of the repo.
+
+## The gate: preflight.py
+
+One command replaces the old prose checklist. `tools/preflight.py` checks, in
+this order: 64-bit interpreter → required files → version agreement
+(`APP_VERSION`, `version_info.txt`, CHANGELOG section, README chip, both
+installers) → **no stale version literal anywhere** (every `x.y.z` in the
+shipped text files must be `APP_VERSION`; history, tests and third-party
+versions are allowlisted) → one repository slug everywhere → junk in git +
+`.gitignore` coverage → code invariants (PyQt6 only, the log strings
+`event loop finished` / `window closing` / `sys.excepthook`, `require_64bit`) →
+build stamping (both build scripts and the app actually use the stamped files) →
+the workflow still runs the gate and still attaches the release assets → git
+state → lint and tests.
+
+| Invocation | Use it for |
+|---|---|
+| `py -3.13 tools/preflight.py` | before a push; `--ci` drops the git-state checks (what CI runs) |
+| `--release` | before creating/pushing a `v*` tag: clean tree, version is the newest CHANGELOG section, tag points at HEAD |
+| `--artifacts` | before handing a build to a tester: `dist\*.exe` exists, reports `APP_VERSION`, newer than its inputs |
+| `--no-tests` | fast loop while editing |
+
+`.githooks/pre-push` runs it on every push and adds `--release` when a `v*` tag
+is pushed. Pushing itself is opt-in: the hook **refuses** anything without
+`GPU_OBSERVE_PUSH_APPROVED=1` (so ask the user first - local commits need no
+approval), and `SKIP_PREFLIGHT=1` additionally skips the checks. The hook is **opt-in per
+clone** - run `tools\install-hooks.ps1` once (it sets `core.hooksPath`). The
+gate's own helpers are tested in `tests/test_preflight.py`, so it is not
+untested code guarding tested code.
+
+## Verifying a change
+
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 119 tests
+   itself, so one command replaces the old two. Use the 64-bit interpreter:
+   the 32-bit one on `PATH` has no PyQt6.
+2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
+   card, Info shows charts, VRAM Insights lists real processes, the dropdown switches
+   views; close it and confirm **no `sensor-host.exe` or `GPU-Observe.exe` is
+   left** (`Get-Process sensor-host`), and that the log ends with
+   `event loop finished`.
+3. `--once --out snap.json` → adapters, processes and sensors must all be
+   non-empty (adapters appear within ~1 s; the wait is 15 s max). `--once` is a
+   raw sample: it has no UI-shaped `snap`/`llm` per process.
+4. `build.bat` → run `dist\GPU-Observe.exe --shot t.png --tab 1` and eyeball
+   the PNG (the Setup EXE lands next to it, same build number).
+5. If you touched the helper: confirm `--once` still returns `adapters` (the
+   watcher thread fills them asynchronously) and that a 0.1 s interval does not
+   peg a CPU core.
+
+### Before handing a build to a tester
+
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 119 tests, EXE version)
+- [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
+- [ ] `--once` returns adapters, processes and sensors
+- [ ] all three tabs render (`--shot --tab 0..2`)
+- [ ] log has no `qt warning`, `crashed`, `thread crashed` or `sampler stopped`
+- [ ] no `sensor-host.exe` left running afterwards
+- [ ] `TESTING.md` travels with the build (or a link to it does)
+
+## Known gaps / natural next steps
+
+* vLLM publishes Prometheus `/metrics`; only llama.cpp `/slots` is parsed today.
+* Per-process engine attribution: the Processes table has per-process GPU %, the
+  Compute activity chart is adapter-wide.
+* The chosen view is not persisted — only the interval is.
+* AMD validation on retail hardware — the code paths exist but are untested.
+* No code signing: a fresh download may trip SmartScreen, so testers should use
+  "More info → Run anyway".
+* `--once` is intentionally simple (one helper sample); a proper CLI JSON dump
+  of everything the UI shows would be nicer.
+

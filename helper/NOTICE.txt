@@ -1,0 +1,9 @@
+LibreHardwareMonitor 0.9.6 (unmodified upstream binaries)
+https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+
+Licensed under the Mozilla Public License 2.0 (see LICENSE-MPL-2.0.txt).
+Source for these binaries: the v0.9.6 release of the project above.
+
+Bundled unmodified. gputaskman-gui only reads its WMI namespace
+(root\LibreHardwareMonitor) while it runs; it is started on demand and
+only when no NVIDIA sensor tool answers.

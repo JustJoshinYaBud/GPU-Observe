@@ -1,0 +1,202 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build portable x64 EXE
+    runs-on: windows-latest
+    env:
+      # build-app.bat uses %PYTHON% when set; setup-python puts this one first on PATH.
+      PYTHON: python
+      # Every build is stamped APP_VERSION.build; the run number is monotonic for
+      # the repository, so CI builds never repeat a build number.
+      GPU_OBSERVE_BUILD: ${{ github.run_number }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: 'x64'
+
+      - name: Tag is a build of APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          app="$(python tools/version.py)"
+          tag="${GITHUB_REF_NAME#v}"
+          patch=""
+          case "$tag" in
+            "$app".*) patch="${tag#"$app".}" ;;
+          esac
+          echo "tag=$tag  release line=$app  build=$patch"
+          if ! [[ "$patch" =~ ^[0-9]+$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not a build of the release line $app - tags must look like v$app.<build>"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller pytest pyflakes
+
+      - name: Preflight (repo checks, lint, tests)
+        run: python tools/preflight.py --ci
+
+      - name: Compile the sensor helper
+        shell: cmd
+        run: tools\build-helper.bat
+
+      - name: Bake the repository slug (auto-update target)
+        shell: bash
+        run: printf 'GITHUB_REPO = "%s"\n' "${{ github.repository }}" > _build_info.py
+
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the EXE and the installer
+        shell: cmd
+        run: tools\build-app.bat
+
+      - name: Verify the EXE (x64 header + headless snapshot)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import struct
+          import subprocess
+          import sys
+
+          exe = os.path.join("dist", "GPU-Observe.exe")
+          if not os.path.exists(exe):
+              sys.exit("ERROR: %s was not produced" % exe)
+
+          with open(exe, "rb") as handle:
+              head = handle.read(0x400)
+          pe = struct.unpack_from("<I", head, 0x3C)[0]
+          machine = struct.unpack_from("<H", head, pe + 4)[0]
+          if machine != 0x8664:
+              sys.exit("ERROR: %s is not x64 (PE machine 0x%04x)" % (exe, machine))
+          print("OK: x64 PE, %.1f MB" % (os.path.getsize(exe) / 1048576.0))
+
+          # The helper must be x64 too: LibreHardwareMonitorLib is a 64-bit
+          # assembly, so a 32-bit helper would silently collect nothing.
+          with open(os.path.join("helper", "sensor-host.exe"), "rb") as handle:
+              helper = handle.read(0x400)
+          hpe = struct.unpack_from("<I", helper, 0x3C)[0]
+          hmachine = struct.unpack_from("<H", helper, hpe + 4)[0]
+          if hmachine != 0x8664:
+              sys.exit("ERROR: sensor-host.exe is not x64 (PE machine 0x%04x)"
+                       % hmachine)
+          print("OK: helper is x64")
+
+          snap = os.path.join(os.environ.get("RUNNER_TEMP", "."), "snap.json")
+          result = subprocess.run([exe, "--once", "--out", snap], timeout=180)
+          if result.returncode != 0:
+              sys.exit("ERROR: --once exited with %d" % result.returncode)
+
+          with open(snap, encoding="utf-8") as handle:
+              payload = json.load(handle)
+          missing = {"gpus", "adapters", "processes", "system"} - set(payload)
+          if missing:
+              sys.exit("ERROR: snapshot is missing keys: %s" % sorted(missing))
+          # CI runners have no GPU: adapters/sensors may be empty, but the host
+          # must still have produced a usable sample of the machine itself.
+          if not payload["system"].get("ram_total"):
+              sys.exit("ERROR: system sample is empty")
+          print("OK: snapshot with %d gpu(s), %d process row(s)"
+                % (len(payload["gpus"]), sum(len(v) for v in payload["processes"].values())))
+          PY
+
+      - name: Upload portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-observe-x64
+          path: dist/GPU-Observe.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-observe-setup
+          path: dist/GPU-Observe-*-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach EXE to release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (installer + licence travel with the release)
+        uses: actions/checkout@v4
+
+      - name: Download built EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-observe-x64
+          path: dist
+
+      - name: Download installer
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-observe-setup
+          path: dist
+
+      - name: Extract this release line's CHANGELOG section
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+          def section(name):
+              pattern = rf"^## \[{re.escape(name)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              match = re.search(pattern, text, re.M | re.S)
+              return match.group(1).strip() if match else ""
+
+          # A build of a release line reuses that line's notes (CHANGELOG only
+          # gains a section on a minor/major release: 1.1.3 -> "## [1.1]").
+          line = ".".join(tag.split(".")[:2])
+          exact = section(tag)
+          body = exact or section(line) or f"Release {tag}"
+          header = "" if exact else f"**Build {tag}** of the {line} release line.\n\n"
+          pathlib.Path("release-notes.md").write_text(header + body + "\n", encoding="utf-8")
+          print(f"release notes: {len(body)} chars")
+          PY
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: GPU Observe ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            dist/GPU-Observe.exe
+            dist/GPU-Observe-*-Setup.exe
+            install/install.ps1
+            LICENSE
+          fail_on_unmatched_files: true
