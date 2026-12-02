@@ -19,7 +19,7 @@
 #>
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\GPU-Observe'),
-    [string]$Repo = 'zambo/gpu-observe',
+    [string]$Repo = 'JustJoshinYaBud/GPU-Observe',
     [string]$SourceExe = '',
     [switch]$NoDesktopShortcut,
     [switch]$NoLaunch

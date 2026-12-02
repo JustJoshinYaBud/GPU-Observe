@@ -68,7 +68,7 @@ APP_VERSION = "1.0.0"
 try:
     from _build_info import GITHUB_REPO as _BUILT_REPO
 except Exception:                      # pragma: no cover - file is in the repo
-    _BUILT_REPO = "zambo/gpu-observe"
+    _BUILT_REPO = "JustJoshinYaBud/GPU-Observe"
 GITHUB_REPO = os.environ.get("GPU_OBSERVE_REPO") or _BUILT_REPO
 UPDATE_ASSET = "GPU-Observe.exe"
 UPDATE_API = "https://api.github.com/repos/{repo}/releases/latest"

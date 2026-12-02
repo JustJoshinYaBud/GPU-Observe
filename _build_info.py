@@ -5,4 +5,4 @@ repository for updates (forks included). Local builds keep the default below;
 set GPU_OBSERVE_REPO to override at run time.
 """
 
-GITHUB_REPO = "zambo/gpu-observe"
+GITHUB_REPO = "JustJoshinYaBud/GPU-Observe"

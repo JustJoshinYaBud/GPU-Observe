@@ -1,7 +1,8 @@
 # GPU Observe
 
+[![Release](https://img.shields.io/github/v/release/JustJoshinYaBud/GPU-Observe?label=release)](https://github.com/JustJoshinYaBud/GPU-Observe/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/JustJoshinYaBud/GPU-Observe/total)](https://github.com/JustJoshinYaBud/GPU-Observe/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
-![Version](https://img.shields.io/badge/version-1.0.0-2f8fe0)
 ![Licence](https://img.shields.io/badge/licence-GPL--3.0--or--later-3da639)
 
 A Windows app that shows **everything your GPU is doing** — every sensor the
@@ -52,14 +53,16 @@ server, the model's memory map, and its GGUF details.
 
 ## Install
 
-**Setup EXE (recommended).** Download `GPU-Observe-<version>-Setup.exe` from the
-latest release and run it. Per-user by default (no admin) into
+**Setup EXE (recommended).** Grab `GPU-Observe-<version>-Setup.exe` from the
+[latest release](https://github.com/JustJoshinYaBud/GPU-Observe/releases/latest)
+and run it. Per-user by default (no admin) into
 `%LOCALAPPDATA%\Programs\GPU-Observe`, with a Start Menu shortcut, optional
 Desktop shortcut, and a normal uninstaller in *Apps & features*. Administrators
 can choose an all-users install in the wizard.
 
-**Portable.** Download `GPU-Observe.exe` and run it — Python, Qt, psutil and the
-sensor helper are embedded. Copy it anywhere; settings live in
+**Portable.** Download `GPU-Observe.exe` from the
+[releases page](https://github.com/JustJoshinYaBud/GPU-Observe/releases) and run
+it — Python, Qt, psutil and the sensor helper are embedded. Copy it anywhere; settings live in
 `gpu-observe.ini` next to it.
 
 **Script installer (no EXE).**
