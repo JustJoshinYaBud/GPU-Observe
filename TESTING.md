@@ -37,8 +37,11 @@ Desktop or a USB stick — and that never happens.
 
 ## Worth exercising specifically
 
-- **A local LLM.** Start one in LM Studio / llama.cpp / vLLM, then open the app
-  (or load the model while it is running). Expected: LLM Insights fills in with
+- **A local LLM.** Start one in LM Studio / llama.cpp / vLLM (LM Studio and
+  llama.cpp give the fullest picture; vLLM fills the KV-cache %, running
+  requests and tok/s from its `/metrics`; Ollama and KoboldCpp fill in as far as
+  their build exposes `/slots`), then open the app (or load the model while it
+  is running). Expected: LLM Insights fills in with
   KV occupancy, tok/s, the memory map and the GGUF metadata at the bottom, and
   the Info tab grows a **Compute activity** chart. If the model is
   bigger than VRAM, the memory map's SYSTEM RAM row shows the spilled KV in red
@@ -63,7 +66,7 @@ Desktop or a USB stick — and that never happens.
 ## What to send back
 
 The most useful thing is always **`gpu-observe.log`** — it names the build
-(`start ... build=2026-11-29 17:22`), every model server it saw, and any warning
+(`start ... build=1.1.5 2026-12-01 21:35 (local)`), every model server it saw, and any warning
 or crash. Along with it:
 
 - what you did and what you expected (a screenshot helps),
@@ -78,8 +81,6 @@ and where it came from.
 ## Things that are known limitations, not bugs
 
 - Motherboard/CPU sensors are out of scope (they would need a kernel driver).
-- On a non-English Windows the Processes table can stay empty: the Windows
-  performance-counter names are English-only. Sensors and charts are unaffected.
 - Intel iGPUs often report very little through the sensor library — an almost
   empty Info tab on an Intel-only laptop is expected.
 - AMD is the least-tested path: the code is the same, but it has only been run

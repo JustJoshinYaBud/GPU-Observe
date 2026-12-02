@@ -503,6 +503,9 @@ def check_build_stamp(g: Gate) -> None:
             "build_stamp() would fall back to the file time")
 
     one_shot = read_text("build.bat")
+    g.check("build.bat refuses a dirty working tree",
+            "GPU_OBSERVE_ALLOW_DIRTY" in one_shot and "diff --quiet" in one_shot,
+            "a build must start from a commit - commit first, then build")
     g.check("build.bat resolves dependencies and builds everything",
             all(part in one_shot for part in
                 ("build-helper.bat", "build-app.bat", "pip install")),

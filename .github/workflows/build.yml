@@ -51,6 +51,20 @@ jobs:
             exit 1
           fi
 
+      - name: Build number
+        shell: bash
+        run: |
+          # A release tag names its own build (v1.1.6 -> 1.1.6), so the published
+          # EXE reports the version the tag promised; other runs use the
+          # monotonic run number, so no two CI builds share a patch.
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            patch="${GITHUB_REF_NAME##*.}"
+            if [[ "$patch" =~ ^[0-9]+$ ]]; then
+              echo "GPU_OBSERVE_BUILD=$patch" >> "$GITHUB_ENV"
+              echo "release build: $GITHUB_REF_NAME -> build $patch"
+            fi
+          fi
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip

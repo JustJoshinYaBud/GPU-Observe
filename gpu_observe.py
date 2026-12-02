@@ -808,6 +808,16 @@ def estimate_kv_bytes_per_token(model: dict, flags: dict) -> float | None:
         value_dim * _kv_element_bytes(flags.get("ctv"))))
 
 
+def clamp_percent(value):
+    """Engine loads are 0-100; anything above is a summed-counter artefact."""
+    if value is None:
+        return None
+    try:
+        return max(0.0, min(100.0, float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
 def offload_split(flags: dict, layers: int, *, weights_bytes=None,
                  vram_bytes=None, overhead_bytes=None, ready: bool = True) -> dict:
     """How many transformer layers actually run on the GPU.
@@ -1776,9 +1786,13 @@ def map_gpu_payload(gpu: dict) -> dict:
     # busiest of those is the compute activity worth charting.
     engines = {name[4:]: value for (kind, name), value in values.items()
                if kind == "Load" and name.startswith("D3D ")}
-    compute_load = max((value for name, value in engines.items()
-                        if name.startswith("Compute") or name == "Cuda"),
-                       default=None)
+    # A per-engine load is a percentage of that engine, but the driver may
+    # report several instances under one name and the library adds them up, so
+    # the raw figure can read 144% while the card is simply busy. Clip it: a
+    # utilisation chart that runs past its own 100% axis is just confusing.
+    compute_load = clamp_percent(
+        max((value for name, value in engines.items()
+             if name.startswith("Compute") or name == "Cuda"), default=None))
 
     return {
         "name": gpu.get("name") or "GPU",
@@ -1796,7 +1810,7 @@ def map_gpu_payload(gpu: dict) -> dict:
         "video_load": number("Load", "GPU Video Engine"),
         "bus_load": number("Load", "GPU Bus"),
         "compute_load": compute_load,
-        "copy_load": engines.get("Copy"),
+        "copy_load": clamp_percent(engines.get("Copy")),
         "voltage": number("Voltage", "GPU Core Voltage"),
         "mem_used": int(mem_used * MIB) if mem_used is not None else None,
         "mem_total": int(mem_total * MIB) if mem_total is not None else None,
@@ -3003,8 +3017,8 @@ class HistoryChart(QWidget):
             return
 
         step = plot.width() / max(1, count - 1)
+        plotted = {}
         for name in live:
-            color = self.colors[name]
             points = []
             for index, value in enumerate(self.series[name]):
                 if value != value:
@@ -3012,9 +3026,20 @@ class HistoryChart(QWidget):
                 else:
                     points.append((plot.left() + index * step,
                                    plot.bottom() - min(1.0, value / top) * plot.height()))
-            runs = self._runs(points)
-            if len(live) == 1 and runs:
-                self._paint_area(p, max(runs, key=len), plot, color)
+            plotted[name] = (points, self._runs(points))
+
+        # Every chart is filled, not only the single-line ones. With several
+        # series the gradient is lighter, and all the fills are painted before
+        # any line so one series' area cannot hide another series' line.
+        alpha = 70 if len(live) == 1 else 34
+        for name in live:
+            runs = plotted[name][1]
+            if runs:
+                self._paint_area(p, max(runs, key=len), plot, self.colors[name], alpha)
+
+        for name in live:
+            color = self.colors[name]
+            points, runs = plotted[name]
             for run in runs:
                 if len(run) < 2:
                     continue
@@ -3048,7 +3073,7 @@ class HistoryChart(QWidget):
             runs.append(current)
         return runs
 
-    def _paint_area(self, p, valid, plot, color) -> None:
+    def _paint_area(self, p, valid, plot, color, alpha: int = 70) -> None:
         area = QPainterPath()
         area.moveTo(valid[0][0], plot.bottom())
         for x, y in valid:
@@ -3057,9 +3082,9 @@ class HistoryChart(QWidget):
         area.closeSubpath()
         grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
         fill = QColor(color)
-        fill.setAlpha(70)
+        fill.setAlpha(alpha)
         grad.setColorAt(0.0, fill)
-        fill.setAlpha(6)
+        fill.setAlpha(max(4, alpha // 10))
         grad.setColorAt(1.0, fill)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(grad))
@@ -3978,16 +4003,16 @@ class MainWindow(QMainWindow):
     def _configure_chart_series(self, entries: list, mode: str) -> None:
         """One series per card in combined mode, the rich breakdown for one card."""
         brand = getattr(self, "_brand_colour", "#4ade80")
-        spill = bool(getattr(self, "_mem_spill", False))
-        signature = (mode, tuple(entry["label"] for entry in entries), brand, spill)
+        signature = (mode, tuple(entry["label"] for entry in entries), brand)
         if signature == self._series_sig:
             return
         self._series_sig = signature
         if mode == "single":
             # the utilisation line wears the card maker's colour
             self.chart_load.set_series([("utilisation", brand)])
-            # a red VRAM line is the alarm: the card is paging to system RAM
-            self.chart_mem.set_series([("VRAM used", "#ef4444" if spill else "#60a5fa"),
+            # The line keeps its colour; the alarm lives in the MEMORY card's
+            # number and the warning chip (see _update_metrics).
+            self.chart_mem.set_series([("VRAM used", "#60a5fa"),
                                        ("system RAM", "#f87171")])
             self.chart_temp.set_series([("GPU", "#f87171"), ("Hot Spot", "#fb923c"),
                                         ("Memory", "#facc15")])
@@ -4393,6 +4418,8 @@ class MainWindow(QMainWindow):
                            for entry in entries
                            for p in (entry["snap"].get("processes") or []))
         self._mem_spill = shared_total > 256 * MIB
+        # the graph stays blue; the MEMORY value is what turns red
+        self.card_mem.set_accent("#ef4444" if self._mem_spill else "#60a5fa")
         self._configure_chart_series(entries, mode)
 
         ram_used, ram_total = system.get("ram_used"), system.get("ram_total")

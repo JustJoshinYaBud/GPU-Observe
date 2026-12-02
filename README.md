@@ -35,15 +35,16 @@ server, the model's memory map, and its GGUF details.
   power, voltage, fan, PCIe throughput. Values your card doesn't expose simply
   have no chart.
 - **Per-process VRAM, including system-backed memory.** Dedicated and shared
-  bytes per process, and a VRAM chart that turns red with a warning when
-  anything starts paging out of the card.
+  bytes per process, and a VRAM chart that calls a spill out without shouting:
+  the MEMORY value turns red, a solid "VRAM capacity exceeded" chip appears in
+  the plot, and the shared series keeps drawing what is backed by system RAM.
 - **A memory map, not a number.** Two capacity-scaled bars — the card and system
   RAM — show what the model (or the biggest game) occupies, what is spilled, and
   what everything else is using. Works with or without a model loaded.
 - **Inside the LLM.** KV-cache occupancy, tokens cached, prompt/decode tok/s,
-  slots and prefix-cache hits from llama.cpp's `/slots`; GGUF metadata
-  (architecture, quantisation, layers, context, KV per token); per-layer
-  placement with CPU-resident layers and spills called out.
+  slots and prefix-cache hits from the server's `/slots` (or vLLM's `/metrics`);
+  GGUF metadata (architecture, quantisation, layers, context, KV per token);
+  per-layer placement with CPU-resident layers and spills called out.
 - **Multi-GPU that behaves.** Opens on the primary discrete card on any mix of
   integrated and discrete graphics (Intel UHD + NVIDIA, AMD APU + Radeon,
   Core Ultra Arc, …). *All GPUs* merges everything into one set of charts;
@@ -115,7 +116,7 @@ the choice is remembered between launches.
 | Driver version | `nvidia-smi` on NVIDIA; the display-class registry on AMD/Intel |
 | Power limit, PCIe link, PCIe byte counters | `nvidia-smi` / `nvidia-smi dmon` (NVIDIA only; those charts hide elsewhere) |
 | RAM / CPU | psutil |
-| KV cache, tok/s, slots | llama.cpp `/slots` |
+| KV cache, tok/s, slots | llama.cpp-family `/slots`, else vLLM `/metrics` |
 | Model metadata | the GGUF header, parsed in-process (tensor data is never read) |
 
 The LLM data is **vendor-neutral**: command line + GGUF header + Windows
@@ -178,7 +179,8 @@ the binaries.
   project deliberately avoids.
 - Windows performance-counter *categories* are English-only, so on a non-English
   Windows the process list can stay empty (device sensors are unaffected).
-- vLLM's Prometheus metrics are not parsed; only llama.cpp `/slots`.
+- vLLM publishes no slot count, so that card reads `--` on a vLLM box. TGI
+  has no live feed yet (its metrics use `tgi_*` names).
 - The memory map's capacity line is exact, but the split it implies is a
   schematic: the driver pages some of the spill without itemising it, so the red
   slice can differ slightly from the measured "backed by system RAM" figure in

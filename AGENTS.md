@@ -5,7 +5,7 @@ If something here contradicts the code, the code wins — then fix this file.
 
 ## TL;DR
 
-A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.0k lines, v1.1) plus a
+A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.3k lines, v1.1) plus a
 tiny C# helper (`helper/sensor_host.cs`) that does all the measuring. The helper
 prints one JSON line per sample on stdout; Python reads it and feeds the UI.
 No Python dependencies beyond **PyQt6** and **psutil**, no kernel driver.
@@ -27,12 +27,55 @@ LibreHardwareMonitor assembly is PE32+.
   `GPU_OBSERVE_PUSH_APPROVED=1`; local commits are always fine.
   "Build locally", "squash the history", "fix that" and "commit it" are NOT
   permission to push. Only an explicit "push"/"upload"/"release" is.
+* **Never commit or build unless the user asks either.** Make the edits, then
+  stop and report; the user decides when to commit and when to build. The order
+  is always: edit -> user says commit -> commit -> user says build -> build.
+  `build.bat` enforces the "commit first" half: it refuses to run with
+  uncommitted changes (`GPU_OBSERVE_ALLOW_DIRTY=1` overrides for a throwaway
+  local build), because an artefact must be reproducible from a commit.
 * Smoke-testing an older build: `GPU_OBSERVE_NO_UPDATE=1` stops it updating itself
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
 and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
 (`All GPUs` is one click away in the dropdown). `TESTING.md` is the manual
 checklist to hand to whoever tests a build.
+
+## Cold start
+
+1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
+   126 tests. Green, or stop and read the named files.
+2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
+   discrete card with live numbers in ~2 s.
+3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
+   `sensors` and `processes` must all be non-empty. That one command separates
+   "the collector is broken" from "the UI is broken".
+4. `gpu-observe.log` next to the exe is the only evidence when something stops:
+   the first line names the build (`1.1.5 <when> (local)`), then any `update:`,
+   `qt ...`, `thread crashed` or `sampler stopped` line.
+5. Edit, then **stop and report** - the user decides when to commit and when to
+   build (rules above; `build.bat` refuses a dirty tree).
+
+Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
+`--shot` grabs the window in-process and never steals focus.
+
+## Where things stand (2026-12-01)
+
+* **Published:** GitHub `main` = the single commit `GPU Observe 1.1`
+  (`4fa4122`). Two older releases (`v1.0.x`) exist from the previous scheme.
+* **Local, not published:** the push-approval rule, the model-server work
+  (families / listening ports / `/metrics`), the commit-before-build guard, and
+  anything currently uncommitted. `git log --oneline origin/main..HEAD` +
+  `git status --short` are the truth.
+* **Version:** release line `1.1`; last local build **1.1.5**
+  (`dist\GPU-Observe.exe` + `GPU-Observe-1.1.5-Setup.exe`).
+* **Verified here:** 2 adapters (RTX 4060 laptop + Intel UHD), 106 process rows,
+  all three tabs render, the updater detects a newer release, the installer
+  installs and uninstalls per-user.
+* **Open threads:** no code signing (SmartScreen on first run), AMD still not
+  validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
+  (positional model id) is unparsed, the chosen GPU view is not persisted,
+  `--once` is a single raw sample.
+
 
 ## Layout
 
@@ -137,9 +180,10 @@ DATA {"time":ms,
 * **Compute activity** is its own chart (`compute_load` / `copy_load`) from the
   helper's `D3D Compute_N` / `D3D Cuda` / `D3D Copy` loads - the Windows GPU
   Engine counters Task Manager graphs, so it covers NVIDIA and AMD/Intel compute
-  queues alike. They sum every queue and legitimately exceed 100% (144% seen
-  during a llama.cpp generation), hence no `fixed_max`, only a 100% floor
-  (`min_top`).
+  queues alike. `map_gpu_payload()` clips them to 0-100 (`clamp_percent`): the
+  library adds several engine instances up under one name, which is why the raw
+  figure read 144% while the card was merely busy. The chart keeps a 100% floor
+  (`min_top`); a utilisation axis must never run past its own 100%.
 * Cards and charts disappear when the underlying value stops being reported
   (`_show_chart` + 6 s hysteresis; same for the card strip). Because a card can
   broadcast 4 values or 12, the chart area is an `AdaptiveGrid` that re-flows on
@@ -173,14 +217,20 @@ DATA {"time":ms,
 * **No system-memory strip under the tabs.** It duplicated the map's RAM row and
   the Info tab's system chart; `SystemInfoCard` and `_update_system()` are
   deleted. The status bar still carries `RAM x / y · CPU n%`.
-* **The VRAM chart is the spill alarm.** `chart_mem` carries two series, *VRAM
-  used* (`#60a5fa`, or `#ef4444` while spilling) and *system RAM* (`#f87171`,
-  sum of per-process `shared_bytes`). Above 256 MiB of shared memory the axis
-  grows to fit the spill if it exceeds the card, and `set_warning()` draws a
-  solid red chip in the plot's top-right corner: "⚠ Warning: VRAM capacity
-  exceeded". It clears the moment the spill stops (empty string) - no timer, no
-  flicker. The MEMORY card adds `+X shared` under the total. `_mem_spill` is
-  part of `_series_sig` so the colour flips exactly once per state change.
+* **The VRAM chart is the spill alarm - but the line keeps its colour.**
+  `chart_mem` carries two series, *VRAM used* (`#60a5fa`) and *system RAM*
+  (`#f87171`, sum of per-process `shared_bytes`). Above 256 MiB of shared memory
+  the axis grows to fit the spill if it exceeds the card, `set_warning()` draws
+  a solid red chip in the plot's top-right corner ("⚠ Warning: VRAM capacity
+  exceeded"), and **the MEMORY card's number turns red** with `+X shared` under
+  the total. The line itself stays blue: recolouring it made it look like a
+  third series next to the red system-RAM line. Everything clears the moment the
+  spill stops (empty string - no timer, no flicker). `_mem_spill` is computed
+  once per payload in `_update_metrics` and drives the number and the chip.
+* **Every chart is filled**, not only the single-line ones. Multi-series charts
+  (temperatures, engine loads, compute, PCIe RX/TX) get a lighter gradient
+  (alpha 34 vs 70), and all the fills are painted before any line so one
+  series' area cannot hide another series' line.
 * The card strip is hidden on the Info tab (it would duplicate the charts).
 * LLM Insights and the VRAM-Insights model section are **server-wide** (merged
   across adapters) and **vendor-neutral**: they come from the server's command line (psutil), the GGUF
@@ -245,6 +295,22 @@ DATA {"time":ms,
 11. `--shot` grabs the window in-process (no focus stealing) — use it to verify
     UI changes while a game is running. Tab order: 0 Info, 1 VRAM Insights,
     2 LLM Insights.
+
+## Troubleshooting a blank window
+
+"Cards show `--`, memory 0.00 GB, no processes" has three independent causes that
+look identical. Diagnose in this order; `--once` settles the first two:
+
+1. **The helper reported no adapters** (`"adapters": []`): DXGI enumeration
+   failed. Sensors still arrive (they come from LHM), so the header shows the
+   card while the cards strip and the process table stay empty. Nothing logs it
+   yet - re-run `--once` before touching code (it was transient on this machine).
+2. **The counters returned nothing** (`"processes": {}` **and**
+   `"adapter_memory": {}`): the PDH layer broke. Cross-check with
+   `Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage'`; if PowerShell lists
+   the cards, the bug is ours, not Windows'.
+3. **There is no model server**: LLM Insights is *supposed* to be empty and says
+   "No LLM process found on any GPU".
 
 ## Decisions already made — don't redo them
 
@@ -380,9 +446,10 @@ DATA {"time":ms,
   resident KV* (not the whole pool - that used to claim zero GPU layers) and
   labelled `≈`; without a ready server or a layer count, `known=False`.
   `kv_usage_percent()` exists because `/slots` repeats the whole `n_ctx` on every
-  slot (see gotcha 7). The Model tab's stacked bar tells the same story through
-  `llm_segments()` with the same palette - including an amber *weights on CPU
-  (N/M layers)* segment - so the two tabs never disagree.
+  slot (see gotcha 7). `llm_segments()` still computes the same split and the
+  model details panel uses it for its `weights on CPU` / `KV in system RAM`
+  notes, but the old stacked bar is gone: the two capacity rows are the picture,
+  and a second bar only duplicated them.
 * **Model servers are discovered, not assumed.** `parse_server_flags()` reads one
   command line for the whole family - llama.cpp (`-ngl`, `-c`, `-m`), KoboldCpp
   (`--gpulayers`, `--contextsize`, a *positional* `model.gguf`), TGI
@@ -397,7 +464,7 @@ DATA {"time":ms,
   count (`slots_total` stays None); a `/slots` answer must be a JSON *list*.
 * **Segment colours are shared.** `SEG_WEIGHTS` / `SEG_KV` / `SEG_KV_HOST` /
   `SEG_CPU` / `SEG_ACTIVATION` / `SEG_UNKNOWN` (with `segment_color()`) drive the
-  Model tab bar and legend and the LLM-Insights memory map. They are deliberately
+  LLM-Insights memory map. They are deliberately
   saturated (a test asserts ≥ 4.5:1 contrast on the `#131418` panel).
 * **Diagnostics are part of the product.** Qt messages, thread crashes, sampler
   failures, LLM/native/default-view transitions and the build stamp all go to

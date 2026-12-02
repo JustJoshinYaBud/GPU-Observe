@@ -12,6 +12,7 @@ rem
 rem  Overrides:
 rem    set PYTHON=C:\path\to\python.exe    use that interpreter
 rem    set GPU_OBSERVE_NO_INSTALLER=1      build the portable EXE only
+rem    set GPU_OBSERVE_ALLOW_DIRTY=1       build with uncommitted changes
 rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0"
@@ -20,6 +21,38 @@ echo ============================================================
 echo  GPU Observe - build
 echo ============================================================
 echo.
+
+rem --- 0. a build starts from a commit ---------------------------------------
+rem A build should be reproducible from what is committed: stamping, artefacts
+rem and the log line all point at a commit, and an uncommitted tree makes
+rem "which build was that?" unanswerable. Local commits are enough - nothing is
+rem pushed from here (see the pre-push hook).
+where git >nul 2>nul
+if errorlevel 1 goto :tree_ok
+git rev-parse --git-dir >nul 2>nul
+if errorlevel 1 goto :tree_ok
+git diff --quiet HEAD >nul 2>nul
+if errorlevel 1 goto :tree_dirty
+git diff --cached --quiet >nul 2>nul
+if errorlevel 1 goto :tree_dirty
+for /f "usebackq delims=" %%s in (`git status --porcelain --untracked-files=normal`) do goto :tree_dirty
+goto :tree_ok
+
+:tree_dirty
+if defined GPU_OBSERVE_ALLOW_DIRTY (
+    echo WARNING: building with uncommitted changes ^(GPU_OBSERVE_ALLOW_DIRTY^).
+    goto :tree_ok
+)
+echo ERROR: the working tree has uncommitted changes.
+echo        Commit them first ^(local commits are fine - nothing is pushed^),
+echo        then run build.bat again. An artefact should be reproducible from
+echo        a commit.
+echo.
+echo        To build anyway:  set GPU_OBSERVE_ALLOW_DIRTY=1
+exit /b 1
+
+:tree_ok
+echo [0/4] Working tree is committed (or git is unavailable).
 
 rem --- 1. find a 64-bit Python ----------------------------------------------
 set "PY="

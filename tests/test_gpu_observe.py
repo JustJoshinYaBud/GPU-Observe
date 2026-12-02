@@ -954,6 +954,24 @@ def test_metrics_sample_reports_kv_and_rates():
     assert abs(second["prompt_tok_s"] - 200.0) < 1e-9
 
 
+def test_clamp_percent_keeps_engine_loads_inside_the_axis():
+    assert gpu_observe.clamp_percent(144.0) == 100.0
+    assert gpu_observe.clamp_percent(-3) == 0.0
+    assert gpu_observe.clamp_percent(72.5) == 72.5
+    assert gpu_observe.clamp_percent(None) is None
+
+
+def test_map_gpu_payload_clips_compute_and_copy_above_100():
+    gpu = {"name": "GPU", "prefix": "/gpu-nvidia/0", "sensors": [
+        {"name": "D3D Compute_0", "type": "Load", "value": 144.0},
+        {"name": "D3D Compute_1", "type": "Load", "value": 30.0},
+        {"name": "D3D Copy", "type": "Load", "value": 180.0},
+    ]}
+    mapped = gpu_observe.map_gpu_payload(gpu)
+    assert mapped["compute_load"] == 100.0
+    assert mapped["copy_load"] == 100.0
+
+
 def test_metrics_sample_accepts_percent_scaled_usage():
     latest, _ = gpu_observe.metrics_sample(
         {"vllm:kv_cache_usage_perc": [42.0]}, None, now=1.0)

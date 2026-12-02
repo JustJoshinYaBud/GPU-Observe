@@ -66,7 +66,9 @@ The helper is a child process and dies with the app.
      `/metrics`),
    - emits **one payload** – see the contract in [AGENTS.md](AGENTS.md).
 4. **MainWindow.on_data** groups identical adapters (SLI/NVLink), applies the
-   selected view (`All GPUs` or one card), and updates the three tabs.
+   selected view (`All GPUs` or one card), and updates the three tabs
+   (Info, VRAM Insights, LLM Insights - the old Model tab is gone; its
+   details live at the bottom of LLM Insights).
 
 The UI never blocks on collection: every source is a thread, every update is a
 signal, and missing values are dropped rather than shown as `--`.
@@ -106,6 +108,10 @@ tools\build-helper.bat     :: C# helper -> helper\sensor-host.exe
 tools\build-app.bat        :: PyInstaller one-file -> dist\GPU-Observe.exe, then the Setup EXE
 tools\build-installer.bat  :: Inno Setup -> dist\GPU-Observe-<version>.<build>-Setup.exe
 ```
+
+`build.bat` refuses to run on a dirty working tree: commit first (a local commit
+is enough - nothing is pushed), then build. `GPU_OBSERVE_ALLOW_DIRTY=1` skips
+that check for a throwaway build.
 
 `build-installer.bat` reads `APP_VERSION` (via `tools/version.py`), needs Inno
 Setup 6 (`ISCC.exe` on PATH or in Program Files; override with `ISCC=…`) and

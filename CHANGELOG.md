@@ -61,6 +61,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read in three places, written nowhere); it works now.
 
 ### Changed
+- **The spill alarm moved off the graph.** The VRAM line no longer turns red -
+  the MEMORY card's number does, and the warning chip is unchanged. Red on top
+  of the red system-RAM line read as a third series rather than an alarm.
+- **Multi-series charts are filled too.** Temperatures, engine loads, compute
+  and PCIe RX/TX now have the same gradient as the single-line charts, lighter
+  when several series share the plot, with every fill drawn beneath the lines.
+- **Compute and copy loads are clipped to 100%.** The sensor library adds
+  several engine instances up under one name, which is why the chart read 144%
+  during a llama.cpp generation; a utilisation axis that runs past its own 100%
+  makes no sense.
+- **A build starts from a commit.** `build.bat` refuses to run when the working
+  tree has uncommitted changes (`GPU_OBSERVE_ALLOW_DIRTY=1` overrides), so an
+  artefact always corresponds to a commit - local is enough, nothing is pushed.
 - **`build.bat` is the whole build.** One portable script finds a 64-bit
   Python, installs the pip dependencies, installs Inno Setup per-user when it
   is missing (winget, else the official installer), then builds the collector,
