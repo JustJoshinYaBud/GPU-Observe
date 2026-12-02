@@ -50,15 +50,12 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller pytest pyflakes
 
+      - name: Preflight (repo checks, lint, tests)
+        run: python tools/preflight.py --ci
+
       - name: Compile the sensor helper
         shell: cmd
         run: tools\build-helper.bat
-
-      - name: Lint
-        run: python -m pyflakes gpu_observe.py tests
-
-      - name: Run tests
-        run: python -m pytest tests -q
 
       - name: Bake the repository slug (auto-update target)
         shell: bash

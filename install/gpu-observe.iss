@@ -13,7 +13,7 @@
 #define AppName "GPU Observe"
 #define AppExe "GPU-Observe.exe"
 #define AppPublisher "GPU Observe contributors"
-#define AppURL "https://github.com/zambo/gpu-observe"
+#define AppURL "https://github.com/JustJoshinYaBud/GPU-Observe"
 #define AppId "{{B7E3B6A2-5C4D-4E1F-9A0C-2D8F5A6E7B10}"
 
 [Setup]

@@ -17,7 +17,8 @@ LibreHardwareMonitor assembly is PE32+.
   → one portable **x64** file, `dist\GPU-Observe.exe` (helper + licences embedded)
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
-* Tests: `py -3.13 -m pytest tests -q` — 81, none need a GPU
+* Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
+* Tests: `py -3.13 -m pytest tests -q` — 106, none need a GPU
 
 Shipping is **one EXE**. On first launch it writes `gpu-observe.ini` (interval)
 and `gpu-observe.log` next to itself, and opens on the **primary discrete GPU**
@@ -40,6 +41,9 @@ checklist to hand to whoever tests a build.
 | `tools/build-installer.bat` | runs ISCC with the version read from `tools/version.py` |
 | `tools/version.py` | prints `APP_VERSION` for the build scripts |
 | `tools/publish.ps1` | adds `origin`, pushes `main` + tags, prints the Actions/releases URLs |
+| `tools/preflight.py` | the pre-push / pre-release gate (`--ci`, `--release`, `--artifacts`) |
+| `.githooks/pre-push` + `tools/install-hooks.ps1` | run the gate on every `git push` (sets `core.hooksPath`) |
+| `tests/test_gpu_observe.py`, `tests/test_preflight.py` | pure-logic tests and the gate's own tests |
 | `assets/gpu-observe.svg` | icon source (editable vector) |
 | `assets/gpu-observe.ico` | multi-size icon (16–256 px) used by PyInstaller, Inno Setup and source runs |
 | `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
@@ -410,11 +414,34 @@ DATA {"time":ms,
   (`gpu-observe.ini`, `gpu-observe.log`, `_*.png`) and **`context.md`** are
   never published. `docs/*.png` are part of the repo.
 
+## The gate: preflight.py
+
+One command replaces the old prose checklist. `tools/preflight.py` checks, in
+this order: 64-bit interpreter → required files → version agreement
+(`APP_VERSION`, `version_info.txt`, CHANGELOG section, README chip, both
+installers) → one repository slug everywhere → junk in git + `.gitignore`
+coverage → code invariants (PyQt6 only, the log strings `event loop finished` /
+`window closing` / `sys.excepthook`, `require_64bit`) → the workflow still runs
+the gate and still attaches the release assets → git state → lint and tests.
+
+| Invocation | Use it for |
+|---|---|
+| `py -3.13 tools/preflight.py` | before a push; `--ci` drops the git-state checks (what CI runs) |
+| `--release` | before creating/pushing a `v*` tag: clean tree, version is the newest CHANGELOG section, tag points at HEAD |
+| `--artifacts` | before handing a build to a tester: `dist\*.exe` exists, reports `APP_VERSION`, newer than its inputs |
+| `--no-tests` | fast loop while editing |
+
+`.githooks/pre-push` runs it on every push and adds `--release` when a `v*` tag
+is pushed; `SKIP_PREFLIGHT=1 git push` bypasses once. The hook is **opt-in per
+clone** - run `tools\install-hooks.ps1` once (it sets `core.hooksPath`). The
+gate's own helpers are tested in `tests/test_preflight.py`, so it is not
+untested code guarding tested code.
+
 ## Verifying a change
 
-1. `py -3.13 -m pyflakes gpu_observe.py tests` — should be silent;
-   `py -3.13 -m pytest tests -q` — 81 tests, none of which need a GPU. Use the
-   64-bit interpreter: the 32-bit one on `PATH` has no PyQt6.
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 106 tests
+   itself, so one command replaces the old two. Use the 64-bit interpreter:
+   the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
    card, Info shows charts, VRAM Insights lists real processes, the dropdown switches
    views; close it and confirm **no `sensor-host.exe` or `GPU-Observe.exe` is
@@ -431,7 +458,7 @@ DATA {"time":ms,
 
 ### Before handing a build to a tester
 
-- [ ] pyflakes clean, 81 tests green
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 106 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

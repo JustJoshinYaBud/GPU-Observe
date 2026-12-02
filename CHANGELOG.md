@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`tools/preflight.py` - one gate before every push and release.** It checks
+  the 64-bit interpreter, the files the build needs, version agreement
+  (`APP_VERSION`, `version_info.txt`, CHANGELOG, README, both installers), that
+  every repository URL names the same owner, that no build output or runtime
+  state is tracked, that README links resolve, the code invariants (PyQt6 only,
+  the diagnostics strings, the x64 guard), that the workflow still runs the gate
+  and still attaches the release assets, the local git state (`--release`: clean
+  tree, tag at HEAD, newest CHANGELOG section), optionally the built EXE
+  (`--artifacts`), and finally pyflakes + pytest.
+- **A pre-push hook** (`.githooks/pre-push`, installed with
+  `tools\install-hooks.ps1`) that runs the gate on every push and switches to
+  `--release` mode when a `v*` tag is being pushed. `SKIP_PREFLIGHT=1 git push`
+  bypasses it once.
+- The gate runs in CI too: `build.yml` replaced its separate lint and test steps
+  with `python tools/preflight.py --ci`.
+- `tests/test_preflight.py` proves the gate catches what it claims (stale
+  repository owner, build output in git, dead README screenshot, missing
+  CHANGELOG section) rather than trusting it.
+
 ### Fixed
 - `install/install.ps1` no longer carries a hard-coded version fallback. It used
   to write `0.2.0` into *Apps & features* whenever the installed EXE did not
@@ -14,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now falls back to the release tag it downloaded.
 
 ### Changed
+- `install/gpu-observe.iss` pointed `AppURL` at `github.com/zambo/gpu-observe`;
+  the installer's links now go to the real repository (caught by the new slug
+  check).
 - A release can no longer be published from a tree labelled with an older
   version. A test asserts that `APP_VERSION`, `version_info.txt`, the top
   CHANGELOG section, the README version chip and the installer script all agree,

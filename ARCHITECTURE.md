@@ -117,9 +117,35 @@ and LibreHardwareMonitorLib is a PE32+ assembly. The EXE embeds the helper, Qt,
 Python and the licence texts; it writes `gpu-observe.ini` and
 `gpu-observe.log` next to itself on first run.
 
+### The gate
+
+`tools/preflight.py` is the single "is this ready to publish?" command. The git
+hook, CI and the release flow all call it instead of re-implementing checks.
+
+| Mode | Adds |
+|---|---|
+| `py -3.13 tools/preflight.py` | everything, including local git state (clean tree, in sync with `origin/main`) |
+| `--ci` | drops the developer-machine checks - the step `build.yml` runs |
+| `--release` | nothing uncommitted, `APP_VERSION` is the newest CHANGELOG section, `v<version>` (if it exists) points at HEAD |
+| `--artifacts` | `dist\GPU-Observe.exe` and the Setup EXE exist, report `APP_VERSION`, and are newer than their inputs |
+| `--no-tests` | skips pyflakes + pytest (fast edit loop) |
+
+Always checked: 64-bit interpreter, the files the build and release need,
+version agreement (`APP_VERSION`, `version_info.txt`, CHANGELOG, README,
+installer), one repository slug everywhere, no build output or runtime state in
+git, README links, code invariants (PyQt6 only, the diagnostics strings, the x64
+guard) and that `build.yml` still runs the gate and still attaches the release
+assets.
+
+`.githooks/pre-push` (installed by `tools\install-hooks.ps1`, which sets
+`core.hooksPath`) runs the gate before every push, and switches to `--release`
+when a `v*` tag is being pushed. Bypass once with `SKIP_PREFLIGHT=1 git push`.
+The gate's own helpers are unit-tested in `tests/test_preflight.py`.
+
 ### CI
 
-`.github/workflows/build.yml` runs pyflakes + pytest on every push/PR, builds
+`.github/workflows/build.yml` runs the gate (`preflight.py --ci`, which includes
+pyflakes and pytest) and the tag/version guard on every push/PR, builds
 the EXE, verifies the PE machine type of both the app and the helper, takes a
 `--once` snapshot, installs Inno Setup and builds the Setup EXE, then uploads
 both artifacts. On a `v*` tag it attaches `GPU-Observe.exe` (what the updater
@@ -131,7 +157,10 @@ Release.
 1. `APP_VERSION` in `gpu_observe.py`
 2. `version_info.txt` (Windows file version)
 3. `CHANGELOG.md` – move Unreleased into the new version
-4. commit, then `git tag vX.Y.Z && git push --tags`
+4. `py -3.13 tools\preflight.py --release` – must end with `READY`
+5. commit, then `git tag -a vX.Y.Z -m "GPU Observe X.Y.Z"` and
+   `git push && git push origin vX.Y.Z` (the pre-push hook re-runs the gate in
+   `--release` mode, and CI refuses a tag that disagrees with `APP_VERSION`)
 
 ## 6. Auto-update
 

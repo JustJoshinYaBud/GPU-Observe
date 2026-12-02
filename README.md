@@ -147,6 +147,16 @@ pip install PyQt6 psutil pyinstaller pytest pyflakes
 py -3.13 -m pytest tests -q
 ```
 
+Before pushing or tagging, run the repository gate — version agreement, the
+repository slug, junk in git, README links, the CI workflow, then lint and
+tests. `tools\install-hooks.ps1` wires it into `git push`.
+
+```bat
+py -3.13 tools\preflight.py             :: before a push
+tools\install-hooks.ps1                :: install the pre-push hook
+py -3.13 tools\preflight.py --release  :: before a v* tag
+```
+
 Close any running `GPU-Observe.exe` / `sensor-host.exe` first — Windows locks
 the binaries.
 
