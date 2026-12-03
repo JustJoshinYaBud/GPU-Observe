@@ -977,7 +977,7 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
                      main_label="weights", draft_label="Draft model",
                      spill_label="KV", main_legend=None, draft_legend=None,
                      vision_legend=None, spill_legend=None,
-                     fold_overhead=False) -> dict:
+                     other_kind="apps") -> dict:
     """Tile the model across the two memories it lives in.
 
     Two rows, each scaled to its own capacity like a disk-usage bar: the card
@@ -1004,11 +1004,11 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
     page: subtract the CPU weights first, then treat the remainder as KV on the
     host, bounded by the card's room.
 
-    ``fold_overhead`` marks a single-process map: the bytes that process holds
-    beyond the model and the KV estimate are its own runtime (CUDA context,
-    compute buffers), so they widen the model block instead of becoming an
-    "other apps" slice. The generic map is fed the whole adapter, where the
-    remainder really is other apps, so it leaves them visible.
+    ``other_kind`` names the VRAM remainder. The generic map is fed the whole
+    adapter, so whatever the subject process does not hold is other apps
+    ("apps"). The LLM map is fed one process's usage, so the same remainder is
+    that process's own runtime - the CUDA context and the compute buffers - and
+    is named as its own slice ("runtime"), never as somebody else's memory.
     """
     weights_total = max(0.0, float(weights_total or 0))
     weights_cpu = max(0.0, float(weights_cpu or 0))
@@ -1109,20 +1109,10 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
         vram_other = max(0.0, measured_vram - weights_gpu - kv_vram)
     else:
         vram_other = max(0.0, float(other_vram))
-    # A single process's remainder is that process's own runtime - the CUDA
-    # context and the compute buffers llama.cpp allocates for a big batch -
-    # not somebody else's memory. The LLM map folds it into the model block so
-    # one program cannot be painted as two owners; the generic map is fed the
-    # whole adapter, where the remainder really is other apps, so it stays.
-    overhead = 0.0
-    if fold_overhead and vram_other > 0:
-        overhead = vram_other
-        text_gpu += vram_other
-        weights_gpu += vram_other
-        vram_other = 0.0
     # Free is what the card has left after *everything* the driver counts,
-    # including that remainder. Computing it from the parts we can name made a
-    # 96%-full card claim gigabytes of free space and drew the row past 100%.
+    # including the named remainder. Computing it from the parts we could name
+    # made a 96%-full card claim gigabytes of free space and drew the row past
+    # 100%.
     accounted = weights_gpu + kv_vram + vram_other
     free = (max(0.0, boundary - max(accounted, measured_vram))
             if boundary is not None else 0.0)
@@ -1132,7 +1122,8 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             "draft_vram": draft_gpu,
             "draft_cpu": draft_cpu,
             "vram_other": vram_other,
-            "overhead": overhead,
+            "overhead": vram_other,
+            "other_kind": other_kind,
             "main_label": main_label,
             "spill_label": spill_label,
             "main_legend": main_legend or main_label,
@@ -3673,6 +3664,12 @@ class MemoryMap(QWidget):
         kv_is_cache = tiles.get("spill_label") == "KV cache"
         kv_text = tiles.get("spill_legend") or tiles.get("spill_label", "KV")
         kv_colour = SEG_KV if kv_is_cache else SEG_KV_HOST
+        # The VRAM remainder is one of two things: the subject process's own
+        # runtime (single-process map) or other applications (whole-adapter
+        # map). They share the grey slot only in the latter case.
+        runtime_other = tiles.get("other_kind") == "runtime"
+        other_text = "Runtime buffer" if runtime_other else "Other apps"
+        other_colour = SEG_ACTIVATION if runtime_other else self.OTHER
         entries = [(tiles.get("main_legend", "Model"), SEG_WEIGHTS)]
         if tiles.get("vision_vram", 0) > 0 or tiles.get("ram_vision", 0) > 0:
             entries.append((tiles.get("vision_legend", "Vision engine"),
@@ -3681,7 +3678,9 @@ class MemoryMap(QWidget):
             entries.append((tiles.get("draft_legend", "Draft model"), SEG_DRAFT))
         if tiles.get("kv_vram", 0) > 0 or tiles.get("ram_kv", 0) > 0:
             entries.append((kv_text, kv_colour))
-        if (tiles.get("vram_other", 0) > 0 or tiles.get("ram_other", 0) > 0):
+        if tiles.get("vram_other", 0) > 0:
+            entries.append((other_text, other_colour))
+        if tiles.get("ram_other", 0) > 0:
             entries.append(("Other apps", self.OTHER))
         legend_x = outer.left() + 12 + p.fontMetrics().horizontalAdvance("Memory map") + 16
         p.setFont(QFont("Segoe UI", 8))
@@ -3734,8 +3733,8 @@ class MemoryMap(QWidget):
                                   tiles.get("draft_label", "Draft model"), True))
         vram_segments += [
             (kv, SEG_KV, f"KV cache {gb(kv)}", True),
-            (tiles.get("vram_other", 0), self.OTHER,
-             f"Other apps {gb(tiles.get('vram_other', 0))}", False),
+            (tiles.get("vram_other", 0), other_colour,
+             f"{other_text} {gb(tiles.get('vram_other', 0))}", runtime_other),
             (tiles["free_vram"], "#22252c", f"free {gb(tiles['free_vram'])}", False),
         ]
         self._row(p, QRectF(x0, row1, x1 - x0, row_h), vram_segments, vram_total)
@@ -5524,7 +5523,7 @@ class MainWindow(QMainWindow):
                 draft_legend="Draft model",
                 spill_label="KV cache",
                 spill_legend="KV cache",
-                fold_overhead=True)
+                other_kind="runtime")
             host_used = float(tiles.get("kv_host") or 0)
             if vision_bytes:
                 caption = (f"{model_name} {gb(text_bytes)} + "

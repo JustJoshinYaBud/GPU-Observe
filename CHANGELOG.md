@@ -27,15 +27,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
-- **The memory map no longer invents "other apps" or free VRAM on a full
-  card.** The LLM map is fed one process's dedicated usage, so the bytes that
-  process holds beyond the GGUF file and the KV estimate (CUDA context,
-  compute buffers) used to be painted as a grey *Other apps* slice - on a card
-  where nothing else held VRAM - and `free` was computed without them, so the
-  row summed to 8.26 GB on an 8 GB bar. The remainder now widens the model
-  block (captioned `+X runtime in VRAM`) and `free` comes from the driver's
-  measured figure. The whole-adapter map still shows real other apps, now with
-  a truthful free figure.
+- **Every LLM slice on the VRAM row is named, and a full card tells the
+  truth about free space.** The LLM map is fed one process's dedicated usage,
+  so the bytes that process holds beyond the GGUF file and the KV estimate
+  (CUDA context, compute buffers) used to be painted as a grey *Other apps*
+  slice - on a card where nothing else held VRAM - and `free` was computed
+  without them, so the row summed to 8.26 GB on an 8 GB bar. The remainder is
+  now its own named slice, **Runtime buffer**, in the same near-white the
+  Model-details segments use for `runtime` (the blue model block keeps the
+  real file size; the caption still says `+X runtime in VRAM`), and `free`
+  comes from the driver's measured figure. The whole-adapter map still shows
+  real other apps, now with a truthful free figure.
 - **KV-on-CPU is now explicit.** `--no-kv-offload` is parsed, so the KV cache
   stays on the SYSTEM RAM row even when the card has free space; the caption
   says `KV cache on CPU`. The map labels the slices by entity (model name,

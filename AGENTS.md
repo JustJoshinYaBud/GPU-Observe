@@ -239,14 +239,16 @@ DATA {"time":ms,
   caption keeps the measured numbers; a ⚠ warning appears when either spill
   happens. The weight split is estimated from VRAM residency for auto-fit
   servers, labelled `≈` and never painted as a confident block.
-* **One process is never painted as two owners.** The LLM map is fed *one*
-  process's dedicated usage, so whatever it holds beyond the GGUF file and the
-  KV estimate (CUDA context, llama.cpp's compute/graph buffers for a big
-  `--batch-size`) belongs to that process - `fold_overhead=True` widens the
-  model block with it (the caption says `+X runtime in VRAM`) instead of
-  drawing a grey "Other apps" slice for one program. The generic VRAM-Insights
-  map is fed the whole adapter, where the same remainder really is other apps,
-  so it keeps the grey block. `free_vram` is
+* **Every LLM slice on the VRAM row is named.** The LLM map is fed *one*
+  process's dedicated usage, so the remainder it holds beyond the GGUF file and
+  the KV estimate (CUDA context, llama.cpp's compute/graph buffers for a big
+  `--batch-size`) is that process's own runtime and is drawn as its own slice:
+  `other_kind="runtime"` → the block and the legend entry read **Runtime
+  buffer** in `SEG_ACTIVATION` (the near-white the Model-details segments
+  always used for `runtime`), with dark label text. The blue model block keeps
+  the model's real file size. The generic VRAM-Insights map is fed the whole
+  adapter, where the same remainder really is other apps, so it stays grey
+  **Other apps**. `free_vram` is
   `card - max(named parts, measured dedicated)`, never `card - named parts`:
   the old form let a saturated card sum to 8.26 GB on an 8 GB bar and quote
   2.57 GB of free space on a 96%-full card.

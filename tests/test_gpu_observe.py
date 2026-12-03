@@ -666,11 +666,12 @@ def test_memory_map_saturated_card_adds_up_to_its_capacity():
     t = gpu_observe.memory_map_tiles(weights_total=5.38, kv_used=4.91,
                                      kv_pool=16.51, vram_total=8.0,
                                      vram_used=7.75, shared_bytes=2.80,
-                                     fold_overhead=True)
-    assert t["vram_other"] == 0.0                    # nothing is "other apps"
-    assert abs(t["overhead"] - 0.26) < 1e-9          # ... the process's runtime
-    assert abs(t["text_vram"] - 5.64) < 1e-9
+                                     other_kind="runtime")
+    assert abs(t["text_vram"] - 5.38) < 1e-9
     assert abs(t["kv_vram"] - 2.11) < 1e-9
+    # The process's own runtime is its own named slice, never "other apps".
+    assert abs(t["vram_other"] - 0.26) < 1e-9
+    assert t["other_kind"] == "runtime"
     assert abs(t["free_vram"] - 0.25) < 1e-9
     total = t["text_vram"] + t["kv_vram"] + t["vram_other"] + t["free_vram"]
     assert total <= 8.0 + 1e-9
@@ -681,8 +682,8 @@ def test_memory_map_generic_map_keeps_other_apps_and_fits_the_card():
     t = gpu_observe.memory_map_tiles(weights_total=2.0, vram_total=8.0,
                                      vram_used=7.5)
     assert abs(t["vram_other"] - 5.5) < 1e-9
+    assert t["other_kind"] == "apps"
     assert abs(t["free_vram"] - 0.5) < 1e-9
-    assert t["overhead"] == 0.0
 
 
 def test_version_ordering_for_the_updater():
