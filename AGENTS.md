@@ -68,28 +68,35 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `674b6d1` (named Runtime-buffer slice), plus a
-  helper rebuild after each build. `git log --oneline origin/main..HEAD` lists
-  them; `preflight` reports them as local only. The user asked for local
-  builds - do not push without an explicit request.
-* **Version:** release line `1.1`, local build **`1.1.10` (build 10)** from
-  `674b6d1`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.10-Setup.exe` both report 1.1.10. `.build-number` is
-  10, so the next local build is 11. `CHANGELOG.md` `## [Unreleased]` holds the
+  single-instance guard) through `b022ac9` (measured KV spill, 512 MiB alarm,
+  no false red), plus a helper rebuild after each build.
+  `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
+  local only. The user asked for local builds - do not push without an
+  explicit request.
+* **Version:** release line `1.1`, local build **`1.1.12` (build 12)** from
+  `b022ac9`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.12-Setup.exe` both report 1.1.12. `.build-number` is
+  12, so the next local build is 13. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
-* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 37-133 process rows
-  on the last `--once` depending on what is running; all three tabs render from
-  the built EXE, which opens at 0.25 s and sums the memory map to the card
-  (weights + KV + free ≤ card, no grey "Other apps" on the VRAM row; the
-  **Runtime buffer** slice appears labelled whenever the LLM process's own
-  remainder is wide enough to fit its text); the single-instance mutex and
-  kill-on-close helper job were tested; `preflight --artifacts` 59 passed
-  (148 tests).
+* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), ~40 process rows on
+  the last `--once` (COD holding the card, no model loaded); all three tabs
+  render from the built EXE, which opens at 0.25 s. The map sums to the card,
+  the LLM host share is the measured WDDM shared counter (0.27 GB, not the
+  3.09 GB the estimate claimed), the spill alarm starts at 512 MiB, and a
+  game's ordinary shared memory shows slate instead of red. The single-instance
+  mutex and kill-on-close helper job were tested; `preflight --artifacts` 59
+  passed (151 tests).
 * **Open threads:** no code signing (SmartScreen on first run), AMD still not
   validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
   (positional model id) is unparsed, the chosen GPU view is not persisted,
-  `--once` is a single raw sample.
+  `--once` is a single raw sample. **A server with no `/slots`** (Ollama's
+  runner on some builds, KoboldCpp, TGI) reports no token count, so `kv_used`
+  is 0 and the LLM map draws no spill at all even when the driver reports one;
+  the fix is to fall back to the measured host share when the estimate is
+  unknown. The token estimate itself (summed across `--parallel` slots) can
+  still over-count shared prefixes, which is why the map now trusts the
+  measured counter instead.
 * **New known blocker - collector under extreme spill:** with a 27B Q4 + 40k
   context on the 8 GB card, the helper's DXGI/PDH watcher sometimes returns
   **empty adapters/processes** while sensors still arrive. Windows'
