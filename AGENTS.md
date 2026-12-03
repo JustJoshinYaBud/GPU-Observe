@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 151, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 152, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,7 +47,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   151 tests. Green, or stop and read the named files.
+   152 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -272,13 +272,17 @@ DATA {"time":ms,
   payload by `_update_vram_map()`: it takes the process with the most
   dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
   host-visible shared memory on the SYSTEM RAM row, every other app's VRAM
-  grey, other apps' RAM grey). That shared block is neutral slate
-  (`SEG_UNKNOWN`) until the card's shared *total* crosses `SPILL_WARNING` and
-  only then goes red (`spill_colour()`): a game's few hundred MB of D3D
-  staging heaps is normal, and painting it in the alarm colour made an idle
-  card look like a spill. The decision sums the card's processes instead of
-  reading the top process alone, so the block can never disagree with the
-  MEMORY card's red number.
+  grey, other apps' RAM grey). That shared block is **amber** (`SEG_CPU`),
+  never red: red is the KV cache's colour everywhere, and a whole-adapter
+  map's shared slice is host-visible memory (D3D staging/upload heaps), not
+  the cache. Whether it is a *spill* is a separate question, answered by
+  `spill_state()`: over `SPILL_WARNING` (512 MiB) **and** the card out of room
+  (under 5% free, floored at 256 MiB), summed across the card's processes.
+  WDDM hands out system-backed memory on request, so a game can hold several
+  hundred MB with gigabytes of VRAM free. The alarm lives in the MEMORY card,
+  the chart chip and the caption - not in the slice's hue. The caption names
+  the holders (`shared by cod.exe 0.48 GB`, `+N more` when several processes
+  contribute).
   For an LLM top process it reuses the tiles computed by
   `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
   model and KV cache keep the same labels and colours there too instead of one
@@ -298,9 +302,9 @@ DATA {"time":ms,
   deleted. The status bar still carries `RAM x / y · CPU n%`.
 * **The VRAM chart is the spill alarm - but the line keeps its colour.**
   `chart_mem` carries two series, *VRAM used* (`#60a5fa`) and *system RAM*
-  (`#f87171`, sum of per-process `shared_bytes`). Above `SPILL_WARNING`
-  (512 MiB) of shared memory the axis grows to fit the spill if it exceeds the
-  card, `set_warning()` draws
+  (`#f87171`, sum of per-process `shared_bytes`). On a real spill - over
+  `SPILL_WARNING` (512 MiB) **and** under 5% free, see `spill_state()` - the
+  axis grows to fit the spill if it exceeds the card, `set_warning()` draws
   a solid red chip in the plot's top-right corner ("⚠ Warning: VRAM capacity
   exceeded"), and **the MEMORY card's number turns red** with `+X shared` under
   the total. The line itself stays blue: recolouring it made it look like a
@@ -696,7 +700,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 151 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 152 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -716,7 +720,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 151 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 152 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

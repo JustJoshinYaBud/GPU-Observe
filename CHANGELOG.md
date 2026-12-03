@@ -32,14 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
-- **VRAM Insights no longer paints ordinary shared memory red.** The
-  biggest-process map used the spill colour for any host-visible block, so an
-  idle card with a game (cod.exe: 6.06 GB VRAM, 0.48 GB shared) showed a red
-  bar on the SYSTEM RAM row as if something had gone wrong. The block is now
-  neutral slate until it passes `SPILL_WARNING`, then turns red - the same
-  threshold as the chart chip and the MEMORY card (`spill_colour()`), using
-  the card's shared total so the block and the MEMORY number always agree. The
+- **VRAM Insights paints shared memory amber, and names its holders.** The
+  biggest-process map used the KV-red spill colour for any host-visible block,
+  so an idle card with a game (cod.exe: 6.06 GB VRAM, 0.48 GB shared) showed a
+  red bar on the SYSTEM RAM row as if something had gone wrong. Red now means
+  the KV cache and nothing else; the shared block wears `SEG_CPU` (amber), and
+  the caption lists who holds it (`shared by cod.exe 0.48 GB`, `+N more`). The
   legend also stops listing "Other apps" twice when both rows have grey.
+- **Shared GPU memory is only an alarm when the card is actually full.** WDDM
+  hands out system-backed memory on request (D3D staging and upload heaps), so
+  a game can hold 0.5 GB of it with 1.9 GB of VRAM free - which the 512 MiB
+  rule alone called a spill. `spill_state()` now needs both halves: over
+  `SPILL_WARNING` **and** under 5% free (floored at 256 MiB), summed across
+  the card's processes. The MEMORY number, both chart chips and the caption
+  all use it; the slice's colour no longer doubles as the alarm.
 - **The KV cache's "in system RAM" figure now matches the driver.** The LLM
   map's host share is the measured WDDM shared counter (the same number as the
   Info tab's `+X shared` and Task Manager's shared GPU memory) and the VRAM

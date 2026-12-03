@@ -562,13 +562,27 @@ def test_memory_map_tiles_split_kv_by_measured_shared():
     assert t["ram_other"] == 13.0
 
 
-def test_shared_gpu_memory_is_red_only_when_it_is_a_real_spill():
-    """cod.exe's 0.48 GB of host-visible D3D memory is not an alarm."""
+def test_a_spill_needs_pressure_not_just_shared_memory():
+    """Host-visible memory with gigabytes free is not a spill."""
     G = gpu_observe.GIB
-    assert gpu_observe.spill_colour(0.48 * G) == gpu_observe.SEG_UNKNOWN
-    assert gpu_observe.spill_colour(0.50 * G) == gpu_observe.SEG_UNKNOWN
-    assert gpu_observe.spill_colour(0.60 * G) == gpu_observe.SEG_KV
-    assert gpu_observe.spill_colour(None) == gpu_observe.SEG_UNKNOWN
+    # 0.6 GB host-backed, card has 2 GB spare -> D3D staging heaps, not a spill
+    assert gpu_observe.spill_state(0.6 * G, 2.0 * G, 8.0 * G) is False
+    # the same block with the card nearly full -> a real spill
+    assert gpu_observe.spill_state(0.6 * G, 0.2 * G, 8.0 * G) is True
+    # a small block on a full card is not an alarm either
+    assert gpu_observe.spill_state(0.2 * G, 0.1 * G, 8.0 * G) is False
+    # no capacity known: fall back to size alone
+    assert gpu_observe.spill_state(0.6 * G) is True
+
+
+def test_shared_memory_never_wears_the_kv_cache_colour():
+    """Red belongs to the KV cache; host-visible memory is amber."""
+    assert gpu_observe.SEG_CPU != gpu_observe.SEG_KV
+    t = gpu_observe.memory_map_tiles(weights_total=2.0, vram_total=8.0,
+                                     vram_used=7.5, kv_host=0.5,
+                                     spill_label="shared")
+    assert t["spill_label"] == "shared"          # widget paints it SEG_CPU
+    assert t["spill_legend"] == "shared in system RAM"
 
 
 def test_spill_warning_starts_at_half_a_gigabyte():

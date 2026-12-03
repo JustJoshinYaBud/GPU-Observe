@@ -268,15 +268,23 @@ KIB = float(1 << 10)
 SPILL_WARNING = 512 * MIB
 
 
-def spill_colour(shared_bytes: float) -> str:
-    """Red only for a real spill; ordinary host-visible memory is not one.
+def spill_state(shared_bytes, free_bytes=None, total_bytes=None) -> bool:
+    """True only when memory is host-backed *and* the card had nowhere to put it.
 
-    A game or browser legitimately keeps a few hundred MB of GPU allocations
-    in system memory (D3D staging and upload heaps). Painting that red read as
-    "something is wrong" when nothing was, so the whole-adapter map uses the
-    neutral slate until the block crosses SPILL_WARNING.
+    WDDM hands out system-backed GPU memory on request - D3D staging and
+    upload heaps, host-visible buffers - so a program can hold several hundred
+    MB of it with gigabytes of VRAM free. A spill needs both halves: a
+    sizeable host-backed block (over SPILL_WARNING) and a card that is out of
+    room (under 5% free, floored at 256 MiB). Size alone made an idle card
+    with a game look like it was spilling.
     """
-    return SEG_KV if float(shared_bytes or 0) > SPILL_WARNING else SEG_UNKNOWN
+    shared = float(shared_bytes or 0)
+    if shared <= SPILL_WARNING:
+        return False
+    if free_bytes is None or not total_bytes:
+        return True                      # size is all we know
+    slack = max(256 * MIB, 0.05 * float(total_bytes))
+    return float(free_bytes) < slack
 
 
 # Sample interval until the user picks one. 0.1 s is the floor (the helper's own
@@ -992,7 +1000,7 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
                      shared_bytes=None, ram_used=0.0, ram_total=None, other_vram=None,
                      main_label="weights", draft_label="Draft model",
                      spill_label="KV", main_legend=None, draft_legend=None,
-                     vision_legend=None, spill_legend=None, spill_colour=None,
+                     vision_legend=None, spill_legend=None,
                      other_kind="apps") -> dict:
     """Tile the model across the two memories it lives in.
 
@@ -1145,10 +1153,6 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             "draft_legend": draft_legend or draft_label,
             "vision_legend": vision_legend or "Vision engine",
             "spill_legend": spill_legend or f"{spill_label} in system RAM",
-            # Red means "this spilled". A process's ordinary host-visible
-            # allocations are not a spill, so the whole-adapter map passes a
-            # neutral slate until the block crosses SPILL_WARNING.
-            "spill_colour": spill_colour or SEG_KV,
             "kv_vram": kv_vram,
             "kv_host": kv_remaining,
             "weights_cpu": weights_cpu,
@@ -3681,8 +3685,11 @@ class MemoryMap(QWidget):
 
         kv_is_cache = tiles.get("spill_label") == "KV cache"
         kv_text = tiles.get("spill_legend") or tiles.get("spill_label", "KV")
-        kv_colour = (SEG_KV if kv_is_cache
-                     else tiles.get("spill_colour", SEG_KV_HOST))
+        # Red is the KV cache's colour everywhere; the whole-adapter map's
+        # "shared" block is host-visible memory, not the cache, so it wears the
+        # amber SEG_CPU. The spill *alarm* is the caption and the MEMORY card,
+        # not this slice's hue.
+        kv_colour = SEG_KV if kv_is_cache else SEG_CPU
         # The VRAM remainder is one of two things: the subject process's own
         # runtime (single-process map) or other applications (whole-adapter
         # map). They share the grey slot only in the latter case.
@@ -4905,7 +4912,18 @@ class MainWindow(QMainWindow):
         shared_total = sum(float(p.get("shared_bytes") or 0)
                            for entry in entries
                            for p in (entry["snap"].get("processes") or []))
-        self._mem_spill = shared_total > SPILL_WARNING
+        used_total = 0.0
+        capacity = 0.0
+        for entry in entries:
+            entry_used, entry_total = self._memory_totals(entry["snap"],
+                                                         entry["sensors"])
+            used_total += float(entry_used or 0)
+            capacity += float(entry_total or 0)
+        # a spill needs a sizeable host-backed block *and* a card with no room
+        self._mem_spill = spill_state(
+            shared_total,
+            (capacity - used_total) if capacity and used_total else None,
+            capacity or None)
         # the graph stays blue; the MEMORY value is what turns red
         self.card_mem.set_accent("#ef4444" if self._mem_spill else "#60a5fa")
         self._configure_chart_series(entries, mode)
@@ -4927,7 +4945,7 @@ class MainWindow(QMainWindow):
             # a spill can exceed the card size; keep the line on the chart
             self.chart_mem.fixed_max = max(1.0, max(total or 0, shared) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
-                                       if shared > SPILL_WARNING else "")
+                                       if self._mem_spill else "")
             self.chart_temp.push_values({"GPU": sensors.get("temp"),
                                          "Hot Spot": sensors.get("hot_spot"),
                                          "Memory": sensors.get("mem_temp")})
@@ -4985,17 +5003,15 @@ class MainWindow(QMainWindow):
                                 if e["sensors"].get("fan_rpm") is not None
                                 else e["sensors"].get("fan")))
 
-            capacity = 0.0
             memory_values = {}
             for entry in entries:
-                used, total = self._memory_totals(entry["snap"], entry["sensors"])
+                used, _total = self._memory_totals(entry["snap"], entry["sensors"])
                 memory_values[entry["label"]] = (used / GIB) if used else None
-                capacity += total or 0
             memory_values["system RAM"] = (shared_total / GIB) if shared_total else None
             self.chart_mem.push_values(memory_values)   # one call: all series aligned
             self.chart_mem.fixed_max = max(1.0, max(capacity, shared_total) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
-                                       if shared_total > SPILL_WARNING else "")
+                                       if self._mem_spill else "")
 
             tx_values, rx_values = [], []
             for entry in entries:
@@ -5052,6 +5068,10 @@ class MainWindow(QMainWindow):
         # map's colour must agree with it even when no single process is over
         # the line (0.3 GB in two processes is still 0.6 GB off the card).
         shared_total = sum(float(p.get("shared_bytes") or 0) for p in procs)
+        total_vram = float(snap.get("vram_total") or 0)
+        used_vram = float(snap.get("vram_used") or 0)
+        free_vram = (total_vram - used_vram) if total_vram and used_vram else None
+        spilling = spill_state(shared_total, free_vram, total_vram or None)
         system = self.last_payload.get("system") or {}
         top_llm = top.get("llm") or {}
         llm_tiles = getattr(self, "_llm_tiles", None)
@@ -5075,14 +5095,25 @@ class MainWindow(QMainWindow):
                                      ram_used=system.get("ram_used") or 0,
                                      ram_total=system.get("ram_total"),
                                      main_label=name, spill_label="shared",
-                                     main_legend="VRAM used",
-                                     spill_colour=spill_colour(shared_total))
+                                     main_legend="VRAM used")
             caption = f"{name}: {gb(dedicated)} VRAM"
             if vision_total > 0:
                 caption += f"  ·  {gb(vision_total)} vision"
             if shared > 64 * MIB:
                 caption += f"  ·  {gb(shared)} in system RAM"
-        if shared_total > SPILL_WARNING:
+            # say who is holding it: the map's block is the top process, but
+            # the card-wide total can come from several
+            holders = sorted(
+                (p for p in procs if (p.get("shared_bytes") or 0) > 32 * MIB),
+                key=lambda p: p.get("shared_bytes") or 0, reverse=True)
+            if holders:
+                named = ", ".join(
+                    f"{p.get('name') or ('pid ' + str(p.get('pid')))} "
+                    f"{gb(p.get('shared_bytes'))}" for p in holders[:2])
+                if len(holders) > 2:
+                    named += f" +{len(holders) - 2} more"
+                caption += f"  ·  shared by {named}"
+        if spilling:
             caption += "  ·  ⚠ spilling out of VRAM"
         caption += (f"  ·  {len(procs)} process{'es' if len(procs) != 1 else ''}"
                     " on this GPU")
