@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 148, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 151, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,7 +47,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   148 tests. Green, or stop and read the named files.
+   151 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -252,11 +252,24 @@ DATA {"time":ms,
   `card - max(named parts, measured dedicated)`, never `card - named parts`:
   the old form let a saturated card sum to 8.26 GB on an 8 GB bar and quote
   2.57 GB of free space on a 96%-full card.
+* **The host share is measured, not derived.** When `shared_bytes` is known the
+  drawn split is `kv_host = min(shared - weights_cpu, kv_used)` and
+  `kv_vram = min(kv_used - kv_host, room)` - the correction works in both
+  directions, so a KV estimate that over-reports (slots sharing a cached
+  prefix, `--ctx-checkpoints`, a reserved rather than filled pool) can no
+  longer paint system-RAM KV the driver never recorded. Before this, KV could
+  only be pulled back into VRAM when the card had room left, so on a full card
+  the map showed gigabytes of phantom spill while the Info tab's `+X shared`,
+  Task Manager and the driver all said ~0.3 GB.
 * **VRAM Insights = memory map + processes.** `self.vram_map` is fed from every
   payload by `_update_vram_map()`: it takes the process with the most
   dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
-  shared spill red on the SYSTEM RAM row, every other app's VRAM grey, other
-  apps' RAM grey). For an LLM top process it reuses the tiles computed by
+  host-visible shared memory on the SYSTEM RAM row, every other app's VRAM
+  grey, other apps' RAM grey). That shared block is neutral slate
+  (`SEG_UNKNOWN`) until it crosses `SPILL_WARNING` and only then goes red
+  (`spill_colour()`): a game's few hundred MB of D3D staging heaps is normal,
+  and painting it in the alarm colour made an idle card look like a spill.
+  For an LLM top process it reuses the tiles computed by
   `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
   model and KV cache keep the same labels and colours there too instead of one
   undifferentiated "shared" block. It needs no model, so the tab is never
@@ -275,8 +288,9 @@ DATA {"time":ms,
   deleted. The status bar still carries `RAM x / y · CPU n%`.
 * **The VRAM chart is the spill alarm - but the line keeps its colour.**
   `chart_mem` carries two series, *VRAM used* (`#60a5fa`) and *system RAM*
-  (`#f87171`, sum of per-process `shared_bytes`). Above 256 MiB of shared memory
-  the axis grows to fit the spill if it exceeds the card, `set_warning()` draws
+  (`#f87171`, sum of per-process `shared_bytes`). Above `SPILL_WARNING`
+  (512 MiB) of shared memory the axis grows to fit the spill if it exceeds the
+  card, `set_warning()` draws
   a solid red chip in the plot's top-right corner ("⚠ Warning: VRAM capacity
   exceeded"), and **the MEMORY card's number turns red** with `+X shared` under
   the total. The line itself stays blue: recolouring it made it look like a
@@ -672,7 +686,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 148 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 151 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -692,7 +706,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 148 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 151 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

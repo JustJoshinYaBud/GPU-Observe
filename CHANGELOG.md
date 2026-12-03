@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The VRAM spill warning starts at 512 MiB** (`SPILL_WARNING`), up from
+  256 MiB: the driver pages a few hundred MB of CUDA bookkeeping around even
+  when nothing is wrong, and the MEMORY card turning red on that was noise.
+  The chart chip, the red MEMORY value and the VRAM-Insights "spilling out of
+  VRAM" caption all use the one constant.
 - **The default polling interval is 0.25 s** (`DEFAULT_INTERVAL`), down from
   0.5 s, so the window updates four times a second out of the box. A saved
   `interval` in `gpu-observe.ini` still wins, and the dropdown keeps 0.1-5 s.
@@ -27,6 +32,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **VRAM Insights no longer paints ordinary shared memory red.** The
+  biggest-process map used the spill colour for any host-visible block, so an
+  idle card with a game (cod.exe: 6.06 GB VRAM, 0.48 GB shared) showed a red
+  bar on the SYSTEM RAM row as if something had gone wrong. The block is now
+  neutral slate until it passes `SPILL_WARNING`, then turns red - the same
+  threshold as the chart chip and the MEMORY card (`spill_colour()`). The
+  legend also stops listing "Other apps" twice when both rows have grey.
+- **The KV cache's "in system RAM" figure now matches the driver.** The LLM
+  map's host share is the measured WDDM shared counter (the same number as the
+  Info tab's `+X shared` and Task Manager's shared GPU memory) and the VRAM
+  share is whatever the card has room for. A KV estimate that over-reports -
+  slots sharing a cached prefix, `--ctx-checkpoints`, a pool that is reserved
+  rather than filled - is no longer painted as system RAM just because the
+  card could not take it back; on a 9B in 8 GB the map claimed 3.09 GB
+  host-side against a measured 0.27 GB.
 - **Every LLM slice on the VRAM row is named, and a full card tells the
   truth about free space.** The LLM map is fed one process's dedicated usage,
   so the bytes that process holds beyond the GGUF file and the KV estimate

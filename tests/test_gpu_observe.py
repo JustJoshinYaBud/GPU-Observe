@@ -562,6 +562,41 @@ def test_memory_map_tiles_split_kv_by_measured_shared():
     assert t["ram_other"] == 13.0
 
 
+def test_shared_gpu_memory_is_red_only_when_it_is_a_real_spill():
+    """cod.exe's 0.48 GB of host-visible D3D memory is not an alarm."""
+    G = gpu_observe.GIB
+    assert gpu_observe.spill_colour(0.48 * G) == gpu_observe.SEG_UNKNOWN
+    assert gpu_observe.spill_colour(0.50 * G) == gpu_observe.SEG_UNKNOWN
+    assert gpu_observe.spill_colour(0.60 * G) == gpu_observe.SEG_KV
+    assert gpu_observe.spill_colour(None) == gpu_observe.SEG_UNKNOWN
+
+
+def test_spill_warning_starts_at_half_a_gigabyte():
+    # The driver pages a few hundred MB of CUDA bookkeeping around even when
+    # nothing is wrong; the 256 MiB alarm was noise.
+    assert gpu_observe.SPILL_WARNING == 512 * gpu_observe.MIB
+
+
+def test_memory_map_never_paints_more_host_kv_than_the_driver_reports():
+    """A KV estimate larger than the measurement must not invent a spill.
+
+    Live shape: 5.38 GB of weights, 2.36 GB of room beside them, a 3.95 GB KV
+    estimate (slots share cached prefixes, ctx-checkpoints) and only 0.27 GB
+    the driver actually backs with system RAM - what the Info tab's "shared"
+    figure and Task Manager both show. The map used to paint the theoretical
+    leftover (3.09 GB) on the SYSTEM RAM row, contradicting both.
+    """
+    t = gpu_observe.memory_map_tiles(
+        weights_total=5.38, kv_used=3.95, kv_pool=6.35,
+        vram_total=8.12, vram_used=7.74, shared_bytes=0.27,
+        ram_used=21.0, ram_total=32.0, other_kind="runtime")
+    assert abs(t["kv_host"] - 0.27) < 1e-9     # the measured shared counter
+    assert abs(t["ram_kv"] - 0.27) < 1e-9
+    assert abs(t["kv_vram"] - 2.36) < 1e-9     # everything the card has room for
+    assert abs(t["free_vram"] - 0.38) < 1e-9
+    assert t["kv_vram"] + t["kv_host"] <= t["vram_used"]
+
+
 def test_memory_map_tiles_measured_shared_can_move_kv_to_host():
     t = gpu_observe.memory_map_tiles(
         weights_total=2.0, kv_used=2.0, vram_total=8.0, vram_used=2.0,

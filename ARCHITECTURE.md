@@ -85,7 +85,7 @@ Three tabs, all driven by the same payload:
 
 | Tab | What it answers |
 |---|---|
-| **Info** | "What is this card doing?" One chart per value the card broadcasts, in an adaptive grid that re-flows instead of scrolling. The VRAM chart is also the spill alarm: a red line and a solid "⚠ Warning: VRAM capacity exceeded" chip when system-backed memory exceeds 256 MiB. |
+| **Info** | "What is this card doing?" One chart per value the card broadcasts, in an adaptive grid that re-flows instead of scrolling. The VRAM chart is also the spill alarm: a solid "⚠ Warning: VRAM capacity exceeded" chip (the line itself stays blue) when system-backed memory exceeds 512 MiB (`SPILL_WARNING`). |
 | **VRAM Insights** | "Where did the VRAM go?" A live memory map (biggest GPU process vs everything else; a VRAM bar above a system-RAM bar, with the model name, Vision and KV cache called out) and the process table. Needs no model, so it is never blank. |
 | **LLM Insights** | "What is the model doing?" KV occupancy, throughput, the model's memory map (the model name / Vision / Draft model / KV cache, with the same colours on the VRAM and SYSTEM RAM rows), and the GGUF details panel at the bottom with its text-weight, vision and draft sizes. |
 

@@ -263,6 +263,22 @@ GIB = float(1 << 30)
 MIB = float(1 << 20)
 KIB = float(1 << 10)
 
+# How much system-backed GPU memory counts as a spill. Below this the driver's
+# own paging (a few hundred MB of CUDA bookkeeping) is not worth an alarm.
+SPILL_WARNING = 512 * MIB
+
+
+def spill_colour(shared_bytes: float) -> str:
+    """Red only for a real spill; ordinary host-visible memory is not one.
+
+    A game or browser legitimately keeps a few hundred MB of GPU allocations
+    in system memory (D3D staging and upload heaps). Painting that red read as
+    "something is wrong" when nothing was, so the whole-adapter map uses the
+    neutral slate until the block crosses SPILL_WARNING.
+    """
+    return SEG_KV if float(shared_bytes or 0) > SPILL_WARNING else SEG_UNKNOWN
+
+
 # Sample interval until the user picks one. 0.1 s is the floor (the helper's own
 # minimum); anything faster only makes the process counters lag behind the UI.
 DEFAULT_INTERVAL = 0.25
@@ -976,7 +992,7 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
                      shared_bytes=None, ram_used=0.0, ram_total=None, other_vram=None,
                      main_label="weights", draft_label="Draft model",
                      spill_label="KV", main_legend=None, draft_legend=None,
-                     vision_legend=None, spill_legend=None,
+                     vision_legend=None, spill_legend=None, spill_colour=None,
                      other_kind="apps") -> dict:
     """Tile the model across the two memories it lives in.
 
@@ -1069,22 +1085,20 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
     else:
         kv_vram = 0.0
 
-    # WDDM shared pages are the ground truth for "how much is host-backed",
-    # but they are not labelled. Subtract the CPU-resident weights first, then
-    # treat the remainder as KV on the host and move the theoretical split
-    # toward that measurement, bounded by the card's room.
-    if shared_bytes is not None and kv_in_vram:
+    # WDDM shared pages are the ground truth for how much of this process is
+    # host-backed, but the driver does not say which bytes they are. Subtract
+    # the CPU-resident weights first, then make the drawn split agree with that
+    # measurement in *both* directions: the KV estimate (tokens x KV/token)
+    # over-reports whenever slots share a cached prefix (ctx-checkpoints,
+    # --parallel) or the pool is reserved rather than filled, and the old code
+    # could only move KV host->VRAM when the card had room left - so on a full
+    # card it painted gigabytes of system-RAM KV that Task Manager, the Info
+    # tab's "shared" figure and the driver all disagreed with.
+    if shared_bytes is not None and kv_in_vram and boundary is not None:
         measured_host = max(0.0, float(shared_bytes) - weights_cpu)
         measured_host = min(measured_host, kv_used)
-        if measured_host < kv_remaining:
-            move = min(kv_remaining - measured_host,
-                       max(0.0, room - kv_vram))
-            kv_vram += move
-            kv_remaining -= move
-        elif measured_host > kv_remaining:
-            move = min(measured_host - kv_remaining, kv_vram)
-            kv_vram -= move
-            kv_remaining += move
+        kv_vram = min(max(0.0, kv_used - measured_host), room)
+        kv_remaining = measured_host
 
     used = max(0.0, float(ram_used or 0))
     total = float(ram_total) if ram_total else None
@@ -1131,6 +1145,10 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             "draft_legend": draft_legend or draft_label,
             "vision_legend": vision_legend or "Vision engine",
             "spill_legend": spill_legend or f"{spill_label} in system RAM",
+            # Red means "this spilled". A process's ordinary host-visible
+            # allocations are not a spill, so the whole-adapter map passes a
+            # neutral slate until the block crosses SPILL_WARNING.
+            "spill_colour": spill_colour or SEG_KV,
             "kv_vram": kv_vram,
             "kv_host": kv_remaining,
             "weights_cpu": weights_cpu,
@@ -3663,7 +3681,8 @@ class MemoryMap(QWidget):
 
         kv_is_cache = tiles.get("spill_label") == "KV cache"
         kv_text = tiles.get("spill_legend") or tiles.get("spill_label", "KV")
-        kv_colour = SEG_KV if kv_is_cache else SEG_KV_HOST
+        kv_colour = (SEG_KV if kv_is_cache
+                     else tiles.get("spill_colour", SEG_KV_HOST))
         # The VRAM remainder is one of two things: the subject process's own
         # runtime (single-process map) or other applications (whole-adapter
         # map). They share the grey slot only in the latter case.
@@ -3678,9 +3697,11 @@ class MemoryMap(QWidget):
             entries.append((tiles.get("draft_legend", "Draft model"), SEG_DRAFT))
         if tiles.get("kv_vram", 0) > 0 or tiles.get("ram_kv", 0) > 0:
             entries.append((kv_text, kv_colour))
+        labels = set()
         if tiles.get("vram_other", 0) > 0:
             entries.append((other_text, other_colour))
-        if tiles.get("ram_other", 0) > 0:
+            labels.add(other_text)
+        if tiles.get("ram_other", 0) > 0 and "Other apps" not in labels:
             entries.append(("Other apps", self.OTHER))
         legend_x = outer.left() + 12 + p.fontMetrics().horizontalAdvance("Memory map") + 16
         p.setFont(QFont("Segoe UI", 8))
@@ -4884,7 +4905,7 @@ class MainWindow(QMainWindow):
         shared_total = sum(float(p.get("shared_bytes") or 0)
                            for entry in entries
                            for p in (entry["snap"].get("processes") or []))
-        self._mem_spill = shared_total > 256 * MIB
+        self._mem_spill = shared_total > SPILL_WARNING
         # the graph stays blue; the MEMORY value is what turns red
         self.card_mem.set_accent("#ef4444" if self._mem_spill else "#60a5fa")
         self._configure_chart_series(entries, mode)
@@ -4906,7 +4927,7 @@ class MainWindow(QMainWindow):
             # a spill can exceed the card size; keep the line on the chart
             self.chart_mem.fixed_max = max(1.0, max(total or 0, shared) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
-                                       if shared > 256 * MIB else "")
+                                       if shared > SPILL_WARNING else "")
             self.chart_temp.push_values({"GPU": sensors.get("temp"),
                                          "Hot Spot": sensors.get("hot_spot"),
                                          "Memory": sensors.get("mem_temp")})
@@ -4974,7 +4995,7 @@ class MainWindow(QMainWindow):
             self.chart_mem.push_values(memory_values)   # one call: all series aligned
             self.chart_mem.fixed_max = max(1.0, max(capacity, shared_total) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
-                                       if shared_total > 256 * MIB else "")
+                                       if shared_total > SPILL_WARNING else "")
 
             tx_values, rx_values = [], []
             for entry in entries:
@@ -5050,13 +5071,14 @@ class MainWindow(QMainWindow):
                                      ram_used=system.get("ram_used") or 0,
                                      ram_total=system.get("ram_total"),
                                      main_label=name, spill_label="shared",
-                                     main_legend="VRAM used")
+                                     main_legend="VRAM used",
+                                     spill_colour=spill_colour(shared))
             caption = f"{name}: {gb(dedicated)} VRAM"
             if vision_total > 0:
                 caption += f"  ·  {gb(vision_total)} vision"
             if shared > 64 * MIB:
                 caption += f"  ·  {gb(shared)} in system RAM"
-        if shared > 256 * MIB:
+        if shared > SPILL_WARNING:
             caption += "  ·  ⚠ spilling out of VRAM"
         caption += (f"  ·  {len(procs)} process{'es' if len(procs) != 1 else ''}"
                     " on this GPU")
