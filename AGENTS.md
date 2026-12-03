@@ -68,21 +68,24 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard), `6e961e5` (rebuilt helper), `0408e03` (docs catch-up),
-  `74162f7` (generic memory-map legend) and the helper rebuild that followed.
+  single-instance guard) through `9d5f998` (0.25 s default, memory-map overhead
+  and free-VRAM fix), plus a helper rebuild after each build.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
-  local only. The user asked for a local build - do not push without an
+  local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.8` (build 8)** from
-  `74162f7`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.8-Setup.exe` both report 1.1.8. `.build-number` is 8,
-  so the next local build is 9. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.9` (build 9)** from
+  `9d5f998`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.9-Setup.exe` both report 1.1.9. `.build-number` is 9,
+  so the next local build is 10. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
 * **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 133 process rows on
-  the last `--once` (a 27B Q4 in 8 GB, so the extreme-spill case), all three
-  tabs render from the built EXE; the single-instance mutex and kill-on-close
-  helper job were tested; `preflight --artifacts` 59 passed (145 tests).
+  the last `--once` (a Qwen3.8-9B Q4 at 131k ctx in 8 GB, so the extreme-spill
+  case); all three tabs render from the built EXE, which now opens at 0.25 s
+  and sums the memory map to the card (6.80 + 0.83 + 0.50 = 8.13 GB on an
+  8.12 GB card, no grey "Other apps"); the single-instance mutex and
+  kill-on-close helper job were tested; `preflight --artifacts` 59 passed
+  (148 tests).
 * **Open threads:** no code signing (SmartScreen on first run), AMD still not
   validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
   (positional model id) is unparsed, the chosen GPU view is not persisted,
