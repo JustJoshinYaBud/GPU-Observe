@@ -266,9 +266,12 @@ DATA {"time":ms,
   dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
   host-visible shared memory on the SYSTEM RAM row, every other app's VRAM
   grey, other apps' RAM grey). That shared block is neutral slate
-  (`SEG_UNKNOWN`) until it crosses `SPILL_WARNING` and only then goes red
-  (`spill_colour()`): a game's few hundred MB of D3D staging heaps is normal,
-  and painting it in the alarm colour made an idle card look like a spill.
+  (`SEG_UNKNOWN`) until the card's shared *total* crosses `SPILL_WARNING` and
+  only then goes red (`spill_colour()`): a game's few hundred MB of D3D
+  staging heaps is normal, and painting it in the alarm colour made an idle
+  card look like a spill. The decision sums the card's processes instead of
+  reading the top process alone, so the block can never disagree with the
+  MEMORY card's red number.
   For an LLM top process it reuses the tiles computed by
   `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
   model and KV cache keep the same labels and colours there too instead of one

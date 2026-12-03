@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   idle card with a game (cod.exe: 6.06 GB VRAM, 0.48 GB shared) showed a red
   bar on the SYSTEM RAM row as if something had gone wrong. The block is now
   neutral slate until it passes `SPILL_WARNING`, then turns red - the same
-  threshold as the chart chip and the MEMORY card (`spill_colour()`). The
+  threshold as the chart chip and the MEMORY card (`spill_colour()`), using
+  the card's shared total so the block and the MEMORY number always agree. The
   legend also stops listing "Other apps" twice when both rows have grey.
 - **The KV cache's "in system RAM" figure now matches the driver.** The LLM
   map's host share is the measured WDDM shared counter (the same number as the

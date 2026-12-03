@@ -5048,6 +5048,10 @@ class MainWindow(QMainWindow):
         name = top.get("name") or f"PID {top.get('pid')}"
         dedicated = float(top.get("vram_bytes") or 0)
         shared = float(top.get("shared_bytes") or 0)
+        # The MEMORY card's alarm is the whole card's shared total, so the
+        # map's colour must agree with it even when no single process is over
+        # the line (0.3 GB in two processes is still 0.6 GB off the card).
+        shared_total = sum(float(p.get("shared_bytes") or 0) for p in procs)
         system = self.last_payload.get("system") or {}
         top_llm = top.get("llm") or {}
         llm_tiles = getattr(self, "_llm_tiles", None)
@@ -5072,13 +5076,13 @@ class MainWindow(QMainWindow):
                                      ram_total=system.get("ram_total"),
                                      main_label=name, spill_label="shared",
                                      main_legend="VRAM used",
-                                     spill_colour=spill_colour(shared))
+                                     spill_colour=spill_colour(shared_total))
             caption = f"{name}: {gb(dedicated)} VRAM"
             if vision_total > 0:
                 caption += f"  ·  {gb(vision_total)} vision"
             if shared > 64 * MIB:
                 caption += f"  ·  {gb(shared)} in system RAM"
-        if shared > SPILL_WARNING:
+        if shared_total > SPILL_WARNING:
             caption += "  ·  ⚠ spilling out of VRAM"
         caption += (f"  ·  {len(procs)} process{'es' if len(procs) != 1 else ''}"
                     " on this GPU")
