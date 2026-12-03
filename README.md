@@ -114,7 +114,7 @@ Every step is logged as `update: …` in `gpu-observe.log`.
 | **VRAM Insights** | The always-on memory map and every process on the GPU: dedicated VRAM, shared memory, GPU %, and the model attached to an LLM process. Click a row for details; double-click an LLM row to open its model. |
 | **LLM Insights** | KV-cache occupancy, tokens cached, prompt/decode throughput, slots, prefix-cache hit rate, the model's memory map (the model name / Vision / Draft model / KV cache against the card and against total RAM, with the same entity colours on both rows), and the model's GGUF details with its text-weight, vision and draft sizes. |
 
-`Alt+1…3` switches tabs. Polling is **0.5 s by default** (0.1–5 s selectable) and
+`Alt+1…3` switches tabs. Polling is **0.25 s by default** (0.1–5 s selectable) and
 the choice is remembered between launches.
 
 ## Where the numbers come from

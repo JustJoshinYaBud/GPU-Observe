@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 145, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 148, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,7 +47,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   145 tests. Green, or stop and read the named files.
+   148 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -236,6 +236,17 @@ DATA {"time":ms,
   caption keeps the measured numbers; a ⚠ warning appears when either spill
   happens. The weight split is estimated from VRAM residency for auto-fit
   servers, labelled `≈` and never painted as a confident block.
+* **One process is never painted as two owners.** The LLM map is fed *one*
+  process's dedicated usage, so whatever it holds beyond the GGUF file and the
+  KV estimate (CUDA context, llama.cpp's compute/graph buffers for a big
+  `--batch-size`) belongs to that process - `fold_overhead=True` widens the
+  model block with it (the caption says `+X runtime in VRAM`) instead of
+  drawing a grey "Other apps" slice for one program. The generic VRAM-Insights
+  map is fed the whole adapter, where the same remainder really is other apps,
+  so it keeps the grey block. `free_vram` is
+  `card - max(named parts, measured dedicated)`, never `card - named parts`:
+  the old form let a saturated card sum to 8.26 GB on an 8 GB bar and quote
+  2.57 GB of free space on a 96%-full card.
 * **VRAM Insights = memory map + processes.** `self.vram_map` is fed from every
   payload by `_update_vram_map()`: it takes the process with the most
   dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
@@ -414,8 +425,11 @@ the app tick); this is a collector gap, not a UI/render bug.
   All three are gitignored, so a build never dirties the tree. The log opens
   with `1.1.N <when> (local|ci)` and the version chip reads `v1.1.N`.
   `--artifacts` fails if the EXE's patch field is 0 or disagrees with the stamp.
-* **0.5 s default interval**; sensors follow it (helper floor 100 ms), while
-  `nvidia-smi` (≤2/s) and process counters (2/s) are decoupled so 0.1 s is cheap.
+* **0.25 s default interval** (`DEFAULT_INTERVAL`, the same value the dropdown
+  lists); sensors follow it (helper floor 100 ms), while
+  `nvidia-smi` (≤2/s) and process counters (2/s) are decoupled so 0.1 s is
+  cheap. A saved `interval` in the ini still wins over the default - the default
+  only seeds a first run or a cleared setting.
   The choice persists in `gpu-observe.ini` (per-user `QSettings` if read-only).
 * **GGUF is parsed from the header only** (`read_gguf`): arch, layers, heads,
   embedding, params, quant, train context. Tensor data is never read. Large
@@ -653,7 +667,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 145 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 148 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -673,7 +687,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 145 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 148 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

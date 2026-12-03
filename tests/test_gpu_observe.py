@@ -103,6 +103,12 @@ def test_interval_persistence(tmp_path, monkeypatch):
     assert gpu_observe.load_saved_interval() == 0.25
 
 
+def test_default_interval_is_a_quarter_second():
+    # The dropdown offers 0.1 / 0.25 / 0.5 / 1 / 2 / 5 s; 0.25 is the start.
+    assert gpu_observe.DEFAULT_INTERVAL == 0.25
+    assert 0.1 <= gpu_observe.DEFAULT_INTERVAL <= 5.0
+
+
 def test_formatting():
     assert gpu_observe.gb(1 << 30) == "1.00 GB"
     assert gpu_observe.gb(None) == "--"
@@ -646,6 +652,37 @@ def test_memory_map_tiles_vram_row_leaves_real_free_space():
     assert abs(t["kv_vram"] - 2.52) < 1e-9
     assert abs(t["free_vram"] - 0.36) < 1e-9
     assert t["vram_used"] == 7.76
+
+
+def test_memory_map_saturated_card_adds_up_to_its_capacity():
+    """A spill must not paint the row past the card.
+
+    Live shape of a 9B Q4 at 39k tokens on an 8 GB card: 5.38 GB of weights,
+    4.91 GB of KV used (2.80 GB of it paged to system RAM), 7.75 GB measured
+    dedicated. The old `free` ignored the process's own runtime, so the
+    segments summed to 8.26 GB on an 8 GB bar and the 0.26 GB runtime was
+    labelled "Other apps" - on a card where nothing else held VRAM.
+    """
+    t = gpu_observe.memory_map_tiles(weights_total=5.38, kv_used=4.91,
+                                     kv_pool=16.51, vram_total=8.0,
+                                     vram_used=7.75, shared_bytes=2.80,
+                                     fold_overhead=True)
+    assert t["vram_other"] == 0.0                    # nothing is "other apps"
+    assert abs(t["overhead"] - 0.26) < 1e-9          # ... the process's runtime
+    assert abs(t["text_vram"] - 5.64) < 1e-9
+    assert abs(t["kv_vram"] - 2.11) < 1e-9
+    assert abs(t["free_vram"] - 0.25) < 1e-9
+    total = t["text_vram"] + t["kv_vram"] + t["vram_other"] + t["free_vram"]
+    assert total <= 8.0 + 1e-9
+
+
+def test_memory_map_generic_map_keeps_other_apps_and_fits_the_card():
+    """The whole-adapter map: the remainder really is other apps."""
+    t = gpu_observe.memory_map_tiles(weights_total=2.0, vram_total=8.0,
+                                     vram_used=7.5)
+    assert abs(t["vram_other"] - 5.5) < 1e-9
+    assert abs(t["free_vram"] - 0.5) < 1e-9
+    assert t["overhead"] == 0.0
 
 
 def test_version_ordering_for_the_updater():

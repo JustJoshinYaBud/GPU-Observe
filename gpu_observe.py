@@ -263,6 +263,10 @@ GIB = float(1 << 30)
 MIB = float(1 << 20)
 KIB = float(1 << 10)
 
+# Sample interval until the user picks one. 0.1 s is the floor (the helper's own
+# minimum); anything faster only makes the process counters lag behind the UI.
+DEFAULT_INTERVAL = 0.25
+
 SMI_QUERY = "name,driver_version,memory.total,memory.used," \
                   "utilization.gpu,utilization.memory,temperature.gpu," \
                   "power.draw,power.limit,clocks.sm,clocks.mem,fan.speed," \
@@ -972,7 +976,8 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
                      shared_bytes=None, ram_used=0.0, ram_total=None, other_vram=None,
                      main_label="weights", draft_label="Draft model",
                      spill_label="KV", main_legend=None, draft_legend=None,
-                     vision_legend=None, spill_legend=None) -> dict:
+                     vision_legend=None, spill_legend=None,
+                     fold_overhead=False) -> dict:
     """Tile the model across the two memories it lives in.
 
     Two rows, each scaled to its own capacity like a disk-usage bar: the card
@@ -998,6 +1003,12 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
     corrects the theoretical KV split without pretending the driver labels each
     page: subtract the CPU weights first, then treat the remainder as KV on the
     host, bounded by the card's room.
+
+    ``fold_overhead`` marks a single-process map: the bytes that process holds
+    beyond the model and the KV estimate are its own runtime (CUDA context,
+    compute buffers), so they widen the model block instead of becoming an
+    "other apps" slice. The generic map is fed the whole adapter, where the
+    remainder really is other apps, so it leaves them visible.
     """
     weights_total = max(0.0, float(weights_total or 0))
     weights_cpu = max(0.0, float(weights_cpu or 0))
@@ -1074,8 +1085,6 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             move = min(measured_host - kv_remaining, kv_vram)
             kv_vram -= move
             kv_remaining += move
-    free = (max(0.0, boundary - weights_gpu - kv_vram)
-            if boundary is not None else 0.0)
 
     used = max(0.0, float(ram_used or 0))
     total = float(ram_total) if ram_total else None
@@ -1100,12 +1109,30 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
         vram_other = max(0.0, measured_vram - weights_gpu - kv_vram)
     else:
         vram_other = max(0.0, float(other_vram))
+    # A single process's remainder is that process's own runtime - the CUDA
+    # context and the compute buffers llama.cpp allocates for a big batch -
+    # not somebody else's memory. The LLM map folds it into the model block so
+    # one program cannot be painted as two owners; the generic map is fed the
+    # whole adapter, where the remainder really is other apps, so it stays.
+    overhead = 0.0
+    if fold_overhead and vram_other > 0:
+        overhead = vram_other
+        text_gpu += vram_other
+        weights_gpu += vram_other
+        vram_other = 0.0
+    # Free is what the card has left after *everything* the driver counts,
+    # including that remainder. Computing it from the parts we can name made a
+    # 96%-full card claim gigabytes of free space and drew the row past 100%.
+    accounted = weights_gpu + kv_vram + vram_other
+    free = (max(0.0, boundary - max(accounted, measured_vram))
+            if boundary is not None else 0.0)
     return {"weights_vram": weights_gpu,
             "text_vram": text_gpu,
             "vision_vram": vision_gpu,
             "draft_vram": draft_gpu,
             "draft_cpu": draft_cpu,
             "vram_other": vram_other,
+            "overhead": overhead,
             "main_label": main_label,
             "spill_label": spill_label,
             "main_legend": main_legend or main_label,
@@ -2668,7 +2695,8 @@ class MonitorWorker(QThread):
     SMI_INTERVAL = 0.4
     INVENTORY_INTERVAL = 3.0
 
-    def __init__(self, adapters=None, interval: float = 0.5, parent=None) -> None:
+    def __init__(self, adapters=None, interval: float = DEFAULT_INTERVAL,
+                 parent=None) -> None:
         super().__init__(parent)
         self.adapters = [dict(adapter) for adapter in (adapters or [])]
         self.interval = max(0.1, float(interval))
@@ -4009,7 +4037,8 @@ class MainWindow(QMainWindow):
         # chosen yet": default_view() then picks the discrete card (see on_data).
         self._view_chosen = view is not None
         # --interval wins; otherwise restore whatever the user last picked
-        chosen = interval if interval is not None else (load_saved_interval() or 0.5)
+        chosen = (interval if interval is not None
+                  else (load_saved_interval() or DEFAULT_INTERVAL))
         self.interval = max(0.1, float(chosen))
         self.adapters = list_adapters()
         self.groups: list = []
@@ -4132,8 +4161,12 @@ class MainWindow(QMainWindow):
         options = {0.1, 0.25, 0.5, 1.0, 2.0, 5.0, round(self.interval, 3)}
         for value in sorted(options):
             self.interval_box.addItem(f"{value:g} s", value)
+        fallback = next((index for index in range(self.interval_box.count())
+                         if abs(float(self.interval_box.itemData(index))
+                                - DEFAULT_INTERVAL) < 1e-6), 0)
         default = next((index for index in range(self.interval_box.count())
-                        if abs(float(self.interval_box.itemData(index)) - self.interval) < 1e-6), 2)
+                        if abs(float(self.interval_box.itemData(index)) - self.interval) < 1e-6),
+                       fallback)
         self.interval_box.setCurrentIndex(default)
         self.interval_box.currentIndexChanged.connect(self._on_interval)
         controls.addWidget(self.interval_box)
@@ -5490,7 +5523,8 @@ class MainWindow(QMainWindow):
                 draft_label=draft_name,
                 draft_legend="Draft model",
                 spill_label="KV cache",
-                spill_legend="KV cache")
+                spill_legend="KV cache",
+                fold_overhead=True)
             host_used = float(tiles.get("kv_host") or 0)
             if vision_bytes:
                 caption = (f"{model_name} {gb(text_bytes)} + "
@@ -5499,6 +5533,9 @@ class MainWindow(QMainWindow):
                 caption = f"{model_name} {gb(text_bytes)}"
             if draft_bytes:
                 caption += f" + Draft {draft_name} {gb(draft_bytes)}"
+            overhead = float(tiles.get("overhead") or 0)
+            if overhead > 256 * MIB:
+                caption += f"  ·  +{gb(overhead)} runtime in VRAM"
             if kv_pool_bytes:
                 caption += (f"  ·  KV cache {gb(kv_used_bytes or 0)} of "
                             f"{gb(kv_pool_bytes)} in use")
@@ -5586,7 +5623,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--gpu", type=int, default=None,
                     help="show only this adapter (default: every GPU combined)")
     ap.add_argument("-i", "--interval", type=float, default=None,
-                    help="sampling interval in seconds (default: last used, minimum 0.1)")
+                    help="sampling interval in seconds (default: last used, else "
+                         f"{DEFAULT_INTERVAL:g}; minimum 0.1)")
     ap.add_argument("--once", action="store_true", help="print one sample as JSON and exit (no window)")
     ap.add_argument("--shot", metavar="PATH",
                     help="save a PNG of the window to PATH after a few seconds, then exit")
@@ -5606,7 +5644,7 @@ def print_once(gpu_index: int = 0, out_path: str | None = None) -> int:
     """Headless sanity check: one helper sample plus nvidia-smi, no GUI."""
     smi = NvidiaSmi()
     host = SystemSampler()
-    collector = SensorHost(0.5)
+    collector = SensorHost(DEFAULT_INTERVAL)
     collector.start()
 
     deadline = time.monotonic() + 15.0
