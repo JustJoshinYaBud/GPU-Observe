@@ -78,19 +78,21 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `044df8f` (resident per-process counters, no
+  single-instance guard) through `0d6f0b5` (resident per-process counters, no
   invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
   memory map computed once and projected onto both tabs, a cache that no longer
   resizes the model block, MoE CPU weights itemized and drawn as the model,
-  per-stage build skips, the per-process owner map, and the Setup wizard's
-  desktop icon on by default), plus the helper binary kept current with the C#.
+  per-stage build skips, the per-process owner map with a 500 MB slice floor,
+  the Setup wizard's desktop icon on by default, and the discoverability files
+  `llms.txt` / `CLAUDE.md` plus the README FAQ), plus the helper binary kept
+  current with the C#.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.26` (build 26)** from
-  `044df8f`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.26-Setup.exe` both report 1.1.26. `.build-number` is
-  26, so the next local build is 27. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.27` (build 27)** from
+  `0d6f0b5`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.27-Setup.exe` both report 1.1.27. `.build-number` is
+  27, so the next local build is 28. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -139,7 +141,12 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   0.48 GB shared GPU memory`; the SYSTEM RAM row carries the amber
   **Shared GPU memory** slice, and the MEMORY card reads `+0.48 GB shared GPU
   memory`. The Setup EXE `1.1.26` offers the Desktop icon checked by default
-  and always writes the Start Menu shortcut.
+  and always writes the Start Menu shortcut. **500 MB floor** (1.1.27):
+  `PROCESS_SLICE_FLOOR` is now `500 * MIB`; the built EXE on this idle desktop
+  (2.03 of 15.98 GB, 26 process rows) still names `dwm.exe 0.94 GB` (it clears
+  the new floor itself) + `Other apps 1.09 GB` + `free 13.96 GB`. The same
+  commit adds `llms.txt`, `CLAUDE.md`, the README FAQ/keywords, and the
+  Discoverability section above; `preflight` green: pyflakes clean, 175 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
