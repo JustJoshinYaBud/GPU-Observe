@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 158, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 160, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,7 +47,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   158 tests. Green, or stop and read the named files.
+   160 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -102,7 +102,7 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   needs >1 GiB host-backed **and** the card under 5% free - the 35B spills
   10.14 GB with 1.11 GB free (7%), so it paints the amber block and names the
   spill in the caption but does not trip the ⚠ chip. That floor is the open
-  question, not the numbers. `preflight` green: pyflakes clean, 158 tests.
+  question, not the numbers. `preflight` green: pyflakes clean, 160 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
@@ -301,17 +301,20 @@ DATA {"time":ms,
   MEMORY card, the chart chip and the caption - not in the slice's hue. The
   caption names the holders (`shared by cod.exe 0.48 GB`, `+N more` when
   several processes contribute).
-  For an LLM top process it reuses the tiles computed by
-  `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
-  model and KV cache keep the same labels and colours there too instead of one
-  undifferentiated "shared" block - but only while those tiles add up to what
-  the card measures (`llm_tiles_match_card`, 10% or 256 MiB). The LLM tiles are
-  sized from the model *file*, so a 19.71 GB model on a 16 GB card was drawn as
-  a 15.98 GB block at "100% used", with no free space and no room for the
-  2.38 GB that dwm, Steam and friends really held. When they disagree the map
-  switches to the measured block, labels it with the model name, and the
-  caption names the whole model next to the resident part. It needs no model,
-  so the tab is never blank.
+  **One map, two projections.** `_compute_memory_map()` builds the tiles once
+  per payload (`_top_holder_map` for the frame the VRAM tab describes, the
+  model's own process for LLM Insights) and both tabs draw them unchanged -
+  same slices, same caption. Every total is a measurement (`measured_model_tiles`:
+  the subject's Local Usage for what is resident, Non Local Usage for what is
+  host-backed, the card's own usage, the machine's RAM); the loader's plan only
+  decides what the resident bytes are *called*. The cache in use is resident
+  first, the weights take what is left of that block, whatever did not fit is
+  drawn blue and named after the model on the SYSTEM RAM row, and host-backed
+  bytes the plan cannot explain stay grey as the process's runtime. The old
+  split - the LLM tab sizing its bars from the model *file* (a 19.71 GB model
+  drawn as 15.98 GB at "100% used") and the VRAM tab measuring - is gone, as is
+  the anonymous amber "shared in system RAM" block for a model. It needs no
+  model, so the tab is never blank.
 * **Model details live at the bottom of LLM Insights**, below a vertical
   splitter (`charts + memory map` above, `model_page` below, 2:2 stretch). The
   old `SegmentBar` and its legend are gone - the two capacity bars already show
@@ -742,7 +745,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 158 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 160 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -762,7 +765,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 158 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 160 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

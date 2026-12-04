@@ -273,12 +273,14 @@ def _contrast(a: str, b: str) -> float:
 
 def test_segment_colours_are_distinct():
     colours = gpu_observe.SEGMENT_COLORS
-    assert set(colours) == {"weights", "weights_cpu", "vision", "draft", "kv",
-                            "kv_host", "activation", "unknown"}
-    # The KV cache is the same red in VRAM and in system RAM.
+    assert set(colours) == {"weights", "weights_cpu", "weights_host", "vision",
+                            "draft", "kv", "kv_host", "activation", "unknown"}
+    # The KV cache is the same red in VRAM and in system RAM, and host-backed
+    # weights are the same amber as CPU-resident ones - same entity, other side.
     assert colours["kv"] == colours["kv_host"]
+    assert colours["weights_host"] == colours["weights_cpu"]
     others = {name: colour for name, colour in colours.items()
-              if name not in ("kv", "kv_host")}
+              if name not in ("kv", "kv_host", "weights_cpu", "weights_host")}
     assert len(set(others.values())) == len(others)
 
 
@@ -835,21 +837,29 @@ def _qwen_llm(**flags):
             "kv_bytes_per_token": 131072, "models": [model]}
 
 
-def test_llm_segments_split_kv_between_vram_and_system_ram():
+def test_llm_segments_anchor_the_cache_to_the_card():
+    """The cache in use is resident; the weights take what is left of the block.
+
+    A 5.24 GB model with 6.92 GB of KV in use on a process holding 7.76 GB
+    resident cannot have all its weights in VRAM - the old rule charged the
+    whole host-backed block to the KV cache and named the model's spilled
+    weights "KV in system RAM". Now the cache is named where it lives and the
+    shortfall is named after the model.
+    """
     llm = _qwen_llm()
     used = int(6.92 * 2**30)
-    shared = int(3.46 * 2**30)
-    segs = gpu_observe.llm_segments(llm, int(7.76 * 2**30), shared, kv_used_bytes=used)
+    segs = gpu_observe.llm_segments(llm, int(7.76 * 2**30), kv_used_bytes=used)
     by_label = {seg["label"]: seg for seg in segs}
     pool = llm["n_ctx"] * llm["kv_bytes_per_token"]
     assert not any(seg["kind"] == "weights_cpu" for seg in segs)   # -ngl 999999
-    assert by_label["weights"]["bytes"] == llm["models"][0]["size_bytes"]
-    assert by_label["KV in system RAM"]["bytes"] == shared
-    assert by_label["KV in VRAM"]["bytes"] == used - shared
+    assert by_label["KV in VRAM"]["bytes"] == used
+    assert not any(seg["label"] == "KV in system RAM" for seg in segs)
+    assert by_label["weights"]["bytes"] + \
+        by_label["weights in system RAM"]["bytes"] == llm["models"][0]["size_bytes"]
     reserved = by_label["KV reserved"]
     assert reserved["bytes"] == pool - used
     assert reserved.get("alpha")               # drawn as capacity, not occupancy
-    assert sum(seg["bytes"] for seg in segs) == by_label["weights"]["bytes"] + pool
+    assert sum(seg["bytes"] for seg in segs) == llm["models"][0]["size_bytes"] + pool
 
 
 def test_llm_segments_mark_cpu_layers_amber():
@@ -1344,22 +1354,69 @@ def test_the_map_never_sheds_a_block_past_the_card():
     assert abs(t["free_vram"]) < 1e-9
 
 
-def test_the_llm_map_only_stands_in_while_it_matches_the_card():
-    """Replay of a 19.71 GB model on a 16 GB card, fully loaded.
+def test_measured_model_tiles_follow_the_card_not_the_file():
+    """Replay of a 19.71 GB model on a 16 GB card, loaded and idle.
 
-    The LLM tiles size the model block from the file, so they drew it as
-    15.98 GB - the whole card, "100% used" - while the driver measured 12.52 GB
-    for the process and dwm/Steam/iCUE held another 2.39 GB. The tiles must not
-    stand in for the card's own numbers unless they add up to them.
+    Driver truth: the process is 12.52 GB resident and 10.14 GB host-backed,
+    the card is at 14.88 of 15.98 GB, and the KV pool (6.10 GB) has 0.68 GB in
+    use. The map must name the model on both rows, keep the KV cache a named
+    slice where it lives, and leave room for the desktop it did not evict.
     """
     G = gpu_observe.GIB
-    overshoot = {"weights_vram": 15.98 * G, "kv_vram": 0.0, "weights_cpu": 3.73 * G}
-    assert gpu_observe.llm_tiles_match_card(overshoot, 12.52 * G) is False
+    t = gpu_observe.measured_model_tiles(
+        weights_total=19.71 * G, kv_used=0.68 * G, kv_pool=6.10 * G,
+        vram_bytes=12.52 * G, shared_bytes=10.14 * G,
+        vram_used=14.88 * G, vram_total=15.98 * G,
+        ram_used=25.02 * G, ram_total=63.90 * G,
+        main_label="Qwen3.6-35B-A3B")
+    # the KV cache in use is resident, the weights take what is left
+    assert abs(t["kv_vram"] - 0.68 * G) < 1.0
+    assert abs(t["text_vram"] - 11.84 * G) < 1.0
+    assert abs(t["vram_other"] - 2.36 * G) < 1.0     # dwm, Steam and friends
+    assert abs(t["free_vram"] - 1.10 * G) < 1.0
+    assert abs(t["weights_vram"] + t["kv_vram"] + t["vram_other"]
+               + t["free_vram"] - 15.98 * G) < 1.0
+    # the spill is the model, named - not an anonymous "shared" block
+    assert abs(t["ram_text"] - 7.87 * G) < 1.0
+    assert abs(t["ram_kv"]) < 1.0
+    # host-backed bytes the plan cannot explain are the process's own runtime
+    assert abs(t["ram_runtime"] - 2.27 * G) < 1.0
+    assert abs(t["ram_other"] - 14.88 * G) < 1.0
+    assert abs(t["ram_kv"] + t["ram_text"] + t["ram_runtime"] + t["ram_other"]
+               + t["ram_free"] - 63.90 * G) < 1.0
 
-    # a model that fits: tiles and driver agree, so keep the weight/KV split
-    fitting = {"weights_vram": 11.84 * G, "kv_vram": 0.68 * G}
-    assert gpu_observe.llm_tiles_match_card(fitting, 12.52 * G) is True
 
-    # no measurement to check against (or no tiles): behave predictably
-    assert gpu_observe.llm_tiles_match_card(fitting, 0) is True
-    assert gpu_observe.llm_tiles_match_card(None, 12.52 * G) is False
+def test_measured_model_tiles_keep_the_kv_cache_whole_and_named():
+    """--no-kv-offload: the whole cache belongs on the SYSTEM RAM row, in red."""
+    G = gpu_observe.GIB
+    t = gpu_observe.measured_model_tiles(
+        weights_total=8.0 * G, kv_used=2.0 * G, kv_pool=4.0 * G,
+        kv_in_vram=False,
+        vram_bytes=6.0 * G, shared_bytes=4.0 * G,
+        vram_used=7.0 * G, vram_total=8.0 * G,
+        ram_used=20.0 * G, ram_total=32.0 * G)
+    assert t["kv_vram"] == 0.0
+    assert abs(t["ram_kv"] - 2.0 * G) < 1.0       # the KV cache, named, in red
+    assert abs(t["text_vram"] - 6.0 * G) < 1.0
+    assert abs(t["ram_text"] - 2.0 * G) < 1.0     # 2 GB of weights did not fit
+    assert t["ram_runtime"] == 0.0                # 4 GB shared = 2 KV + 2 weights
+    assert abs(t["vram_other"] - 1.0 * G) < 1.0
+    assert abs(t["ram_other"] - 16.0 * G) < 1.0
+
+
+def test_measured_model_tiles_leave_room_for_a_model_that_fits():
+    """A 12 GB model on a 16 GB card: no spill, the split stays in the plan."""
+    G = gpu_observe.GIB
+    t = gpu_observe.measured_model_tiles(
+        weights_total=12.0 * G, kv_used=1.0 * G, kv_pool=4.0 * G,
+        vram_bytes=13.0 * G, shared_bytes=0.8 * G,
+        vram_used=13.5 * G, vram_total=16.0 * G,
+        ram_used=20.0 * G, ram_total=32.0 * G)
+    assert abs(t["kv_vram"] - 1.0 * G) < 1.0
+    assert abs(t["text_vram"] - 12.0 * G) < 1.0
+    assert abs(t["ram_text"]) < 1.0               # nothing of the model spilled
+    # 0.5 GB resident beyond weights + KV is the process's own runtime, and on
+    # the host side 0.8 GB of shared with no model spill is all runtime too
+    assert abs(t["ram_runtime"] - 0.8 * G) < 1.0
+    assert abs(t["vram_other"] - 0.5 * G) < 1.0
+    assert abs(t["free_vram"] - 2.5 * G) < 1.0

@@ -343,25 +343,110 @@ def normalize_process_vram(processes: list, adapter_used) -> tuple[list, bool]:
     return rows, corrected
 
 
-def llm_tiles_match_card(tiles: dict | None, vram_bytes) -> bool:
-    """Can the LLM memory map stand in for what the card measures?
+def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0,
+                         weights_cpu=0.0, kv_used=0.0, kv_in_vram=True,
+                         kv_pool=0.0, vram_bytes=0.0, shared_bytes=0.0,
+                         vram_used=0.0, vram_total=None,
+                         ram_used=0.0, ram_total=None,
+                         main_label="Model", draft_label="Draft model",
+                         main_legend=None, vision_legend=None, draft_legend=None,
+                         spill_label="KV cache", spill_legend="KV cache",
+                         other_kind="apps") -> dict:
+    """Tile the model's memory from what the card measures, not what was planned.
 
-    The LLM tiles are built from the model's file size and the loader's flags -
-    where the model was *meant* to go. The card reports where it ended up. They
-    agree whenever the model fits, which is the common case and keeps the map's
-    weights / vision / draft / KV split. They disagree when the model is bigger
-    than the card: a 19.7 GB model was drawn as a 15.98 GB block, "100% used"
-    with no free space and no room for the 2.4 GB that dwm and friends really
-    hold, while the driver measured 12.5 GB for that process. Then the measured
-    figure has to win and the map says what the card says.
+    ``memory_map_tiles`` models the loader's plan: a model file, a ``-ngl``
+    split, a KV pool - and it fills the card even when the driver could not
+    honour the plan, which made a 19.7 GB model on a 16 GB card read as a
+    15.98 GB block at "100% used". This one keeps the plan for *names and
+    shares* (which resident byte is weights, which is the KV cache) but takes
+    every total from the measurements:
+
+    - ``vram_bytes`` is the process's resident block (Local Usage) and
+      ``shared_bytes`` its host-backed block (Non Local Usage);
+    - the KV cache in use is resident first - it must sit beside the attention
+      kernels - and the model's weights take what is left of that block;
+    - whatever of the model did not fit is host-backed, named after the model,
+      and any host-backed bytes the plan cannot explain stay grey as the
+      process's own runtime (staging heaps, command buffers).
+
+    ``vram_other`` is what the rest of the desktop holds - it is measured as the
+    card's own usage minus this process - and ``ram_other`` is the machine's RAM
+    minus this process's host-backed block. Both rows therefore sum to the card
+    and to the machine exactly as the MEMORY card reports them.
     """
-    if not tiles:
-        return False
-    vram = float(vram_bytes or 0)
-    if vram <= 0:
-        return True                      # nothing to check the tiles against
-    mapped = float(tiles.get("weights_vram") or 0) + float(tiles.get("kv_vram") or 0)
-    return abs(mapped - vram) <= max(256 * MIB, 0.1 * vram)
+    weights_total = max(0.0, float(weights_total or 0))
+    vision_total = max(0.0, min(float(vision_total or 0), weights_total))
+    draft_total = max(0.0, min(float(draft_total or 0), weights_total))
+    weights_cpu = max(0.0, min(float(weights_cpu or 0), weights_total))
+    kv_used = max(0.0, float(kv_used or 0))
+    resident = max(0.0, float(vram_bytes or 0))
+    host = max(0.0, float(shared_bytes or 0))
+
+    # The plan splits its VRAM side among draft, Vision and text: the draft is
+    # the smallest and the most latency-sensitive, then Vision, then text.
+    planned_gpu = max(0.0, weights_total - weights_cpu)
+    draft_gpu = min(draft_total, planned_gpu)
+    vision_gpu = min(vision_total, max(0.0, planned_gpu - draft_gpu))
+    text_gpu = max(0.0, planned_gpu - draft_gpu - vision_gpu)
+
+    kv_vram = min(kv_used, resident) if kv_in_vram else 0.0
+    weights_resident = max(0.0, resident - kv_vram)
+    scale = min(1.0, weights_resident / planned_gpu) if planned_gpu else 0.0
+    text_vram = text_gpu * scale
+    vision_vram = vision_gpu * scale
+    draft_vram = draft_gpu * scale
+    text_vram = max(0.0, text_vram + (weights_resident - text_vram
+                                      - vision_vram - draft_vram))
+
+    weights_host = max(0.0, weights_total - weights_resident - weights_cpu)
+    kv_host = max(0.0, kv_used - kv_vram)
+    host_runtime = max(0.0, host - weights_host - kv_host)
+
+    used = max(0.0, float(vram_used or 0))
+    boundary = float(vram_total) if vram_total else None
+    vram_other = max(0.0, used - resident)
+    free = (max(0.0, boundary - max(used, resident + vram_other))
+            if boundary is not None else 0.0)
+
+    ram_used = max(0.0, float(ram_used or 0))
+    ram_other = max(0.0, ram_used - host)
+    ram_free = (max(0.0, float(ram_total) - ram_used)
+                if ram_total else 0.0)
+
+    return {"weights_vram": weights_resident,
+            "text_vram": text_vram,
+            "vision_vram": vision_vram,
+            "draft_vram": draft_vram,
+            "vram_other": vram_other,
+            "overhead": 0.0,
+            "other_kind": other_kind,
+            "main_label": main_label,
+            "spill_label": spill_label,
+            "main_legend": main_legend or main_label,
+            "draft_label": draft_label,
+            "draft_legend": draft_legend or draft_label,
+            "vision_legend": vision_legend or "Vision engine",
+            "spill_legend": spill_legend or f"{spill_label} in system RAM",
+            "kv_vram": kv_vram,
+            "kv_host": kv_host,
+            "weights_cpu": weights_cpu,
+            "text_cpu": weights_cpu,
+            "vision_cpu": 0.0,
+            "kv_reserved": max(0.0, float(kv_pool or 0) - kv_used),
+            "free_vram": free,
+            "boundary": boundary,
+            "vram_used": used or resident,
+            "content": weights_resident + kv_vram + weights_host + kv_host,
+            "ram_kv": kv_host,
+            "ram_weights": weights_host,
+            "ram_text": weights_host,
+            "ram_vision": 0.0,
+            "ram_draft": 0.0,
+            "ram_runtime": host_runtime,
+            "ram_other": ram_other,
+            "ram_free": ram_free,
+            "ram_used": ram_used,
+            "ram_total": ram_total}
 
 
 # Sample interval until the user picks one. 0.1 s is the floor (the helper's own
@@ -472,6 +557,7 @@ SEG_VISION = "#4ade80"
 SHARED_SERIES = "shared GPU memory"
 
 SEGMENT_COLORS = {"weights": SEG_WEIGHTS, "weights_cpu": SEG_CPU,
+                  "weights_host": SEG_CPU,
                   "vision": SEG_VISION, "draft": SEG_DRAFT,
                   "kv": SEG_KV, "kv_host": SEG_KV_HOST,
                   "activation": SEG_ACTIVATION, "unknown": SEG_UNKNOWN}
@@ -1295,13 +1381,35 @@ def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
         vision_gpu, vision_cpu = vision_bytes, 0.0
     else:
         vision_gpu, vision_cpu = 0.0, vision_bytes
-    weights_gpu = text_gpu + vision_gpu
     used = pool if kv_used_bytes is None else max(0.0, min(pool, float(kv_used_bytes)))
+    # The card holds the cache in use first and the weights take what is left -
+    # the same rule the memory map follows, so the two cannot disagree. The old
+    # rule charged the whole host-backed block to the KV cache, which named a
+    # model's spilled weights "KV in system RAM" while the map called the same
+    # bytes the model.
+    resident = max(0.0, float(vram_bytes or 0))
     if flags.get("kv_offload") is False:
-        host = used               # --no-kv-offload: the whole cache is on the CPU
+        kv_vram, host = 0.0, used     # --no-kv-offload: the whole cache is on the CPU
+    elif resident:
+        kv_vram = min(used, resident)
+        host = used - kv_vram
     else:
+        # no residency reading: the loader's plan decides, and the measured
+        # host-backed block (when there is one) is the cache's
         host = min(used, float(shared_bytes or 0))
-    kv_vram = max(0.0, used - host)
+        kv_vram = max(0.0, used - host)
+    room = max(0.0, resident - kv_vram)
+    planned_gpu = text_gpu + vision_gpu
+    if resident and planned_gpu > room:
+        # the driver could not keep every weight resident: draw what the card
+        # holds and count the shortfall as weights in system RAM
+        scale = room / planned_gpu
+        text_gpu *= scale
+        vision_gpu *= scale
+        spilled = planned_gpu - room
+    else:
+        spilled = 0.0
+    weights_gpu = text_gpu + vision_gpu
     exact = bool(split["known"])
 
     segments = []
@@ -1317,6 +1425,9 @@ def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
                  if split["known"] else "weights on CPU")
         segments.append({"label": label, "bytes": text_cpu,
                          "kind": "weights_cpu", "exact": exact})
+    if spilled > 0:
+        segments.append({"label": "weights in system RAM", "bytes": spilled,
+                         "kind": "weights_host", "exact": True})
     if vision_cpu > 0:
         segments.append({"label": "vision on CPU", "bytes": vision_cpu,
                          "kind": "vision_cpu", "exact": True})
@@ -3816,6 +3927,8 @@ class MemoryMap(QWidget):
             entries.append((tiles.get("draft_legend", "Draft model"), SEG_DRAFT))
         if tiles.get("kv_vram", 0) > 0 or tiles.get("ram_kv", 0) > 0:
             entries.append((kv_text, kv_colour))
+        if tiles.get("ram_runtime", 0) > 0:
+            entries.append(("Runtime buffer", SEG_ACTIVATION))
         labels = set()
         if tiles.get("vram_other", 0) > 0:
             entries.append((other_text, other_colour))
@@ -3907,6 +4020,12 @@ class MemoryMap(QWidget):
         if ram_text > 0:
             ram_segments.append((ram_text, SEG_WEIGHTS,
                                  f"{main_label} {gb(ram_text)}", True))
+        ram_runtime = tiles.get("ram_runtime", 0)
+        if ram_runtime > 0:
+            # host-backed bytes the plan cannot explain: the process's own
+            # staging heaps and command buffers, not the model and not the cache
+            ram_segments.append((ram_runtime, SEG_ACTIVATION,
+                                 f"Runtime buffer {gb(ram_runtime)}", True))
         ram_segments += [
             (tiles["ram_other"], self.OTHER, f"Other apps {gb(tiles['ram_other'])}", False),
             (tiles["ram_free"], "#22252c", f"free {gb(tiles['ram_free'])}", False),
@@ -4189,11 +4308,11 @@ class MainWindow(QMainWindow):
         self.last_payload: dict = {}
         self._llm_procs: list[dict] = []
         self._llm_pin_pid = None
-        # The LLM map is computed once per tick and reused by VRAM Insights so
-        # both tabs split weights spill and KV spill the same way.
-        self._llm_tiles: dict | None = None
-        self._llm_tiles_pid = None
-        self._llm_tiles_caption = ""
+        # one map computation per payload, projected onto both tabs
+        self._vram_map_tiles: dict | None = None
+        self._vram_map_caption = ""
+        self._llm_map_tiles: dict | None = None
+        self._llm_map_caption = ""
 
         self.setWindowTitle("GPU Observe")
         screen = QApplication.primaryScreen()
@@ -4820,6 +4939,7 @@ class MainWindow(QMainWindow):
         self._apply_brand()
         self._update_cards(snap, sensors, pcie)
         self._update_charts(view_groups, system)
+        self._compute_memory_map(snap, everywhere["snap"])
         self._update_model(everywhere["snap"])
         self._update_llm_insights(everywhere["snap"])
         self._update_processes(snap)
@@ -5170,98 +5290,225 @@ class MainWindow(QMainWindow):
                                 or entry["pcie"].get("rx_mbps") is not None
                                 for entry in entries))
 
-    def _update_vram_map(self, snap: dict, procs: list) -> None:
-        """The always-on map: whatever holds the most GPU memory right now."""
+    def _llm_model_inputs(self, proc: dict) -> dict:
+        """Everything the map, the details and the notes read about one server.
+
+        Both tabs call this, so the KV pool, the occupancy and the ``-ngl``
+        split are computed once and cannot drift apart between them.
+        """
+        llm = proc.get("llm") or {}
+        server = llm.get("server") or {}
+        model = (llm.get("models") or [{}])[0]
+        flags = llm.get("flags") or {}
+        live = self.last_payload.get("llm_live") or {}
+        n_ctx = llm.get("n_ctx") or server.get("n_ctx") or 0
+        kv_per_token = llm.get("kv_bytes_per_token")
+        layers = model.get("layers") or 0
+        vision = llm.get("vision") or {}
+        text_bytes = float(vision.get("text_bytes")
+                           or model.get("size_bytes")
+                           or model.get("gpu_weight_bytes") or 0)
+        vision_bytes = (0.0 if flags.get("mmproj_disabled")
+                        else max(0.0, float(vision.get("bytes") or 0)))
+        draft = llm.get("draft") or {}
+        draft_bytes = max(0.0, float(draft.get("size_bytes") or 0))
+        weights_bytes = text_bytes + vision_bytes + draft_bytes
+        kv_pool = kv_per_token * n_ctx if (kv_per_token and n_ctx) else None
+
+        # KV occupancy: the live /slots probe wins, then any server gauge
+        kv_usage = live.get("kv_usage_pct")
+        if kv_usage is None:
+            kv_usage = server.get("kv_cache_usage")
+            if isinstance(kv_usage, (int, float)) and kv_usage <= 1.0:
+                kv_usage = kv_usage * 100.0
+        kv_usage = float(kv_usage) if isinstance(kv_usage, (int, float)) else None
+        tokens_cached = live.get("tokens_cached")
+        if tokens_cached is None and kv_usage is not None and n_ctx:
+            tokens_cached = int(round(n_ctx * kv_usage / 100.0))
+        kv_used = (kv_per_token * tokens_cached
+                   if (kv_per_token and tokens_cached) else None)
+
+        # Only KV that is actually resident competes with the weights for VRAM,
+        # so the auto-fit estimate must not subtract the whole (reserved) pool.
+        split = offload_split(flags, layers, weights_bytes=weights_bytes,
+                              vram_bytes=proc.get("vram_bytes"),
+                              overhead_bytes=min(kv_pool or 0, kv_used or 0),
+                              ready=bool(live.get("source")))
+        share_cpu = (split["cpu"] / split["total"]
+                     if split["known"] and split["total"] else 0.0)
+        text_cpu = text_bytes * share_cpu
+        vision_cpu = (vision_bytes if flags.get("no_mmproj_offload")
+                      else vision_bytes * share_cpu)
+        return {"model_name": str(model.get("name") or ""),
+                "model_size": float(model.get("size_bytes") or 0),
+                "text_bytes": text_bytes,
+                "vision_bytes": vision_bytes,
+                "draft_bytes": draft_bytes,
+                "draft_name": (llm.get("draft") or {}).get("name") or "Draft model",
+                "vision": vision,
+                "draft": llm.get("draft") or {},
+                "weights_bytes": weights_bytes,
+                "kv_pool": kv_pool,
+                "kv_used": kv_used,
+                "kv_usage": kv_usage,
+                "tokens_cached": tokens_cached,
+                "llm": llm,
+                "kv_offload": flags.get("kv_offload", True),
+                "layers": layers,
+                "n_ctx": n_ctx,
+                "kv_per_token": kv_per_token,
+                "split": split,
+                "weights_cpu": text_cpu + vision_cpu,
+                "flags": flags,
+                "server": server,
+                "model": model}
+
+    def _compute_memory_map(self, snap: dict, everywhere: dict) -> None:
+        """Build both tabs' maps once per payload, from the same builders.
+
+        Every total is a measurement: the subject's resident block (Local
+        Usage), its host-backed block (Non Local Usage), the card's own usage,
+        the machine's RAM. A model's file size and loader flags only decide what
+        the resident bytes are *called* - which slice is weights, which is the
+        KV cache - never how much of the card they take. The VRAM tab's subject
+        is the frame it describes (the selected card); the LLM tab's is the
+        model, which is server-wide, so with one card the two are the same map.
+        """
+        self._vram_map_tiles, self._vram_map_caption = self._top_holder_map(snap)
+        llm_procs = [p for p in (everywhere.get("processes") or []) if p.get("llm")]
+        if llm_procs:
+            proc = max(llm_procs, key=lambda p: (p.get("vram_bytes") or 0)
+                       + (p.get("shared_bytes") or 0))
+            inputs = self._llm_model_inputs(proc)
+            if inputs["layers"] and (inputs["weights_bytes"] or inputs["kv_pool"]):
+                self._llm_map_tiles, self._llm_map_caption = self._model_map(proc, everywhere)
+                return
+        self._llm_map_tiles, self._llm_map_caption = None, ""
+
+    def _top_holder_map(self, snap: dict) -> tuple[dict | None, str]:
+        """Tiles for whatever holds the most GPU memory in this frame."""
+        procs = [p for p in (snap.get("processes") or [])
+                 if p.get("vram_bytes") or p.get("shared_bytes")]
         if not procs:
-            self.vram_map.set_map(None, "")
-            return
+            return None, ""
         top = max(procs, key=lambda p: (p.get("vram_bytes") or 0)
                   + (p.get("shared_bytes") or 0))
-        name = top.get("name") or f"PID {top.get('pid')}"
-        dedicated = float(top.get("vram_bytes") or 0)
-        shared = float(top.get("shared_bytes") or 0)
-        # The MEMORY card's alarm is the whole card's shared total, so the
-        # map's colour must agree with it even when no single process is over
-        # the line (0.3 GB in two processes is still 0.6 GB off the card).
-        shared_total = sum(float(p.get("shared_bytes") or 0) for p in procs)
+        if top.get("llm"):
+            return self._model_map(top, snap)
+        return self._process_map(top, snap)
+
+    def _model_map(self, proc: dict, snap: dict) -> tuple[dict, str]:
+        """The model's two bars, anchored to the card's measurements.
+
+        The loader's plan (file size, ``-ngl``, KV pool) supplies the names and
+        the shares; `measured_model_tiles` takes the totals from the driver. The
+        KV cache in use is resident first, the weights take what is left, and
+        whatever did not fit is host-backed - named after the model, not buried
+        in an anonymous "shared" block.
+        """
+        inputs = self._llm_model_inputs(proc)
+        tiles = measured_model_tiles(
+            weights_total=inputs["weights_bytes"],
+            vision_total=inputs["vision_bytes"],
+            draft_total=inputs["draft_bytes"],
+            weights_cpu=inputs["weights_cpu"],
+            kv_used=inputs["kv_used"],
+            kv_in_vram=inputs["kv_offload"],
+            kv_pool=inputs["kv_pool"] or 0,
+            vram_bytes=proc.get("vram_bytes") or 0,
+            shared_bytes=proc.get("shared_bytes") or 0,
+            vram_used=snap.get("vram_used") or 0,
+            vram_total=snap.get("vram_total"),
+            ram_used=(self.last_payload.get("system") or {}).get("ram_used") or 0,
+            ram_total=(self.last_payload.get("system") or {}).get("ram_total"),
+            main_label=inputs["model_name"], main_legend="Model",
+            draft_label=inputs["draft_name"], draft_legend="Draft model",
+            spill_label="KV cache", spill_legend="KV cache",
+            other_kind="apps")
+
+        name = proc.get("name") or f"PID {proc.get('pid')}"
+        resident = float(proc.get("vram_bytes") or 0)
+        host = float(proc.get("shared_bytes") or 0)
+        caption = f"{name}: {gb(resident)} VRAM"
+        if inputs["model_name"]:
+            caption += f" of {inputs['model_name']} {gb(inputs['model_size'])}"
+        if inputs["vision_bytes"] > 0:
+            caption += f"  ·  {gb(inputs['vision_bytes'])} vision"
+        if inputs["kv_pool"]:
+            caption += (f"  ·  KV cache {gb(inputs['kv_used'])} of "
+                        f"{gb(inputs['kv_pool'])} in use")
+        if inputs["kv_offload"] is False:
+            caption += "  ·  KV cache on CPU"
+        if inputs["weights_cpu"] > 512 * MIB:
+            caption += (f"  ·  {gb(inputs['weights_cpu'])} of {inputs['model_name']}"
+                        " on the CPU (-ngl)")
+        if host > 64 * MIB:
+            caption += f"  ·  {gb(host)} in system RAM"
+        if tiles["kv_host"] > 512 * MIB:
+            caption += f"  ·  {gb(tiles['kv_host'])} of the KV cache in system RAM"
         total_vram = float(snap.get("vram_total") or 0)
         used_vram = float(snap.get("vram_used") or 0)
-        free_vram = (total_vram - used_vram) if total_vram and used_vram else None
+        shared_total = sum(float(p.get("shared_bytes") or 0)
+                           for p in (snap.get("processes") or []))
+        free = (total_vram - used_vram) if total_vram and used_vram else None
+        if spill_state(shared_total, free, total_vram or None):
+            caption += "  ·  ⚠ spilling out of VRAM"
+        return tiles, caption
+
+    def _process_map(self, proc: dict, snap: dict) -> tuple[dict, str]:
+        """A non-model subject: its resident block, the desktop's, and free."""
+        name = proc.get("name") or f"PID {proc.get('pid')}"
+        dedicated = float(proc.get("vram_bytes") or 0)
+        shared = float(proc.get("shared_bytes") or 0)
+        total_vram = float(snap.get("vram_total") or 0)
         # The card is the ceiling. A block longer than the card used to be
         # "shed" into a system-RAM slice, which is how an idle AMD card came to
         # claim 6.7 GB of host memory: its driver reports committed bytes, not
         # residency, and said 22.7 GB for a 130 MB process on a 16 GB card.
         shown = min(dedicated, total_vram) if total_vram else dedicated
-        spilling = spill_state(shared_total, free_vram, total_vram or None)
         system = self.last_payload.get("system") or {}
-        top_llm = top.get("llm") or {}
-        llm_tiles = getattr(self, "_llm_tiles", None)
-        model = (top_llm.get("models") or [{}])[0] if top_llm else {}
-        model_name = str(model.get("name") or "")
-        model_total = float(model.get("size_bytes") or 0)
-        if (top_llm and getattr(self, "_llm_tiles_pid", None) == top.get("pid")
-                and llm_tiles_match_card(llm_tiles, dedicated)):
-            # Reuse the LLM map: it already separates model spill (weights on
-            # CPU) from KV spill (--no-kv-offload or measured shared pages) -
-            # but only while its blocks agree with what the card measures. A
-            # model bigger than the card is drawn from its file size there, and
-            # that made a 19.7 GB model a 15.98 GB block with "100% used", no
-            # free space and nowhere for the 2.4 GB the desktop really holds.
-            tiles = dict(llm_tiles)
-            caption = (f"{name}: {gb(shown)} VRAM  ·  "
-                       f"{getattr(self, '_llm_tiles_caption', '')}")
+        tiles = memory_map_tiles(weights_total=shown,
+                                 vram_total=snap.get("vram_total"),
+                                 vram_used=snap.get("vram_used"),
+                                 kv_host=shared,
+                                 ram_used=system.get("ram_used") or 0,
+                                 ram_total=system.get("ram_total"),
+                                 main_label=name, spill_label="shared",
+                                 main_legend="VRAM used")
+        used_vram = float(snap.get("vram_used") or 0)
+        if proc.get("vram_unreliable"):
+            # the driver's figure for this process was thrown away, so there
+            # is no block to name - say that instead of drawing an empty row
+            caption = (f"{name}: driver reports more VRAM than the card holds"
+                       f"  ·  {gb(used_vram)} used in total")
         else:
-            top_flags = top_llm.get("flags") or {}
-            vision = top_llm.get("vision") or {}
-            vision_total = (0.0 if top_flags.get("no_mmproj_offload")
-                            else min(float(vision.get("bytes") or 0), shown))
-            tiles = memory_map_tiles(weights_total=shown,
-                                     vision_total=vision_total,
-                                     vram_total=snap.get("vram_total"),
-                                     vram_used=snap.get("vram_used"),
-                                     kv_host=shared,
-                                     ram_used=system.get("ram_used") or 0,
-                                     ram_total=system.get("ram_total"),
-                                     main_label=model_name or name,
-                                     spill_label="shared",
-                                     main_legend="VRAM used")
-            if top.get("vram_unreliable"):
-                # the driver's figure for this process was thrown away, so there
-                # is no block to name - say that instead of drawing an empty row
-                caption = (f"{name}: driver reports more VRAM than the card holds"
-                           f"  ·  {gb(used_vram)} used in total")
-            else:
-                caption = f"{name}: {gb(shown)} VRAM"
-                if model_name and model_total:
-                    # the block can only carry the resident part, so name the
-                    # whole model next to it - the rest is on the row below
-                    caption += f" of {model_name} {gb(model_total)}"
-                if vision_total > 0:
-                    caption += f"  ·  {gb(vision_total)} vision"
-                if shared > 64 * MIB:
-                    caption += f"  ·  {gb(shared)} in system RAM"
-            # say who is holding it: the map's block is the top process, but
-            # the card-wide total can come from several
-            holders = sorted(
-                (p for p in procs if (p.get("shared_bytes") or 0) > 32 * MIB),
-                key=lambda p: p.get("shared_bytes") or 0, reverse=True)
-            if holders:
-                named = ", ".join(
-                    f"{p.get('name') or ('pid ' + str(p.get('pid')))} "
-                    f"{gb(p.get('shared_bytes'))}" for p in holders[:2])
-                if len(holders) > 2:
-                    named += f" +{len(holders) - 2} more"
-                caption += f"  ·  shared by {named}"
-        if spilling:
+            caption = f"{name}: {gb(shown)} VRAM"
+            if shared > 64 * MIB:
+                caption += f"  ·  {gb(shared)} in system RAM"
+        procs = snap.get("processes") or []
+        holders = sorted((p for p in procs if (p.get("shared_bytes") or 0) > 32 * MIB),
+                         key=lambda p: p.get("shared_bytes") or 0, reverse=True)
+        if holders:
+            named = ", ".join(
+                f"{p.get('name') or ('pid ' + str(p.get('pid')))} "
+                f"{gb(p.get('shared_bytes'))}" for p in holders[:2])
+            if len(holders) > 2:
+                named += f" +{len(holders) - 2} more"
+            caption += f"  ·  shared by {named}"
+        shared_total = sum(float(p.get("shared_bytes") or 0) for p in procs)
+        free = (total_vram - used_vram) if total_vram and used_vram else None
+        if spill_state(shared_total, free, total_vram or None):
             caption += "  ·  ⚠ spilling out of VRAM"
-        caption += (f"  ·  {len(procs)} process{'es' if len(procs) != 1 else ''}"
-                    " on this GPU")
-        self.vram_map.set_map(tiles, caption)
+        return tiles, caption
+
+    def _update_vram_map(self) -> None:
+        """Project the shared computation: one map, drawn the same on both tabs."""
+        self.vram_map.set_map(self._vram_map_tiles, self._vram_map_caption)
 
     def _update_processes(self, snap: dict) -> None:
         procs = list(snap.get("processes") or [])
         procs.sort(key=lambda p: (p.get("vram_bytes") or 0), reverse=True)
-        self._update_vram_map(snap, procs)
+        self._update_vram_map()
         used, total = self._memory_totals(snap, self._view_sensors)
 
         rows = procs[:40]
@@ -5549,7 +5796,8 @@ class MainWindow(QMainWindow):
             if (llm.get("flags") or {}).get("no_mmproj_offload"):
                 notes.append("vision encoder on the CPU (--no-mmproj-offload)")
         cpu_weights = sum(s["bytes"] for s in segments
-                          if s.get("kind") in ("weights_cpu", "vision_cpu"))
+                          if s.get("kind") in ("weights_cpu", "weights_host",
+                                               "vision_cpu"))
         host_kv = sum(s["bytes"] for s in segments if s.get("kind") == "kv_host")
         if cpu_weights > 512 * MIB:
             notes.append(f"⚠ {gb(cpu_weights)} of {model_name} in system RAM")
@@ -5595,44 +5843,23 @@ class MainWindow(QMainWindow):
             return
 
         proc = procs[0]
-        llm = proc.get("llm") or {}
-        server = llm.get("server") or {}
-        model = (llm.get("models") or [{}])[0]
-        model_name = model.get("name") or "Model"
-        flags = llm.get("flags") or {}
+        inputs = self._llm_model_inputs(proc)
         live = self.last_payload.get("llm_live") or {}
-        n_ctx = llm.get("n_ctx") or server.get("n_ctx") or 0
-        kv_per_token = llm.get("kv_bytes_per_token")
-        layers = model.get("layers") or 0
-
-        # The model is text weights plus the multimodal projector. The segments
-        # only hold the GPU share, so the map uses the file sizes instead.
-        vision = llm.get("vision") or {}
-        text_bytes = float(vision.get("text_bytes")
-                           or model.get("size_bytes")
-                           or model.get("gpu_weight_bytes") or 0)
-        vision_bytes = (0.0 if flags.get("mmproj_disabled")
-                        else max(0.0, float(vision.get("bytes") or 0)))
-        draft = llm.get("draft") or {}
-        draft_bytes = max(0.0, float(draft.get("size_bytes") or 0))
-        draft_name = draft.get("name") or "Draft model"
-        weights_bytes = text_bytes + vision_bytes + draft_bytes
-
-        kv_pool_bytes = kv_per_token * n_ctx if (kv_per_token and n_ctx) else None
-
-        # KV occupancy: the live /slots probe wins, then any server gauge
-        kv_usage = live.get("kv_usage_pct")
-        if kv_usage is None:
-            kv_usage = server.get("kv_cache_usage")
-            if isinstance(kv_usage, (int, float)) and kv_usage <= 1.0:
-                kv_usage = kv_usage * 100.0
-        kv_usage = float(kv_usage) if isinstance(kv_usage, (int, float)) else None
-
-        tokens_cached = live.get("tokens_cached")
-        if tokens_cached is None and kv_usage is not None and n_ctx:
-            tokens_cached = int(round(n_ctx * kv_usage / 100.0))
-        kv_used_bytes = (kv_per_token * tokens_cached
-                         if (kv_per_token and tokens_cached) else None)
+        model_name = inputs["model_name"] or "Model"
+        server = inputs["server"]
+        flags = inputs["flags"]
+        n_ctx = inputs["n_ctx"]
+        kv_per_token = inputs["kv_per_token"]
+        layers = inputs["layers"]
+        vision = inputs["vision"]
+        text_bytes = inputs["text_bytes"]
+        vision_bytes = inputs["vision_bytes"]
+        weights_bytes = inputs["weights_bytes"]
+        kv_pool_bytes = inputs["kv_pool"]
+        split = inputs["split"]
+        kv_usage = inputs["kv_usage"]
+        tokens_cached = inputs["tokens_cached"]
+        llm = inputs["llm"]
 
         gen = live.get("gen_tok_s") or server.get("gen_tok_s")
         prompt = live.get("prompt_tok_s") or server.get("prompt_tok_s")
@@ -5650,8 +5877,8 @@ class MainWindow(QMainWindow):
             bits.append(str(server["kind"]))
         if server.get("url"):
             bits.append(str(server["url"]))
-        if model.get("name"):
-            bits.append(str(model["name"]))
+        if inputs["model_name"]:
+            bits.append(inputs["model_name"])
         if n_ctx:
             bits.append(f"ctx {n_ctx:,}")
         if kv_per_token:
@@ -5695,15 +5922,12 @@ class MainWindow(QMainWindow):
         self.gen_tok_chart.push(gen if gen is not None else idle_zero)
         self.prompt_tok_chart.push(prompt if prompt is not None else idle_zero)
 
-        # Only KV that is actually resident competes with the weights for VRAM,
-        # so the auto-fit estimate must not subtract the whole (reserved) pool.
-        split = offload_split(flags, layers, weights_bytes=weights_bytes,
-                              vram_bytes=proc.get("vram_bytes"),
-                              overhead_bytes=min(kv_pool_bytes or 0, kv_used_bytes or 0),
-                              ready=reachable)
         weights_in_vram = weights_bytes
         if split["known"] and split["total"]:
             weights_in_vram = (weights_bytes or 0) * split["gpu"] / split["total"]
+        if self._llm_map_tiles:
+            # reason from the measured residency, not the loader's plan
+            weights_in_vram = float(self._llm_map_tiles.get("text_vram") or 0)
         placement = kv_placement(kv_pool_bytes, weights_in_vram, proc.get("vram_bytes"))
         # Prefer what the driver actually reports (shared GPU memory) over the
         # theoretical overflow: untouched pool pages cost no system RAM, so the
@@ -5712,75 +5936,17 @@ class MainWindow(QMainWindow):
         kv_offload = flags.get("kv_offload", True)
 
         if layers and (weights_bytes or kv_pool_bytes):
-            share_cpu = (split["cpu"] / split["total"]
-                         if split["known"] and split["total"] else 0.0)
-            text_cpu = text_bytes * share_cpu
-            vision_cpu = (vision_bytes if flags.get("no_mmproj_offload")
-                          else vision_bytes * share_cpu)
-            draft_cpu = 0.0          # the draft stays on the GPU if it can
-            weights_cpu = text_cpu + vision_cpu + draft_cpu
-            # snap["vram_total"] is the view's capacity; exact for the single-card
-            # view the LLM view opens on, summed when "All GPUs" is selected.
-            system = self.last_payload.get("system") or {}
-            ram_total = system.get("ram_total")
-            ram_used = system.get("ram_used") or 0
-            tiles = memory_map_tiles(
-                weights_total=weights_bytes or 0,
-                weights_cpu=weights_cpu,
-                vision_total=vision_bytes,
-                vision_cpu=vision_cpu,
-                draft_total=draft_bytes,
-                draft_cpu=draft_cpu,
-                kv_used=kv_used_bytes or 0,
-                kv_in_vram=kv_offload,
-                kv_pool=kv_pool_bytes or 0,
-                vram_total=snap.get("vram_total"),
-                vram_used=proc.get("vram_bytes"),
-                shared_bytes=proc.get("shared_bytes"),
-                ram_used=ram_used,
-                ram_total=ram_total,
-                main_label=model_name,
-                main_legend="Model",
-                draft_label=draft_name,
-                draft_legend="Draft model",
-                spill_label="KV cache",
-                spill_legend="KV cache",
-                other_kind="runtime")
-            host_used = float(tiles.get("kv_host") or 0)
-            if vision_bytes:
-                caption = (f"{model_name} {gb(text_bytes)} + "
-                           f"Vision {gb(vision_bytes)}")
-            else:
-                caption = f"{model_name} {gb(text_bytes)}"
-            if draft_bytes:
-                caption += f" + Draft {draft_name} {gb(draft_bytes)}"
-            overhead = float(tiles.get("overhead") or 0)
-            if overhead > 256 * MIB:
-                caption += f"  ·  +{gb(overhead)} runtime in VRAM"
-            if kv_pool_bytes:
-                caption += (f"  ·  KV cache {gb(kv_used_bytes or 0)} of "
-                            f"{gb(kv_pool_bytes)} in use")
-            if flags.get("kv_offload") is False:
-                caption += "  ·  KV cache on CPU"
-            if host_used > 512 * MIB:
-                caption += f"  ·  {gb(host_used)} of the KV cache in system RAM"
-            if weights_cpu > 512 * MIB:
-                caption += f"  ·  {gb(weights_cpu)} of {model_name} in system RAM"
-            if split["known"] and split["cpu"]:
-                approx = "≈" if split.get("estimated") else ""
-                caption += (f"  ·  {approx}{split['cpu']}/{split['total']} "
-                            "layers on CPU")
-            if weights_cpu > 512 * MIB or host_used > 512 * MIB:
-                caption += "  ·  ⚠ spilling into system RAM"
+            # One computation, projected: this tab draws the same tiles and the
+            # same caption as VRAM Insights whenever the model is that map's
+            # subject. When it is not (a game outgrew the model), the model's
+            # own map is built here from the same builder - not from a second
+            # placement model that can drift from the first.
+            tiles, caption = self._llm_map_tiles, self._llm_map_caption
+            if not tiles:
+                tiles, caption = self._model_map(proc, snap)
             self.memory_map.set_map(tiles, caption, layers=int(layers))
-            self._llm_tiles = tiles
-            self._llm_tiles_pid = proc.get("pid")
-            self._llm_tiles_caption = caption
         else:
             self.memory_map.set_map(None, "")
-            self._llm_tiles = None
-            self._llm_tiles_pid = None
-            self._llm_tiles_caption = ""
 
         notes = []
         if live.get("error"):
