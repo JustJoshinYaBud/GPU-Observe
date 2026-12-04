@@ -13,8 +13,8 @@ rem  Overrides:
 rem    set PYTHON=C:\path\to\python.exe    use that interpreter
 rem    set GPU_OBSERVE_NO_INSTALLER=1      build the portable EXE only
 rem    set GPU_OBSERVE_ALLOW_DIRTY=1       build with uncommitted changes
-rem    set GPU_OBSERVE_PRIORITY=normal     run at normal priority instead of
-rem                                       BelowNormal ("idle" is even lower)
+rem    set GPU_OBSERVE_PRIORITY=belownormal run at BelowNormal instead of low
+rem                                       ("normal" runs at normal priority)
 rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0"
@@ -24,16 +24,18 @@ echo  GPU Observe - build
 echo ============================================================
 echo.
 
-rem --- 0. the whole build runs below normal priority -------------------------
+rem --- 0. the whole build runs at low (idle) priority -------------------------
 rem The heavy stages (PyInstaller's analysis and single-file repack) are
-rem single-threaded CPU hogs - extra cores give them nothing to feed, but they
-rem can still starve whatever else the machine is doing. Relaunching the whole
-rem build at BelowNormal makes every child (csc, python, ISCC) yield to normal
-rem work: full speed on an idle machine, a polite background job otherwise.
-rem GPU_OBSERVE_PRIORITY=normal opts out; "idle" is even kinder, and can be
-rem starved indefinitely by anything busy.
+rem single-threaded CPU hogs - extra cores give them nothing to feed, and at
+rem normal priority they fight whatever else the machine is doing. Relaunching
+rem the whole build at low priority makes every child (csc, python, ISCC) take
+rem strictly third place: the build only runs on cores nothing else wants, and
+rem gets them all back the moment it is idle again.
+rem GPU_OBSERVE_PRIORITY=belownormal is the middle setting (yields, but keeps
+rem making progress under load); normal opts out entirely.
 if defined GPU_OBSERVE_PRIORITY_SET goto :priority_ok
-if not defined GPU_OBSERVE_PRIORITY set "GPU_OBSERVE_PRIORITY=belownormal"
+if not defined GPU_OBSERVE_PRIORITY set "GPU_OBSERVE_PRIORITY=low"
+if /i "%GPU_OBSERVE_PRIORITY%"=="idle" set "GPU_OBSERVE_PRIORITY=low"
 if /i "%GPU_OBSERVE_PRIORITY%"=="normal" goto :priority_ok
 set "GPU_OBSERVE_PRIORITY_SET=1"
 start "GPU-Observe build" /b /%GPU_OBSERVE_PRIORITY% /wait "%~f0" %*
