@@ -16,7 +16,11 @@ LibreHardwareMonitor assembly is PE32+.
 * Build everything: `build.bat` - it finds a 64-bit Python, installs the pip
   dependencies, compiles the helper, then builds the app **and** the Setup EXE
   → `dist\GPU-Observe.exe` + `dist\GPU-Observe-<version>.<build>-Setup.exe`
-  (`tools\build-app.bat` always chains the installer; `GPU_OBSERVE_NO_INSTALLER=1` skips it)
+  (`tools\build-app.bat` always chains the installer; `GPU_OBSERVE_NO_INSTALLER=1` skips it).
+  Every stage skips itself when its inputs did not change - a no-change build is
+  ~3 s - so `GPU_OBSERVE_FORCE_HELPER=1`, `GPU_OBSERVE_FORCE_APP=1` and
+  `GPU_OBSERVE_FORCE_INSTALLER=1` rebuild a stage regardless. PyInstaller's
+  workpath (`build\`) is its cache: never add `--clean` or delete it.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
@@ -68,17 +72,17 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `de708cd` (resident per-process counters, no
+  single-instance guard) through `a9e0076` (resident per-process counters, no
   invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
-  memory map computed once and projected onto both tabs), plus a helper rebuild
-  after each build.
+  memory map computed once and projected onto both tabs, per-stage build
+  skips), plus the helper committed when the C# changes.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.17` (build 17)** from
-  `de708cd`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.17-Setup.exe` both report 1.1.17. `.build-number` is
-  17, so the next local build is 18. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.18` (build 18)** from
+  `a9e0076`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.18-Setup.exe` both report 1.1.18. `.build-number` is
+  18, so the next local build is 19. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
 * **Verified:** all three tabs render from the built EXE on two very different
@@ -434,13 +438,17 @@ DATA {"time":ms,
 12. `--shot` grabs the window in-process (no focus stealing) — use it to verify
     UI changes while a game is running. Tab order: 0 Info, 1 VRAM Insights,
     2 LLM Insights.
-13. **A build dirties the tracked helper.** `build.bat` always runs
-    `tools\build-helper.bat`, and csc writes a fresh MVID/timestamp, so
-    `helper/sensor-host.exe` changes bytes even when the C# did not. Commit that
-    file after a build (it is the exact binary embedded in the EXE you just
-    produced), or `preflight --release` fails on a dirty tree. Do not "fix" it by
-    untracking the binary: `--once`, the tests and the PyInstaller bundle all
-    expect it to be there.
+13. **A C# change dirties the tracked helper.** csc is not reproducible (a
+    fresh MVID/timestamp every run), so recompiling an unchanged `sensor_host.cs`
+    would change `helper/sensor-host.exe` bytes even with no edit - which is why
+    `build-helper.bat` skips the compile while the .cs is older than the exe.
+    When the C# *does* change, commit the new binary after the build (it is the
+    exact one embedded in the EXE you just produced), or `preflight --release`
+    fails on a dirty tree. Do not "fix" it by untracking the binary: `--once`,
+    the tests and the PyInstaller bundle all expect it to be there. (Also the
+    reason a skipped helper matters: new helper bytes force PyInstaller to
+    repack the whole single-file EXE, ~30 s; unchanged bytes let it run in
+    ~1 s.)
 
 ## Troubleshooting a blank window
 
