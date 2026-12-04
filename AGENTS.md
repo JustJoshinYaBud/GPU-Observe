@@ -75,19 +75,19 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
 ## Where things stand (2026-12-04)
 
-* **Published:** `v1.1.29` (tag `075c643`, built 1.1.29) is the latest GitHub
-  release; it attaches exactly one EXE, `GPU-Observe-1.1.29.exe`, plus
-  `install.ps1` and `LICENSE`, and its notes open with the one-time relaunch
-  guidance. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
+* **Published:** `v1.1.30` (tag `c38edd5`, built 1.1.30) is the latest GitHub
+  release; it attaches exactly one EXE, `GPU-Observe-1.1.30.exe`, plus
+  `install.ps1` and `LICENSE`, and its notes open with the **Hotfix 1.1.30**
+  blockquote. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
   alias.
-* **Local only (not pushed):** the 1.1.30 hotfix (`86f117b`: staged update
-  progress + measured VRAM warnings) and this AGENTS record are local until
-  pushed. Pushing is still opt-in: the hook refuses anything without
+* **Local only (not pushed):** nothing - the 1.1.30 hotfix, the installer fix,
+  the release and this AGENTS record are pushed; `main` is in sync. Pushing is
+  still opt-in: the hook refuses anything without
   `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Version:** release line `1.1`, local build **`1.1.30` (build 30)** from
-  `86f117b`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.30-Setup.exe` both report 1.1.30. `.build-number` is
-  30, so the next local build is 31. `CHANGELOG.md` `## [Unreleased]` is empty;
+* **Version:** release line `1.1`, build **`1.1.30` (build 30)** from
+  `86f117b`, tagged `v1.1.30` at `c38edd5` and released;
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.30-Setup.exe` both report
+  1.1.30. `.build-number` is 30, so the next local build is 31. `CHANGELOG.md` `## [Unreleased]` is empty;
   the 1.1-line notes (including the **Hotfix 1.1.30** blockquote) live in
   `## [1.1]`, which is the release body a `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -160,7 +160,14 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   is capped at `shared - model_ram`. Verified with the 1.1.29 -> 1.1.30
   simulation (window rendered, target 1.1.30.0, `start 1.1.30 frozen=True`) and
   a live Qwen3.8-9B run (`+0.32 GB shared GPU memory`, `0.12 GB in system RAM`,
-  no warnings). 180 tests; the built 1.1.30 EXE renders tab 1 with v1.1.30.
+  no warnings). **Real update** (v1.1.30): an exact 1.1.29 release EXE updated
+  through the live GitHub release - `fetch_latest_release()` picked
+  `GPU-Observe-1.1.30.exe`, `download_asset()` got 39,341,071 bytes, the updater
+  window rendered, and the target became 1.1.30.0 with `start GPU-Observe
+  1.1.30 ... frozen=True build=1.1.30 ... (ci)` in its log. The installer was
+  also rebuilt with `DisableFinishedPage` / `AppMutex` / `SetupLogging`; its
+  Setup process now exits after launch instead of waiting on a Finish page.
+  180 tests; the built 1.1.30 EXE renders tab 1 with v1.1.30.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
