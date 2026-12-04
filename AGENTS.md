@@ -68,16 +68,17 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `3edc9e2` (resident per-process counters, no
-  invented spill, `shared GPU memory` chart series, 1 GiB spill floor), plus a
-  helper rebuild after each build.
+  single-instance guard) through `e6b4032` (resident per-process counters, no
+  invented spill, `shared GPU memory` chart series, 1 GiB spill floor, the map
+  following the card when a model outgrows it), plus a helper rebuild after
+  each build.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.15` (build 15)** from
-  `3edc9e2`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.15-Setup.exe` both report 1.1.15. `.build-number` is
-  15, so the next local build is 16. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.16` (build 16)** from
+  `e6b4032`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.16-Setup.exe` both report 1.1.16. `.build-number` is
+  16, so the next local build is 17. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
 * **Verified:** all three tabs render from the built EXE on two very different
@@ -87,18 +88,24 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   the 3.09 GB the estimate claimed), COD's 0.48 GB of shared memory paints
   amber with `shared by cod.exe 0.48 GB` and no alarm (1.9 GB free); the
   single-instance mutex and kill-on-close helper job were tested there. **AMD**
-  (RX 7800 XT, Adrenalin 32.0.x, re-checked on 1.1.15, 27 process rows, idle
-  desktop): `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top
-  holder, `attributed 2.38 GB of 2.93 GB used`, 0.64 GB of shared memory -
-  below the 1 GiB floor, so a healthy desktop cannot alarm - and **no invented
-  spill**, with `per-process memory counters: local` in the log. That machine
-  is what proved the committed counters unusable (22.7 GB for a 130 MB process,
-  30 GB summed against 2.9 GB in use); no LLM has been run on it yet. The spill
-  alarm itself is proven by tests rather than by either run: `spill_state()`
-  needs >1 GiB host-backed **and** the card under 5% free. `preflight` green:
-  pyflakes clean, 158 tests.
+  (RX 7800 XT, Adrenalin 32.0.x, re-checked on 1.1.16): idle desktop with 27
+  process rows - `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top
+  holder, `attributed 2.38 GB of 2.93 GB used`, 0.64 GB of shared memory (below
+  the 1 GiB floor, so a healthy desktop cannot alarm), **no invented spill**, and
+  `per-process memory counters: local` in the log. With a **19.71 GB model
+  loaded** (Qwen3.6-35B-A3B Q4_K, llama-server, ctx 150k) the same tab reads
+  `12.52 GB VRAM of Qwen3.6-35B-A3B 19.71 GB` + `Other apps 2.36 GB` + `free
+  1.11 GB`, summing to the card's `14.88 of 15.98 GB`, with `shared in system
+  RAM 10.14 GB` on the row below. That machine is what proved the committed
+  counters unusable (22.7 GB for a 130 MB process, 30 GB summed against 2.9 GB
+  in use). The alarm itself is proven by tests, not by a run: `spill_state()`
+  needs >1 GiB host-backed **and** the card under 5% free - the 35B spills
+  10.14 GB with 1.11 GB free (7%), so it paints the amber block and names the
+  spill in the caption but does not trip the ⚠ chip. That floor is the open
+  question, not the numbers. `preflight` green: pyflakes clean, 158 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
-  on one card only (RX 7800 XT, no LLM run yet), TGI has no live feed,
+  on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
+  there), TGI has no live feed,
   `vllm serve <repo>` (positional model id) is unparsed, the chosen GPU view is
   not persisted,
   `--once` is a single raw sample. **A server with no `/slots`** (Ollama's
