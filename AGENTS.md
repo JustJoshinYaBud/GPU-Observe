@@ -77,7 +77,8 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
 * **Published:** `v1.1.28` (tag `8d183b4`, built 1.1.28) is the latest GitHub
   release; `origin/main` carries the same work plus the README merge and the
-  CI asset fix.
+  CI asset fix. The release carries the versioned EXE plus a temporary
+  byte-identical `GPU-Observe.exe` so installs older than 1.1.28 can update.
 * **Local only (not pushed):** nothing - the `55b44be`..`79d1d29` work, the
   `v1.1.28` tag and the merge with the README commit are all on `origin`.
   Pushing is still opt-in: the hook refuses anything without
@@ -784,7 +785,10 @@ the app tick); this is a collector gap, not a UI/render bug.
   to the old unversioned `GPU-Observe.exe` for earlier releases. The upload
   step stages the portable under `dist/release/` first, so the Setup EXE cannot
   be swept up by the glob (the first v1.1.28 run attached it; the extra asset
-  was deleted from the release). The
+  was deleted from the release). **Transitional alias:** v1.1.28 also carries a
+  byte-identical `GPU-Observe.exe` so pre-1.1.28 installs, whose updater only
+  knows that name, can update; remove it from a later release once those
+  installs have moved (the release page otherwise shows two EXEs again). The
   release body is the matching `## [<version>]` section of CHANGELOG.md
   (extracted by a workflow step into `release-notes.md`), and the title is
   `GPU Observe <tag>`. Bump `APP_VERSION`, `version_info.txt` and CHANGELOG
