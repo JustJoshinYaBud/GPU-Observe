@@ -7,8 +7,12 @@ for people using the app, not how it is built.
 
 ## [1.1] - 2026-12-01
 
+> **Hotfix 1.1.30.** The update window now shows real progress, and the VRAM
+> warnings use the driver's measured Shared GPU memory instead of a theoretical
+> KV overflow.
+>
 > **Updating from 1.1.28 or older?** The bug is in the updater those builds
-> carry, so the first update to this build may still show "Failed to load
+> carry, so the first update to a fixed build may still show "Failed to load
 > Python DLL" after the new files are copied. The update **is** installed -
 > dismiss the error and launch GPU Observe once. This build's updater
 > relaunches correctly from then on.
@@ -28,11 +32,12 @@ for people using the app, not how it is built.
   Insights is not limited to LM Studio.
 
 ### Changed
-- **A window stays up while an update installs.** The app no longer just
-  disappears when it restarts: a small "Installing GPU Observe update..."
-  window remains on screen while the new build replaces the old one, then
-  closes as the app reopens. If the swap fails, the window says so and points
-  at the update log.
+- **A window stays up while an update installs, with real progress.** The app
+  no longer just disappears when it restarts: a small "Installing GPU Observe
+  update..." window remains on screen and steps through "Waiting for GPU
+  Observe to close...", "Copying the new build..." and "Restarting GPU
+  Observe...", then closes as the app reopens. If the swap fails, the window
+  says so and points at the update log.
 - **One EXE, named with its version.** Releases now publish
   `GPU-Observe-<version>.<build>.exe`; the duplicate unversioned download is
   gone, so every download says which build it is.
@@ -76,6 +81,15 @@ for people using the app, not how it is built.
   unticking it skips the desktop icon.
 
 ### Fixed
+- **Warnings follow the measured map.** The LLM tab no longer warns that a KV
+  pool is "backed by system memory" from the theoretical overflow when the
+  driver reports only a small shared block, and the model details no longer
+  call resident weights spilled. The KV warning appears only when the measured
+  shared block itself is over 512 MB.
+- **KV in system RAM now matches the measured shared memory.** A 265 MB shared
+  GPU memory block on an NVIDIA laptop could be drawn as 1.44 GB of KV cache in
+  system RAM. The map and the model details now cap the host KV at what the
+  driver actually backs with RAM, after the model's own spilled weights.
 - **An update can start the new build again.** The updater was handing the new
   process the old PyInstaller extraction folder, so it failed with "Failed to
   load Python DLL ... python313.dll"; those variables are now cleared before

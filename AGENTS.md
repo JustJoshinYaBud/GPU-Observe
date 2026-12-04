@@ -30,7 +30,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 175, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 180, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -57,7 +57,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   175 tests. Green, or stop and read the named files.
+   180 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -681,7 +681,14 @@ the app tick); this is a collector gap, not a UI/render bug.
   `kv_placement()` computes the headroom and the theoretical overflow, but the
   host share actually drawn comes
   from the measured `shared_bytes` (WDDM shared GPU memory) capped at the used
-  KV, because untouched pool pages cost no RAM. The Insights map tiles the KV
+  KV, because untouched pool pages cost no RAM. Both maps now apply the same
+  ceiling: the model's spilled weights claim the measured host block first, and
+  `kv_host = min(kv_used - kv_vram, shared - model_ram)`. Without that cap a
+  265 MB shared block on an NVIDIA laptop painted 1.44 GB of KV in system RAM.
+  Every warning uses the same measured tiles (`tiles["kv_host"]`, the process's
+  `shared_bytes`), never `kv_placement()`'s theoretical overflow, so the notes,
+  the caption and the bars cannot disagree. `llm_segments()` follows the same
+  weights-first rule, so a resident model is never labelled as spilled. The Insights map tiles the KV
   block against the card's capacity instead (`memory_map_tiles()`, pure and
   unit-tested; boundary = the view's `vram_total` - exact for the single-card
   LLM view, summed under *All GPUs*), and its second row puts the model's RAM
@@ -879,7 +886,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 175 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 180 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -899,7 +906,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 175 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 180 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

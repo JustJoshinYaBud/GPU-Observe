@@ -785,7 +785,9 @@ def test_update_swap_shows_an_installing_window():
     script = gpu_observe.SWAP_SCRIPT
     assert "System.Windows.Forms" in script
     assert "Installing GPU Observe update..." in script
-    assert "The app will reopen when the update is finished." in script
+    assert "Waiting for GPU Observe to close..." in script
+    assert "Copying the new build..." in script
+    assert "Restarting GPU Observe..." in script
     assert "DoEvents" in script
     assert "Remove-Item Env:_MEIPASS2" in script
     assert "Remove-Item Env:_PYI_APPLICATION_HOME_DIR" in script
@@ -820,6 +822,55 @@ def test_update_asset_is_the_versioned_portable():
     assert gpu_observe.pick_update_asset(only_setup) is None
     assert gpu_observe.pick_update_asset({"assets": []}) is None
     assert gpu_observe.pick_update_asset({}) is None
+
+
+def test_model_map_never_claims_more_kv_host_than_shared_memory():
+    """A 265 MB shared block must not paint 1.44 GB of KV in system RAM.
+
+    Live NVIDIA shape: the KV estimate says 1.44 GB is in use, only 0.25 GB of
+    the resident block has room for it, but the driver reports just 0.265 GB of
+    host-backed memory. The theoretical overflow used to be drawn as 1.19 GB of
+    KV on the SYSTEM RAM row, contradicting the process's own shared counter.
+    """
+    t = gpu_observe.measured_model_tiles(
+        weights_total=6.19, kv_used=1.44, kv_pool=2.06,
+        vram_bytes=6.44, shared_bytes=0.265,
+        vram_used=6.44, vram_total=15.98,
+        ram_used=16.0, ram_total=64.0)
+    assert abs(t["kv_vram"] - 0.25) < 1e-9
+    assert abs(t["kv_host"] - 0.265) < 1e-9     # capped at the measurement
+    assert abs(t["ram_kv"] - 0.265) < 1e-9
+    assert t["ram_weights"] == 0
+    assert t["ram_runtime"] == 0
+
+
+def test_llm_segments_cap_kv_host_at_measured_shared():
+    """The model details must not disagree with the map about KV in RAM."""
+    G = gpu_observe.GIB
+    llm = _qwen_llm()
+    segs = gpu_observe.llm_segments(llm, int(1.0 * G), int(0.265 * G),
+                                    kv_used_bytes=int(1.44 * G))
+    host = sum(s["bytes"] for s in segs if s.get("kind") == "kv_host")
+    assert host <= int(0.265 * G) + 1
+
+
+def test_llm_segments_match_the_map_on_the_nvidia_shape():
+    """The model details must not invent spilled weights either.
+
+    6.19 GB of weights, 6.44 GB resident, 1.44 GB KV in use, 0.265 GB shared:
+    the weights are fully resident, 0.25 GB of cache fits beside them, and only
+    0.265 GB of the cache is host-backed. Nothing here is a weights spill.
+    """
+    G = gpu_observe.GIB
+    llm = _qwen_llm()
+    llm["models"][0]["size_bytes"] = int(6.19 * G)
+    segs = gpu_observe.llm_segments(llm, int(6.44 * G), int(0.265 * G),
+                                    kv_used_bytes=int(1.44 * G))
+    host_kv = sum(s["bytes"] for s in segs if s.get("kind") == "kv_host")
+    spilled = sum(s["bytes"] for s in segs
+                  if s.get("kind") in ("weights_host", "weights_cpu"))
+    assert host_kv <= int(0.265 * G) + 1
+    assert spilled == 0
 
 
 def test_memory_map_tiles_report_unattributed_vram():
@@ -870,28 +921,33 @@ def _qwen_llm(**flags):
 
 
 def test_llm_segments_anchor_the_cache_to_the_card():
-    """The cache in use is resident; the weights take what is left of the block.
+    """Weights claim their file size first; the cache takes the room left.
 
-    A 5.24 GB model with 6.92 GB of KV in use on a process holding 7.76 GB
-    resident cannot have all its weights in VRAM - the old rule charged the
-    whole host-backed block to the KV cache and named the model's spilled
-    weights "KV in system RAM". Now the cache is named where it lives and the
-    shortfall is named after the model.
+    A 5.24 GB model with 6.92 GB of KV in use on a 7.76 GB resident block
+    cannot hold the whole cache: the model keeps its 5.24 GB, 2.52 GB of cache
+    fits beside it, and the rest is the server's occupied-pool estimate - not a
+    spill. The old rule let the cache claim the resident block first and named
+    the model's weights as a system-RAM spill.
     """
+    G = 2**30
     llm = _qwen_llm()
-    used = int(6.92 * 2**30)
-    segs = gpu_observe.llm_segments(llm, int(7.76 * 2**30), kv_used_bytes=used)
+    used = int(6.92 * G)
+    resident = int(7.76 * G)
+    segs = gpu_observe.llm_segments(llm, resident, kv_used_bytes=used)
     by_label = {seg["label"]: seg for seg in segs}
     pool = llm["n_ctx"] * llm["kv_bytes_per_token"]
+    size = llm["models"][0]["size_bytes"]
     assert not any(seg["kind"] == "weights_cpu" for seg in segs)   # -ngl 999999
-    assert by_label["KV in VRAM"]["bytes"] == used
+    assert by_label["weights"]["bytes"] == size
+    assert by_label["KV in VRAM"]["bytes"] == resident - size
     assert not any(seg["label"] == "KV in system RAM" for seg in segs)
-    assert by_label["weights"]["bytes"] + \
-        by_label["weights in system RAM"]["bytes"] == llm["models"][0]["size_bytes"]
+    assert not any(seg["label"] == "weights in system RAM" for seg in segs)
     reserved = by_label["KV reserved"]
     assert reserved["bytes"] == pool - used
     assert reserved.get("alpha")               # drawn as capacity, not occupancy
-    assert sum(seg["bytes"] for seg in segs) == llm["models"][0]["size_bytes"] + pool
+    # The cache the card cannot hold and the driver does not back with RAM is
+    # the server's estimate, not a drawn allocation.
+    assert sum(seg["bytes"] for seg in segs) < size + pool
 
 
 def test_llm_segments_mark_cpu_layers_amber():
@@ -1606,9 +1662,12 @@ def test_a_filling_context_does_not_shrink_the_model_block():
     assert abs(idle["text_vram"] - full["text_vram"]) < 1.0   # the model holds
     assert abs(idle["vram_other"] - full["vram_other"]) < 1.0
     assert abs(idle["free_vram"] - full["free_vram"]) < 1.0
-    # the extra cache is host-backed, and the rows still sum to the card
+    # the extra cache is host-backed only as far as the measured shared block
+    # allows - the model's spilled weights claim it first (19.71 - 12.52 GB)
     assert full["ram_kv"] > idle["ram_kv"]
-    assert abs(full["ram_kv"] - 5.2 * G) < 1.0
+    assert abs(full["ram_kv"] - (10.14 - 7.19) * G) < 1.0
+    assert (abs(full["ram_kv"] + full["ram_weights"] + full["ram_runtime"]
+                - 10.14 * G) < 1.0)
     assert abs(full["weights_vram"] + full["vram_runtime"] + full["kv_vram"]
                + full["vram_other"] + full["free_vram"] - 15.98 * G) < 1.0
 

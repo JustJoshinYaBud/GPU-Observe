@@ -508,14 +508,18 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
                                       - vision_vram - draft_vram))
 
     weights_host = max(0.0, weights_total - weights_resident - weights_cpu)
-    # KV that is in use but has no resident slice is GPU-accessible system RAM:
-    # the cache grew past the card, it did not evict the weights to get there.
-    kv_host = max(0.0, kv_used - min(kv_used, kv_vram))
     # The model's own bytes in system RAM: the layers the loader planned onto
     # the CPU (including --n-cpu-moe's experts) plus whatever spilled. Capped at
     # the measured host-backed block, because a plan can over-commit and the
     # measurement is the fact.
     model_ram = min(weights_cpu + weights_host, host)
+    # KV that is in use but has no resident slice is GPU-accessible system RAM:
+    # the cache grew past the card, it did not evict the weights to get there.
+    # Cap it at what the driver actually backs with RAM too: a KV estimate can
+    # over-report (slots sharing a prefix, a reserved pool), and a 265 MB shared
+    # block must never be drawn as 1.44 GB of KV in system RAM.
+    kv_host = min(max(0.0, kv_used - min(kv_used, kv_vram)),
+                  max(0.0, host - model_ram))
     host_runtime = max(0.0, host - model_ram - kv_host)
 
     used = max(0.0, float(vram_used or 0))
@@ -1602,27 +1606,52 @@ def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
     # model's spilled weights "KV in system RAM" while the map called the same
     # bytes the model.
     resident = max(0.0, float(vram_bytes or 0))
+    measured_shared = max(0.0, float(shared_bytes or 0))
+    planned_gpu = text_gpu + vision_gpu
+    planned_cpu = text_cpu + vision_cpu
     if flags.get("kv_offload") is False:
-        kv_vram, host = 0.0, used     # --no-kv-offload: the whole cache is on the CPU
+        # --no-kv-offload: the whole cache is on the CPU by definition
+        kv_vram, host = 0.0, used
+        weights_resident = min(planned_gpu, resident)
+        spilled = max(0.0, planned_gpu - weights_resident)
+        if planned_gpu:
+            scale = weights_resident / planned_gpu
+            text_gpu *= scale
+            vision_gpu *= scale
+        model_ram = min(planned_cpu + spilled, measured_shared)
+        if planned_cpu + spilled:
+            scale = model_ram / (planned_cpu + spilled)
+            text_cpu *= scale
+            vision_cpu *= scale
+            spilled *= scale
     elif resident:
-        kv_vram = min(used, resident)
-        host = used - kv_vram
+        # Weights claim their allocation first; the cache takes the room left -
+        # the same rule `measured_model_tiles` uses. Splitting the other way
+        # round made a resident model look like it had spilled weights.
+        weights_resident = min(planned_gpu, resident)
+        room = max(0.0, resident - weights_resident)
+        kv_vram = min(used, room)
+        spilled = max(0.0, planned_gpu - weights_resident)
+        if planned_gpu:
+            scale = weights_resident / planned_gpu
+            text_gpu *= scale
+            vision_gpu *= scale
+        model_ram = min(planned_cpu + spilled, measured_shared)
+        if planned_cpu + spilled:
+            scale = model_ram / (planned_cpu + spilled)
+            text_cpu *= scale
+            vision_cpu *= scale
+            spilled *= scale
+        # A KV estimate can over-report; never claim more host-backed cache
+        # than the driver measured for this process.
+        host = min(max(0.0, used - kv_vram),
+                   max(0.0, measured_shared - model_ram))
     else:
         # no residency reading: the loader's plan decides, and the measured
         # host-backed block (when there is one) is the cache's
-        host = min(used, float(shared_bytes or 0))
-        kv_vram = max(0.0, used - host)
-    room = max(0.0, resident - kv_vram)
-    planned_gpu = text_gpu + vision_gpu
-    if resident and planned_gpu > room:
-        # the driver could not keep every weight resident: draw what the card
-        # holds and count the shortfall as weights in system RAM
-        scale = room / planned_gpu
-        text_gpu *= scale
-        vision_gpu *= scale
-        spilled = planned_gpu - room
-    else:
         spilled = 0.0
+        host = min(used, measured_shared)
+        kv_vram = max(0.0, used - host)
     weights_gpu = text_gpu + vision_gpu
     exact = bool(split["known"])
 
@@ -6269,18 +6298,8 @@ class MainWindow(QMainWindow):
         self.gen_tok_chart.push(gen if gen is not None else idle_zero)
         self.prompt_tok_chart.push(prompt if prompt is not None else idle_zero)
 
-        weights_in_vram = weights_bytes
-        if split["known"] and split["total"]:
-            weights_in_vram = (weights_bytes or 0) * split["gpu"] / split["total"]
-        if self._llm_map_tiles:
-            # reason from the measured residency, not the loader's plan
-            weights_in_vram = float(self._llm_map_tiles.get("text_vram") or 0)
-        placement = kv_placement(kv_pool_bytes, weights_in_vram, proc.get("vram_bytes"))
-        # Prefer what the driver actually reports (shared GPU memory) over the
-        # theoretical overflow: untouched pool pages cost no system RAM, so the
-        # estimate would paint a 15 GB spill where the driver sees 3.5 GB.
-        # --no-kv-offload puts the whole cache on the CPU by definition.
         kv_offload = flags.get("kv_offload", True)
+        tiles = None
 
         if layers and (weights_bytes or kv_pool_bytes):
             # One computation, projected: this tab draws the same tiles and the
@@ -6317,17 +6336,15 @@ class MainWindow(QMainWindow):
                 notes.append(f"⚠ {split['cpu']} of {split['total']} layers run on the CPU "
                              f"— ~{gb(spilled)} of {model_name} live in system memory")
         shared = proc.get("shared_bytes") or 0
-        spill = placement["host"] if placement["known"] else 0.0
+        measured_kv_host = float((tiles or {}).get("kv_host") or 0)
         if shared > 512 * MIB:
             note = f"⚠ {gb(shared)} of GPU memory is backed by system RAM"
-            if spill > 512 * MIB:
-                note += (f" — the {gb(placement['pool'])} KV pool does not fit in the "
-                         f"{gb(placement['headroom'])} left after weights")
+            if measured_kv_host > 512 * MIB:
+                note += f" ({gb(measured_kv_host)} of it is the KV cache)"
             notes.append(note)
-        elif spill > 512 * MIB:
-            notes.append(f"⚠ the {gb(placement['pool'])} KV pool does not fit in the "
-                         f"{gb(placement['headroom'])} left after weights - the surplus "
-                         "is backed by system memory")
+        # Do not warn from the theoretical 'KV pool does not fit' overflow:
+        # untouched pool pages cost no RAM, and the driver's shared counter is
+        # the fact. The map already draws any measured host-backed cache.
         notes.extend(str(note) for note in (llm.get("notes") or []))
         set_label_text(self.llm_notes, "   ·   ".join(notes))
 
@@ -6612,7 +6629,7 @@ Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'GPU Observe'
-$form.ClientSize = New-Object System.Drawing.Size -ArgumentList 380, 132
+$form.ClientSize = New-Object System.Drawing.Size -ArgumentList 400, 118
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -6625,47 +6642,79 @@ $title = New-Object System.Windows.Forms.Label
 $title.Text = 'Installing GPU Observe update...'
 $title.Font = New-Object System.Drawing.Font -ArgumentList 'Segoe UI', 10, ([System.Drawing.FontStyle]::Bold)
 $title.TextAlign = 'MiddleCenter'
-$title.SetBounds(12, 20, 356, 36)
+$title.SetBounds(12, 14, 376, 24)
 
-$detail = New-Object System.Windows.Forms.Label
-$detail.Text = 'The app will reopen when the update is finished.'
-$detail.Font = New-Object System.Drawing.Font -ArgumentList 'Segoe UI', 9
-$detail.TextAlign = 'MiddleCenter'
-$detail.SetBounds(12, 58, 356, 24)
+$status = New-Object System.Windows.Forms.Label
+$status.Text = 'Waiting for GPU Observe to close...'
+$status.Font = New-Object System.Drawing.Font -ArgumentList 'Segoe UI', 9
+$status.TextAlign = 'MiddleCenter'
+$status.SetBounds(12, 44, 376, 20)
 
 $bar = New-Object System.Windows.Forms.ProgressBar
-$bar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
-$bar.MarqueeAnimationSpeed = 30
-$bar.SetBounds(12, 96, 356, 16)
+$bar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+$bar.Minimum = 0
+$bar.Maximum = 100
+$bar.Value = 5
+$bar.SetBounds(12, 74, 376, 18)
 
 $form.Controls.Add($title)
-$form.Controls.Add($detail)
+$form.Controls.Add($status)
 $form.Controls.Add($bar)
 $form.Show()
 [System.Windows.Forms.Application]::DoEvents()
+$started = Get-Date
+
+function Pump([int]$Milliseconds) {
+    $end = (Get-Date).AddMilliseconds($Milliseconds)
+    while ((Get-Date) -lt $end) {
+        Start-Sleep -Milliseconds 25
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+}
+
+function Step([int]$Value, [string]$Text) {
+    $bar.Value = [Math]::Max(0, [Math]::Min(100, $Value))
+    $status.Text = $Text
+    [System.Windows.Forms.Application]::DoEvents()
+}
 
 $log = Join-Path $env:TEMP 'gpu-observe-update.log'
 Add-Content -LiteralPath $log -Value ("{0} update: waiting for process {1}" -f (Get-Date -Format o), $ProcessId)
 $deadline = (Get-Date).AddSeconds(30)
+$value = 5
 while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
     Start-Sleep -Milliseconds 100
+    if ($value -lt 45) {
+        $value += 1
+        $bar.Value = $value
+    }
     [System.Windows.Forms.Application]::DoEvents()
 }
-Start-Sleep -Milliseconds 300
-[System.Windows.Forms.Application]::DoEvents()
+Step 55 'Copying the new build...'
+Pump 250
 try {
     Copy-Item -LiteralPath $Source -Destination $Target -Force
     Add-Content -LiteralPath $log -Value ("{0} update: copied new build" -f (Get-Date -Format o))
+    Step 90 'Restarting GPU Observe...'
+    Pump 250
     Start-Process -FilePath $Target
     Add-Content -LiteralPath $log -Value ("{0} update: relaunched" -f (Get-Date -Format o))
+    Step 100 'Done - GPU Observe is reopening...'
+    Pump 300
 } catch {
     Add-Content -LiteralPath $log -Value ("{0} update failed: {1}" -f (Get-Date -Format o), $_.Exception.Message)
+    Step 100 'Update failed'
     [System.Windows.Forms.MessageBox]::Show(
         "The update could not be installed.`n`n" + $_.Exception.Message + "`n`nLog: " + $log,
         'GPU Observe',
         [System.Windows.Forms.MessageBoxButtons]::OK,
         [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
 } finally {
+    # Keep the window up long enough that the stages are actually visible.
+    $elapsed = ((Get-Date) - $started).TotalMilliseconds
+    if ($elapsed -lt 1200) {
+        Pump ([int](1200 - $elapsed))
+    }
     $form.Close()
 }
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
