@@ -444,6 +444,18 @@ DATA {"time":ms,
    catches a driver that over-reports anyway, and the generic map caps its block
    at `vram_total` — the tile maths "sheds" an oversized block into a CPU spill,
    which is how that card came to claim 6.7 GB of system RAM it never used.
+   **Do not chart the shared counters.** The helper also emits `adapter_shared`
+   (adapter-level `Shared Usage`) for diagnosis, and on this driver it is
+   unusable as a rate: it swings ±16 GB between one-second samples (190 MiB →
+   16,451 MiB → 6,166 MiB → 190 MiB) because the D3D shared segment is
+   mapped/unmapped wholesale by the runtime, not paged. A |Δ| chart of it is
+   noise, not paging. There is no PCIe byte counter in user mode on AMD
+   Windows — ADL/ADLX expose link speed/width at most, the HIP runtime exposes
+   nothing, and `amd-smi` on Windows reports link state, not bandwidth. The only
+   real source is ETW (`Microsoft-Windows-DxgKrnl` paging/DMA events, what WPA
+   graphs), which needs a native ETW consumer and counts paging/DMA, not every
+   byte on the bus. That is why the PCIe chart hides itself on AMD and NVIDIA
+   keeps its `nvidia-smi dmon -s t` one.
 7. **Not every card broadcasts everything.** No fan RPM / hot spot / PCIe byte
    counters on many laptops; Intel iGPUs often report nothing through LHM, and
    `D3D Compute_*` / `D3D Cuda` / `D3D Copy` are absent where the driver exposes
@@ -827,8 +839,10 @@ untested code guarding tested code.
   parsed - only `--model` / `--model-id` are.
 * **Draft-model coverage is weight-only.** `--spec-draft-model` size/quant/
   layers are itemized; the draft's own KV pool and runtime stay in the process
-  residual. `--n-cpu-moe` is parsed and noted, but the CPU-weight split still
-  comes from `-ngl`/the card boundary rather than exact expert layers.
+  residual. MoE expert weights *are* itemized now: `read_gguf()` sums the
+  `ffn_*_exps` tensors (`expert_bytes` / `moe_layers`) and `--n-cpu-moe N`
+  converts to `N x per-layer` bytes on the CPU (`expert_cpu_bytes`), which is
+  what makes the map's model/RAM split match the loader on a 35B MoE.
 * **Collector under extreme spill.** On a 27B Q4 + 40k/8 GB config the helper's
   DXGI/PDH watcher can take ~18 s or return empty while sensors still arrive;
   `--once` waits 15 s and can come back empty. `Get-Counter` and

@@ -182,6 +182,24 @@ def save_interval(value: float) -> None:
         pass
 
 
+def expert_cpu_bytes(n_cpu_moe, expert_bytes: float, moe_layers: int,
+                     gpu_budget: float) -> float:
+    """Expert weights `--n-cpu-moe N` keeps off the card, in bytes.
+
+    The GGUF tensor table says how many bytes of expert FFN the model carries
+    and how many layers own them, so a "layers" setting becomes a byte amount:
+    `N x per-layer`, capped by what is left of the planned GPU weights (llama.cpp
+    will not offload more than exists). Zero for dense models - they have no
+    expert tensors to move.
+    """
+    n = _scalar_int(n_cpu_moe)
+    expert_bytes = max(0.0, float(expert_bytes or 0))
+    layers = int(moe_layers or 0)
+    if not n or expert_bytes <= 0 or layers <= 0:
+        return 0.0
+    return min(float(n) * (expert_bytes / layers), max(0.0, gpu_budget))
+
+
 WINDOW_FRACTION = 0.86          # of the available desktop, never a fixed size
 WINDOW_CAP = (1500, 980)        # above this a monitor app is just a wall of panels
 WINDOW_FLOOR = (980, 640)       # below this the adaptive grid has no room
@@ -463,7 +481,12 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     # KV that is in use but has no resident slice is GPU-accessible system RAM:
     # the cache grew past the card, it did not evict the weights to get there.
     kv_host = max(0.0, kv_used - min(kv_used, kv_vram))
-    host_runtime = max(0.0, host - weights_host - kv_host)
+    # The model's own bytes in system RAM: the layers the loader planned onto
+    # the CPU (including --n-cpu-moe's experts) plus whatever spilled. Capped at
+    # the measured host-backed block, because a plan can over-commit and the
+    # measurement is the fact.
+    model_ram = min(weights_cpu + weights_host, host)
+    host_runtime = max(0.0, host - model_ram - kv_host)
 
     used = max(0.0, float(vram_used or 0))
     boundary = float(vram_total) if vram_total else None
@@ -502,8 +525,8 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
             "vram_used": used or resident,
             "content": weights_resident + kv_vram + weights_host + kv_host,
             "ram_kv": kv_host,
-            "ram_weights": weights_host,
-            "ram_text": weights_host,
+            "ram_weights": model_ram,
+            "ram_text": model_ram,
             "ram_vision": 0.0,
             "ram_draft": 0.0,
             "ram_runtime": host_runtime,
@@ -619,6 +642,13 @@ SEG_VISION = "#4ade80"
 # utilisation - the System memory chart next to it answers that - and Windows
 # calls the same counter "Shared GPU memory".
 SHARED_SERIES = "shared GPU memory"
+
+# The Temperatures chart, in the order the heat matters: the hot spot is what
+# throttles and should catch the eye (bright red), the core is the number on
+# every card (orange), the memory junction is the quiet one (yellow).
+TEMP_GPU = "#fb923c"
+TEMP_HOT = "#ef4444"
+TEMP_MEM = "#facc15"
 
 SEGMENT_COLORS = {"weights": SEG_WEIGHTS, "weights_cpu": SEG_CPU,
                   "weights_host": SEG_CPU,
@@ -936,6 +966,17 @@ def _is_vision_tensor(name: str) -> bool:
     return any(hint in low for hint in _VISION_HINTS)
 
 
+def _is_expert_tensor(name: str) -> bool:
+    """True for a MoE layer's expert FFN tensors (the ones --n-cpu-moe moves).
+
+    llama.cpp names them `blk.N.ffn_gate_exps` / `ffn_up_exps` /
+    `ffn_down_exps` (plus shared experts, which are always active and tiny next
+    to the routed ones). A dense model matches none of these, so the expert
+    share stays at zero instead of being guessed.
+    """
+    return "exps" in (name or "").lower()
+
+
 def _prod(values) -> int:
     total = 1
     for value in values:
@@ -1063,11 +1104,18 @@ def read_gguf(path: str) -> dict:
     params = sum(_prod(dims) for _name, dims, _kind in tensors)
     tensor_bytes = 0
     vision_bytes = 0
+    expert_bytes = 0
+    moe_layers = set()
     for name, dims, kind in tensors:
         tensor_size = _tensor_bytes(dims, kind)
         tensor_bytes += tensor_size
         if _is_vision_tensor(name):
             vision_bytes += tensor_size
+        if _is_expert_tensor(name):
+            expert_bytes += tensor_size
+            block = name.split("blk.")[-1].split(".")[0] if "blk." in name else ""
+            if block.isdigit():
+                moe_layers.add(int(block))
     elements: dict = {}
     for _name, dims, kind in tensors:
         elements[kind] = elements.get(kind, 0) + _prod(dims)
@@ -1090,6 +1138,8 @@ def read_gguf(path: str) -> dict:
         "size_bytes": size,
         "tensor_bytes": tensor_bytes,
         "vision_bytes": vision_bytes,
+        "expert_bytes": expert_bytes,
+        "moe_layers": len(moe_layers),
         "text_bytes": max(0, tensor_bytes - vision_bytes),
         "version": version,
     }
@@ -4609,10 +4659,10 @@ class MainWindow(QMainWindow):
         self.chart_load = HistoryChart("GPU utilisation", "#4ade80", "%", fixed_max=100)
         self.chart_mem = HistoryChart("VRAM usage", "#60a5fa", " GB", decimals=2)
 
-        self.chart_temp = HistoryChart("Temperatures", "#f87171", " °C",
+        self.chart_temp = HistoryChart("Temperatures", TEMP_GPU, " °C",
                                        decimals=1, first_series="GPU")
-        self.chart_temp.add_series("Hot Spot", "#fb923c")
-        self.chart_temp.add_series("Memory", "#facc15")
+        self.chart_temp.add_series("Hot Spot", TEMP_HOT)
+        self.chart_temp.add_series("Memory", TEMP_MEM)
 
         self.chart_sm = HistoryChart("GPU clock", "#f59e0b", " MHz")
         self.chart_memclk = HistoryChart("Memory clock", "#a78bfa", " MHz")
@@ -4875,8 +4925,8 @@ class MainWindow(QMainWindow):
             # two different numbers under one name read as a lie.
             self.chart_mem.set_series([("VRAM used", "#60a5fa"),
                                        (SHARED_SERIES, SEG_CPU)])
-            self.chart_temp.set_series([("GPU", "#f87171"), ("Hot Spot", "#fb923c"),
-                                        ("Memory", "#facc15")])
+            self.chart_temp.set_series([("GPU", TEMP_GPU), ("Hot Spot", TEMP_HOT),
+                                        ("Memory", TEMP_MEM)])
             self.chart_sm.set_series([("clock", "#f59e0b")])
             self.chart_memclk.set_series([("clock", "#a78bfa")])
             self.chart_engine.set_series([("Memory controller", "#2dd4bf"),
@@ -5470,6 +5520,16 @@ class MainWindow(QMainWindow):
         text_cpu = text_bytes * share_cpu
         vision_cpu = (vision_bytes if flags.get("no_mmproj_offload")
                       else vision_bytes * share_cpu)
+        weights_cpu_ngl = text_cpu + vision_cpu
+        # --n-cpu-moe forces N layers' expert tensors to the CPU on top of
+        # -ngl's split. The GGUF tensor table says exactly how many bytes that
+        # moves (expert bytes per MoE layer), which is what turns a vague
+        # "layers" setting into a byte-accurate CPU share for a 35B MoE.
+        extra_cpu = expert_cpu_bytes(
+            flags.get("n_cpu_moe"), model.get("expert_bytes"),
+            model.get("moe_layers"),
+            max(0.0, text_bytes + vision_bytes - weights_cpu_ngl))
+        weights_cpu = weights_cpu_ngl + extra_cpu
         return {"model_name": str(model.get("name") or ""),
                 "model_size": float(model.get("size_bytes") or 0),
                 "text_bytes": text_bytes,
@@ -5489,7 +5549,9 @@ class MainWindow(QMainWindow):
                 "n_ctx": n_ctx,
                 "kv_per_token": kv_per_token,
                 "split": split,
-                "weights_cpu": text_cpu + vision_cpu,
+                "weights_cpu": weights_cpu,
+                "weights_cpu_ngl": weights_cpu_ngl,
+                "expert_cpu": extra_cpu,
                 "flags": flags,
                 "server": server,
                 "model": model}
@@ -5572,7 +5634,7 @@ class MainWindow(QMainWindow):
             caption += "  ·  KV cache on CPU"
         if inputs["weights_cpu"] > 512 * MIB:
             caption += (f"  ·  {gb(inputs['weights_cpu'])} of {inputs['model_name']}"
-                        " on the CPU (-ngl)")
+                        " in system RAM (loader plan)")
         if host > 64 * MIB:
             caption += f"  ·  {gb(host)} in system RAM"
         if tiles["kv_host"] > 512 * MIB:

@@ -1374,6 +1374,46 @@ def test_window_size_never_exceeds_a_tiny_screen():
         assert 0 < w <= avail_w and 0 < h <= avail_h
 
 
+def test_expert_cpu_bytes_counts_layers_not_the_whole_model():
+    G = gpu_observe.GIB
+    # 17.5 GB of expert FFN across 40 layers, 8 layers forced to the CPU
+    assert gpu_observe.expert_cpu_bytes(8, 17.5 * G, 40, 20.0 * G) == 3.5 * G
+    # it cannot offload more than the planned GPU weights can give up
+    assert gpu_observe.expert_cpu_bytes(40, 17.5 * G, 40, 2.0 * G) == 2.0 * G
+    # dense models have no expert tensors to move, and no flag means no move
+    assert gpu_observe.expert_cpu_bytes(8, 0.0, 0, 20.0 * G) == 0.0
+    assert gpu_observe.expert_cpu_bytes(None, 17.5 * G, 40, 20.0 * G) == 0.0
+
+
+def test_moe_cpu_weights_are_the_model_in_system_ram():
+    """--n-cpu-moe: the experts are the model, in system RAM - not 'runtime'.
+
+    The old split hid the loader's planned CPU weights entirely: ram_text only
+    carried unplanned spill, so ~9.7 GB of a 35B MoE showed as a giant "Runtime
+    buffer" block and the model seemed to have vanished.
+    """
+    G = gpu_observe.GIB
+    t = gpu_observe.measured_model_tiles(
+        weights_total=19.71 * G, weights_cpu=12.86 * G,  # -ngl 21/40 + 8 expert layers
+        kv_used=2.0 * G, kv_pool=6.10 * G,
+        vram_bytes=11.97 * G, shared_bytes=10.04 * G,
+        vram_used=13.26 * G, vram_total=15.98 * G,
+        ram_used=24.0 * G, ram_total=63.9 * G)
+    # the card: the planned GPU weights, and the cache takes the room left
+    assert abs(t["text_vram"] - 6.85 * G) < 1.0
+    assert abs(t["kv_vram"] - 5.12 * G) < 1.0
+    assert abs(t["vram_other"] - 1.29 * G) < 1.0
+    assert abs(t["free_vram"] - 2.72 * G) < 1.0
+    assert abs(t["weights_vram"] + t["vram_runtime"] + t["kv_vram"]
+               + t["vram_other"] + t["free_vram"] - 15.98 * G) < 1.0
+    # the system RAM row names the model's own measured 10.04 GB - not "runtime"
+    assert abs(t["ram_text"] - 10.04 * G) < 1.0
+    assert t["ram_runtime"] == 0.0
+    assert abs(t["ram_other"] - 13.96 * G) < 1.0
+    assert abs(t["ram_kv"] + t["ram_text"] + t["ram_runtime"] + t["ram_other"]
+               + t["ram_free"] - 63.9 * G) < 1.0
+
+
 def test_coincident_series_are_drawn_side_by_side():
     """GPU and memory temperatures are routinely identical.
 

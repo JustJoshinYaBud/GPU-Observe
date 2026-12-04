@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The Temperatures chart carries the heat in its colours.** Hot Spot is bright
+  red (`#ef4444`, the app's red), the core is orange (`#fb923c`) and the memory
+  junction stays yellow (`#facc15`) - the order that matters, since the hot spot
+  is what throttles. The three live in `TEMP_HOT` / `TEMP_GPU` / `TEMP_MEM`,
+  used both where the chart is built and by `_configure_chart_series`, so a view
+  switch cannot drift the palette back.
 - **The window opens smaller, and remembers where you left it.** It opened at
   94% of the desktop (up to 1640x1080), which on a 1080p laptop is effectively
   the whole screen, and it forgot any resize on the next launch. `window_size()`
@@ -43,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **MoE CPU weights are the model, not "runtime".** With `--n-cpu-moe` (LM
+  Studio's experts-on-system-RAM setting) the map hid the loader's planned CPU
+  weights entirely - `ram_text` only carried unplanned spill - so ~9.7 GB of a
+  35B MoE showed as a giant grey "Runtime buffer" block and the model seemed to
+  have vanished. `read_gguf()` now itemizes the expert FFN tensors
+  (`expert_bytes`, `moe_layers`), `--n-cpu-moe N` converts to `N x per-layer`
+  bytes on the CPU, and the SYSTEM RAM row draws them blue and named after the
+  model. The VRAM row then shows the model's real GPU share - 6.72 GB of a
+  19.71 GB file with `-ngl 21 --n-cpu-moe 8` - beside a KV cache that finally
+  has room (5.25 GB resident of the 6.10 GB pool).
 - **A filling context no longer shrinks the model block.** The map split the
   process's resident block by KV *usage* (`kv_vram = min(kv_used, resident)`,
   weights take the rest), so every prompt moved bytes off the model - ~11.8 GB

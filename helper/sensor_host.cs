@@ -433,6 +433,27 @@ public static class GpuCounterSource
         return totals;
     }
 
+    // Adapter-level shared (system-backed) usage. The paging estimate reads the
+    // delta of this between samples: pages that move between VRAM and system
+    // RAM have to move this number. Dedicated Usage would not do - allocations
+    // and frees change it without any transfer.
+    public static Dictionary<string, long> AdapterSharedMemory()
+    {
+        Dictionary<string, long> totals = new Dictionary<string, long>();
+        Pdh.Collect();
+        List<string> instances = Pdh.Instances("GPU Adapter Memory");
+        for (int i = 0; i < instances.Count; i++)
+        {
+            string luid = LuidOf(instances[i]);
+            if (luid.Length == 0) continue;
+            long value = Pdh.Large(Pdh.Counter(
+                "\\GPU Adapter Memory(" + instances[i] + ")\\Shared Usage"));
+            long existing;
+            if (!totals.TryGetValue(luid, out existing) || value > existing) totals[luid] = value;
+        }
+        return totals;
+    }
+
     private static ProcRow Row(Dictionary<string, Dictionary<int, ProcRow>> data, string luid, int pid)
     {
         Dictionary<int, ProcRow> byPid;
@@ -460,6 +481,7 @@ public static class GpuWatcher
     private static Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>> _processes =
         new Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>>();
     private static Dictionary<string, long> _adapterMemory = new Dictionary<string, long>();
+    private static Dictionary<string, long> _adapterShared = new Dictionary<string, long>();
     private static bool _started;
 
     public static void Start()
@@ -473,13 +495,15 @@ public static class GpuWatcher
 
     public static void Snapshot(out List<GpuAdapterSource.AdapterInfo> adapters,
                                 out Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>> processes,
-                                out Dictionary<string, long> adapterMemory)
+                                out Dictionary<string, long> adapterMemory,
+                                out Dictionary<string, long> adapterShared)
     {
         lock (Gate)
         {
             adapters = _adapters;
             processes = _processes;
             adapterMemory = _adapterMemory;
+            adapterShared = _adapterShared;
         }
     }
 
@@ -493,10 +517,12 @@ public static class GpuWatcher
                 Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>> processes =
                     GpuCounterSource.Snapshot();
                 Dictionary<string, long> memory = GpuCounterSource.AdapterMemory();
+                Dictionary<string, long> shared = GpuCounterSource.AdapterSharedMemory();
                 lock (Gate)
                 {
                     _processes = processes;
                     _adapterMemory = memory;
+                    _adapterShared = shared;
                 }
 
                 long now = Environment.TickCount;
@@ -600,7 +626,9 @@ static class SensorHost
             List<GpuAdapterSource.AdapterInfo> adapters;
             Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>> processes;
             Dictionary<string, long> adapterMemory;
-            GpuWatcher.Snapshot(out adapters, out processes, out adapterMemory);
+            Dictionary<string, long> adapterShared;
+            GpuWatcher.Snapshot(out adapters, out processes, out adapterMemory,
+                                out adapterShared);
 
             StringBuilder sb = new StringBuilder(4096);
             sb.Append("DATA {\"time\":");
@@ -653,6 +681,15 @@ static class SensorHost
             {
                 if (!firstMemory) sb.Append(",");
                 firstMemory = false;
+                sb.Append("\"").Append(pair.Key).Append("\":").Append(pair.Value);
+            }
+
+            sb.Append("},\"adapter_shared\":{");
+            bool firstShared = true;
+            foreach (KeyValuePair<string, long> pair in adapterShared)
+            {
+                if (!firstShared) sb.Append(",");
+                firstShared = false;
                 sb.Append("\"").Append(pair.Key).Append("\":").Append(pair.Value);
             }
 
