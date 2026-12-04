@@ -86,10 +86,10 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.24` (build 24)** from
-  `d4f570c`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.24-Setup.exe` both report 1.1.24. `.build-number` is
-  24, so the next local build is 25. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.25` (build 25)** from
+  `4ada725`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.25-Setup.exe` both report 1.1.25. `.build-number` is
+  25, so the next local build is 26. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
