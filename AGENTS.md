@@ -84,14 +84,14 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
   `install.ps1` and `LICENSE`, and its notes open with the **Hotfix 1.1.30**
   blockquote. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
   alias.
-* **Local only (not pushed):** nothing - the 1.1.30 hotfix, the installer fix,
-  the release and this AGENTS record are pushed; `main` is in sync. Pushing is
-  still opt-in: the hook refuses anything without
-  `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Version:** release line `1.1`, build **`1.1.30` (build 30)** from
-  `86f117b`, tagged `v1.1.30` at `c38edd5` and released;
-  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.30-Setup.exe` both report
-  1.1.30. `.build-number` is 30, so the next local build is 31. `CHANGELOG.md` `## [Unreleased]` is empty;
+* **Local only (not pushed):** `c369a25` (cold-start docs) and this AGENTS
+  record are local; `main` is ahead of `origin/main`. Pushing is still opt-in:
+  the hook refuses anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
+* **Version:** release line `1.1`, local build **`1.1.31` (build 31)** from
+  `c369a25`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.31-Setup.exe` both report 1.1.31. `.build-number` is
+  31, so the next local build is 32. The app code is unchanged since 1.1.30
+  (docs only); **v1.1.30 remains the latest published release**. `CHANGELOG.md` `## [Unreleased]` is empty;
   the 1.1-line notes (including the **Hotfix 1.1.30** blockquote) live in
   `## [1.1]`, which is the release body a `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -172,7 +172,8 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
   1.1.30 ... frozen=True build=1.1.30 ... (ci)` in its log. The installer was
   also rebuilt with `DisableFinishedPage` / `AppMutex` / `SetupLogging`; its
   Setup process now exits after launch instead of waiting on a Finish page.
-  180 tests; the built 1.1.30 EXE renders tab 1 with v1.1.30.
+  180 tests; the built 1.1.30 EXE renders tab 1 with v1.1.30. The local 1.1.31
+  test build (same app code) renders tab 1 with v1.1.31.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT: Qwen3.8-9B Q5 at 16k ctx / 4 slots, plus the
   35B Q4 run), Intel Arc still unvalidated, TGI has no live feed,
