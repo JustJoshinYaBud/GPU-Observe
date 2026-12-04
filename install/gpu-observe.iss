@@ -45,6 +45,14 @@ UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 CloseApplications=yes
 RestartApplications=no
+; The app owns this mutex; Setup can see a running window even when Restart
+; Manager cannot, and asks the user to close it before replacing files.
+AppMutex=Local\GPU-Observe-single-instance
+; No "Finished" page: the wizard closes as soon as the files are in place and
+; the app is launched, instead of leaving a setup.tmp process waiting for a
+; Finish click (multiple open wizards looked like a pile of SET*.tmp copies).
+DisableFinishedPage=yes
+SetupLogging=yes
 AllowNoIcons=yes
 
 [Languages]
@@ -65,7 +73,9 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; No postinstall: with no Finished page this runs at the end of installation,
+; launches the app without waiting, and lets the Setup process exit.
+Filename: "{app}\{#AppExe}"; Flags: nowait skipifsilent
 
 [UninstallDelete]
 ; runtime files the app creates next to itself

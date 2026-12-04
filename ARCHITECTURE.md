@@ -265,17 +265,20 @@ standard uninstaller under
 `HKCU\…\Uninstall\{B7E3B6A2-…}_is1`. `[UninstallDelete]` also removes the
 app's `gpu-observe.ini` / `gpu-observe.log`. Administrators can pick an
 all-users install in the wizard (`PrivilegesRequiredOverridesAllowed=dialog`).
-- **Portable**: download `GPU-Observe.exe` and run it. Nothing is written
-  outside the app folder except `%LOCALAPPDATA%\GPU-Observe\app.log` when the
-  folder is read-only.
+`AppMutex=Local\GPU-Observe-single-instance` lets Setup see a running window;
+`DisableFinishedPage=yes` plus a non-`postinstall` `[Run]` entry launches the
+app and exits the wizard, so no `setup.tmp` process waits on a Finish page;
+`SetupLogging=yes` writes a log to `%TEMP%`.
+- **Portable**: download `GPU-Observe-<version>.<build>.exe` and run it.
+  Nothing is written outside the app folder except
+  `%LOCALAPPDATA%\GPU-Observe\app.log` when the folder is read-only.
 - **Script**: `install\install.ps1` (PowerShell, no admin) downloads the latest
-  release if `GPU-Observe.exe` is not beside it, copies it into place, creates
+  versioned release if no portable EXE is beside it, copies it into place, creates
   shortcuts, writes `uninstall.ps1` beside the app and registers it under
   `HKCU\…\Uninstall\GPU-Observe`.
 
 No path is code-signed, so SmartScreen may ask for "More info → Run anyway" on
-first launch. The Setup EXE has no icon of its own (Inno's default) because the
-project ships no `.ico`; point `[Setup] SetupIconFile` at one if you add it.
+first launch. The Setup EXE uses `assets/gpu-observe.ico` (`SetupIconFile`).
 
 ## 8. Invariants worth keeping
 

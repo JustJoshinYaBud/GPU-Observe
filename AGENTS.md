@@ -792,6 +792,11 @@ the app tick); this is a collector gap, not a UI/render bug.
   `assets/gpu-observe.ico`. `AppId` is a fixed GUID
   `{B7E3B6A2-…}` so upgrades replace instead of stacking. Verified silent
   install → uninstall (files, shortcuts, HKCU key) on this machine.
+  `AppMutex=Local\GPU-Observe-single-instance` lets Setup see a running window
+  even when Restart Manager cannot; `DisableFinishedPage=yes` plus a
+  non-`postinstall` `[Run]` entry launches the app and exits the wizard, so no
+  `setup.tmp` process is left waiting for a Finish click; `SetupLogging=yes`
+  writes a log to `%TEMP%` for diagnosis.
   **Gotcha:** from Git Bash, prefix `/VERYSILENT`-style args with
   `MSYS_NO_PATHCONV=1` or they get rewritten as Windows paths and the wizard
   opens interactively.

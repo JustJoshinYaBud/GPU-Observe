@@ -7,9 +7,10 @@ for people using the app, not how it is built.
 
 ## [1.1] - 2026-12-01
 
-> **Hotfix 1.1.30.** The update window now shows real progress, and the VRAM
+> **Hotfix 1.1.30.** The update window now shows real progress, the VRAM
 > warnings use the driver's measured Shared GPU memory instead of a theoretical
-> KV overflow.
+> KV overflow, and the installer exits cleanly instead of leaving `setup.tmp`
+> copies behind.
 >
 > **Updating from 1.1.28 or older?** The bug is in the updater those builds
 > carry, so the first update to a fixed build may still show "Failed to load
@@ -81,6 +82,11 @@ for people using the app, not how it is built.
   unticking it skips the desktop icon.
 
 ### Fixed
+- **The installer no longer leaves temporary Setup copies behind.** The wizard
+  now closes as soon as the files are in place and the app is launched, instead
+  of keeping a `setup.tmp` / `SET*.tmp` process alive on a Finished page. It
+  also detects a running GPU Observe through its single-instance mutex and
+  writes a Setup log for diagnosis.
 - **Warnings follow the measured map.** The LLM tab no longer warns that a KV
   pool is "backed by system memory" from the theoretical overflow when the
   driver reports only a small shared block, and the model details no longer
