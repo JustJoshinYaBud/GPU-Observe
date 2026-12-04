@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The setup wizard offers the Desktop icon by default.** The Start Menu
+  shortcut was always created, but the "Create a desktop icon" task started
+  unticked, so a normal install quietly skipped it. The task is now checked, so
+  the app lands in the Start Menu *and* on the Desktop, and the box in the
+  wizard is the opt-out. The script installer already defaulted to both
+  (`-NoDesktopShortcut` skips the Desktop one).
+- **The VRAM Insights map is per process.** With no model loaded the row was
+  one blue "VRAM used" block plus an anonymous grey remainder, which read as a
+  half-explained bar. `owner_map_tiles()` now names every process holding at
+  least 1 GB (`PROCESS_SLICE_FLOOR`) in its own coloured slice and lumps the
+  long tail into one labelled "Other apps" block; the largest holder is always
+  named, so an idle desktop still reads `dwm.exe` instead of dissolving into
+  "Other apps". The legend names every hue, and adjacent same-colour slices keep
+  a 1 px seam so a split bar cannot read as one block.
+- **Video memory backed by system RAM is called by its Windows name.** The
+  generic map's SYSTEM RAM slice read `shared in system RAM`, which describes
+  where the memory is rather than what it is; it now reads **Shared GPU memory**
+  (the WDDM shared counter, summed across the card's processes). The model map's
+  KV-cache slice keeps its `KV cache` label.
 - **The Temperatures chart carries the heat in its colours.** Hot Spot is bright
   red (`#ef4444`, the app's red), the core is orange (`#fb923c`) and the memory
   junction stays yellow (`#facc15`) - the order that matters, since the hot spot
@@ -39,8 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filename can no longer crowd the legend out of the panel.
 - **The memory-map palette is spread out and follows the entity.** The model
   stays blue, Vision green and the KV cache red on both rows; the generic
-  "shared" block is red and the Model-details CPU/CPU-KV segments keep their
-  warning colours. The previous blue / teal / violet run read as one cool
+  Shared GPU memory block is amber (host-visible memory, not the cache) and the
+  Model-details CPU/CPU-KV segments keep their warning colours. The previous blue / teal / violet run read as one cool
   smear on the dark panel, especially with a small `mmproj` slice between the
   text and KV blocks.
 - **The map names slices by what they are.** The model slice is labelled with

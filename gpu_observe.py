@@ -356,6 +356,12 @@ KIB = float(1 << 10)
 # not pressure, so it is not worth an alarm.
 SPILL_WARNING = 1024 * MIB
 
+# A process needs a gigabyte of VRAM before it earns its own slice in the
+# whole-card memory map; everything below that shares one grey "Other apps"
+# block. Naming every 30-40 MB helper made the bar unreadable, and leaving the
+# remainder anonymous made a half-used card look like a half-explained bar.
+PROCESS_SLICE_FLOOR = 1024 * MIB
+
 # Per-process VRAM is the driver's account of one process; the adapter counters
 # are the card's. A healthy driver keeps the two within a few percent, so rows
 # that add up to far more than the card reports are not a measurement - they are
@@ -530,7 +536,9 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
             "draft_label": draft_label,
             "draft_legend": draft_legend or draft_label,
             "vision_legend": vision_legend or "Vision engine",
-            "spill_legend": spill_legend or f"{spill_label} in system RAM",
+            "spill_legend": spill_legend or (
+                "Shared GPU memory" if spill_label == "shared"
+                else f"{spill_label} in system RAM"),
             "kv_vram": kv_vram,
             "kv_host": kv_host,
             "weights_cpu": weights_cpu,
@@ -633,6 +641,7 @@ def kind_color(kind: str) -> QColor:
 # near-white runtime. The old blue-teal-violet run read as one cool smear on the
 # #131418 panels, and teal in particular disappeared between blue and violet.
 SEG_WEIGHTS = "#4aa3ff"
+# Green: the multimodal projector / vision tower, a separate mmproj GGUF.
 SEG_VISION = "#4ade80"
 SEG_KV = "#ef4444"
 SEG_ACTIVATION = "#e2e8f0"
@@ -648,11 +657,11 @@ SEG_KV_HOST = SEG_KV
 # model larger than VRAM, or MoE experts kept on the CPU. The LLM map keeps the
 # model blue on both rows; this orange is for the Model-details segments.
 SEG_CPU = "#f59e0b"
-# The multimodal projector / vision tower. It lives in a separate mmproj GGUF
-# in llama.cpp (or in vision tensors inside the model), so it is measured
-# separately from the text weights. Green is far from the blue text block and
-# the magenta KV block, so the three never blur together.
-SEG_VISION = "#4ade80"
+# One hue per process on the whole-card map, so the legend can name every
+# block. The first is the model blue; the rest stay clear of each other (and of
+# the KV cache's red and the Shared GPU memory amber, which only appear when a
+# model is in the picture).
+OWNER_COLORS = ("#60a5fa", "#a78bfa", "#2dd4bf", "#f472b6", "#4ade80", "#facc15")
 
 # Series name for system-backed GPU memory on the Info tab's VRAM chart: the
 # part of the GPU's working set that lives in system RAM. It is *not* system-RAM
@@ -1452,7 +1461,9 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             "draft_label": draft_label,
             "draft_legend": draft_legend or draft_label,
             "vision_legend": vision_legend or "Vision engine",
-            "spill_legend": spill_legend or f"{spill_label} in system RAM",
+            "spill_legend": spill_legend or (
+                "Shared GPU memory" if spill_label == "shared"
+                else f"{spill_label} in system RAM"),
             "kv_vram": kv_vram,
             "kv_host": kv_remaining,
             "weights_cpu": weights_cpu,
@@ -1472,6 +1483,71 @@ def memory_map_tiles(*, weights_total=0.0, weights_cpu=0.0, vision_total=0.0,
             "ram_free": ram_free,
             "ram_used": used,
             "ram_total": total}
+
+
+def owner_map_tiles(rows, *, vram_total=None, vram_used=None,
+                    ram_used=0.0, ram_total=None,
+                    floor=PROCESS_SLICE_FLOOR) -> dict:
+    """The whole card, broken up by the process that holds each byte.
+
+    Returns the same tile dictionary as `memory_map_tiles`, plus a
+    ``vram_slices`` list that the memory map draws instead of its model-specific
+    segments. Every process holding at least ``floor`` (a gigabyte) is named in
+    its own slice; the rest share one grey "Other apps" block, so the bar never
+    ends in an unexplained remainder. The largest holder is always named, which
+    keeps an idle desktop reading ``dwm.exe`` instead of dissolving into
+    "Other apps".
+
+    The RAM row carries the measured **Shared GPU memory** - the part of the
+    same working set the driver backs with system RAM - scaled to the machine's
+    total RAM, exactly like the LLM map's row.
+    """
+    rows = list(rows or ())
+    used = max(0.0, float(vram_used or 0))
+    procs = []
+    for row in rows:
+        resident = max(0.0, float(row.get("vram_bytes") or 0))
+        if resident <= 0:
+            continue
+        procs.append((row.get("name") or f"pid {row.get('pid')}", resident))
+    procs.sort(key=lambda item: item[1], reverse=True)
+    if not used:
+        used = sum(size for _, size in procs)
+    if used <= 0 or not procs:
+        return {}
+
+    # The card is the ceiling: the driver cannot keep more than it holds. Name
+    # owners in order until the measured usage runs out, so a row that
+    # over-reports cannot draw past the end of the bar.
+    named = []
+    budget = used
+    for name, size in procs:
+        if named and size < floor:
+            continue
+        take = min(size, budget)
+        if take <= 0:
+            break
+        named.append((name, take))
+        budget -= take
+    named_total = sum(size for _, size in named)
+    shared_total = sum(max(0.0, float(row.get("shared_bytes") or 0))
+                       for row in rows)
+    # the card's own usage is authoritative even if a stale total disagrees;
+    # the Info tab's MEMORY card widens its denominator the same way
+    total = float(vram_total) if vram_total else None
+    if total is not None and used > total:
+        total = used
+
+    tiles = memory_map_tiles(
+        weights_total=named_total, vram_total=total, vram_used=used,
+        kv_host=shared_total, ram_used=ram_used, ram_total=ram_total,
+        main_label="VRAM used", main_legend="VRAM used",
+        spill_label="shared", spill_legend="Shared GPU memory")
+    tiles["vram_slices"] = [
+        {"name": name, "label": f"{name} {gb(size)}", "bytes": size,
+         "colour": OWNER_COLORS[index % len(OWNER_COLORS)]}
+        for index, (name, size) in enumerate(named)]
+    return tiles
 
 
 def llm_segments(llm: dict, vram_bytes, shared_bytes=0, *,
@@ -3991,6 +4067,11 @@ class MemoryMap(QWidget):
     the entity across both rows; the row, not the colour, says it spilled. Each
     row is scaled to its own total, so the gutter carries the capacity and the
     fill percentage.
+
+    A tiles dict may instead carry ``vram_slices`` (see `owner_map_tiles`): the
+    whole card broken up by owning process, which is what the VRAM tab draws
+    when no model is loaded. Those slices name themselves in the bar and in the
+    legend.
     """
 
     OTHER = "#59637a"
@@ -4029,13 +4110,20 @@ class MemoryMap(QWidget):
         if total > 0:
             scale = rect.width() / total
             x = rect.left()
+            previous = None
             for width, colour, text, dark_text in segments:
                 if width <= 0:
                     continue
                 # A tiny but real spill must not vanish into the border.
                 w = max(width * scale, 2.0)
+                if previous == colour and x > rect.left():
+                    # two adjacent slices of one hue (the per-process palette
+                    # wraps past six owners) need a seam, or they read as one
+                    p.setBrush(QColor("#22252c"))
+                    p.drawRect(QRectF(x, rect.top(), 1.0, rect.height()))
                 p.setBrush(QColor(colour))
                 p.drawRect(QRectF(x, rect.top(), w, rect.height()))
+                previous = colour
                 if text:
                     p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
                     if w >= p.fontMetrics().horizontalAdvance(text) + 10:
@@ -4084,7 +4172,14 @@ class MemoryMap(QWidget):
         runtime_other = tiles.get("other_kind") == "runtime"
         other_text = "Runtime buffer" if runtime_other else "Other apps"
         other_colour = SEG_ACTIVATION if runtime_other else self.OTHER
-        entries = [(tiles.get("main_legend", "Model"), SEG_WEIGHTS)]
+        vram_slices = tiles.get("vram_slices") or []
+        if vram_slices:
+            # one entry per owner, so every hue in the bar is named even when
+            # its in-bar label is too wide for the slice
+            entries = [(s.get("name") or s.get("label", "process"),
+                        s.get("colour", SEG_WEIGHTS)) for s in vram_slices]
+        else:
+            entries = [(tiles.get("main_legend", "Model"), SEG_WEIGHTS)]
         if tiles.get("vision_vram", 0) > 0 or tiles.get("ram_vision", 0) > 0:
             entries.append((tiles.get("vision_legend", "Vision engine"),
                             SEG_VISION))
@@ -4139,20 +4234,25 @@ class MemoryMap(QWidget):
         text_vram = tiles.get("text_vram", weights)
         vision_vram = tiles.get("vision_vram", 0.0)
         vram_segments = []
-        if text_vram > 0:
-            vram_segments.append((text_vram, SEG_WEIGHTS,
-                                  f"{main_label} {gb(text_vram)}", True))
-        if vision_vram > 0:
-            vram_segments.append((vision_vram, SEG_VISION,
-                                  f"Vision {gb(vision_vram)}", True))
-        draft_vram = tiles.get("draft_vram", 0.0)
-        if draft_vram > 0:
-            vram_segments.append((draft_vram, SEG_DRAFT,
-                                  tiles.get("draft_label", "Draft model"), True))
-        runtime_vram = tiles.get("vram_runtime", 0)
-        if runtime_vram > 0:
-            vram_segments.append((runtime_vram, SEG_ACTIVATION,
-                                  f"Runtime buffer {gb(runtime_vram)}", True))
+        if vram_slices:
+            # the whole-card map: one named block per owner, in measured order
+            vram_segments = [(s["bytes"], s["colour"], s.get("label", ""), True)
+                             for s in vram_slices]
+        else:
+            if text_vram > 0:
+                vram_segments.append((text_vram, SEG_WEIGHTS,
+                                      f"{main_label} {gb(text_vram)}", True))
+            if vision_vram > 0:
+                vram_segments.append((vision_vram, SEG_VISION,
+                                      f"Vision {gb(vision_vram)}", True))
+            draft_vram = tiles.get("draft_vram", 0.0)
+            if draft_vram > 0:
+                vram_segments.append((draft_vram, SEG_DRAFT,
+                                      tiles.get("draft_label", "Draft model"), True))
+            runtime_vram = tiles.get("vram_runtime", 0)
+            if runtime_vram > 0:
+                vram_segments.append((runtime_vram, SEG_ACTIVATION,
+                                      f"Runtime buffer {gb(runtime_vram)}", True))
         vram_segments += [
             (kv, SEG_KV, f"KV cache {gb(kv)}", True),
             (tiles.get("vram_other", 0), other_colour,
@@ -5265,7 +5365,7 @@ class MainWindow(QMainWindow):
                      for p in (snap.get("processes") or []))
         sub = f"of {gb(total)}" + (f"  ·  {share:.0f}%" if share is not None else "")
         if shared > 64 * MIB:
-            sub += f"  ·  +{gb(shared)} shared"
+            sub += f"  ·  +{gb(shared)} shared GPU memory"
         self.card_mem.set(gb(used), sub)
 
         fan = sensors.get("fan")
@@ -5636,7 +5736,7 @@ class MainWindow(QMainWindow):
                   + (p.get("shared_bytes") or 0))
         if top.get("llm"):
             return self._model_map(top, snap)
-        return self._process_map(top, snap)
+        return self._owner_map(snap)
 
     def _model_map(self, proc: dict, snap: dict) -> tuple[dict, str]:
         """The model's two bars, anchored to the card's measurements.
@@ -5696,47 +5796,44 @@ class MainWindow(QMainWindow):
             caption += "  ·  ⚠ spilling out of VRAM"
         return tiles, caption
 
-    def _process_map(self, proc: dict, snap: dict) -> tuple[dict, str]:
-        """A non-model subject: its resident block, the desktop's, and free."""
-        name = proc.get("name") or f"PID {proc.get('pid')}"
-        dedicated = float(proc.get("vram_bytes") or 0)
-        shared = float(proc.get("shared_bytes") or 0)
+    def _owner_map(self, snap: dict) -> tuple[dict | None, str]:
+        """The card broken up by owner when no model holds it.
+
+        Every process over a gigabyte is named in its own slice; the long tail
+        is one grey "Other apps" block, so the row never ends in an anonymous
+        remainder that reads as a second, unexplained category.
+        """
+        procs = [p for p in (snap.get("processes") or [])
+                 if p.get("vram_bytes") or p.get("shared_bytes")]
+        if not procs:
+            return None, ""
         total_vram = float(snap.get("vram_total") or 0)
-        # The card is the ceiling. A block longer than the card used to be
-        # "shed" into a system-RAM slice, which is how an idle AMD card came to
-        # claim 6.7 GB of host memory: its driver reports committed bytes, not
-        # residency, and said 22.7 GB for a 130 MB process on a 16 GB card.
-        shown = min(dedicated, total_vram) if total_vram else dedicated
         system = self.last_payload.get("system") or {}
-        tiles = memory_map_tiles(weights_total=shown,
-                                 vram_total=snap.get("vram_total"),
-                                 vram_used=snap.get("vram_used"),
-                                 kv_host=shared,
-                                 ram_used=system.get("ram_used") or 0,
-                                 ram_total=system.get("ram_total"),
-                                 main_label=name, spill_label="shared",
-                                 main_legend="VRAM used")
-        used_vram = float(snap.get("vram_used") or 0)
-        if proc.get("vram_unreliable"):
-            # the driver's figure for this process was thrown away, so there
-            # is no block to name - say that instead of drawing an empty row
-            caption = (f"{name}: driver reports more VRAM than the card holds"
-                       f"  ·  {gb(used_vram)} used in total")
-        else:
-            caption = f"{name}: {gb(shown)} VRAM"
-            if shared > 64 * MIB:
-                caption += f"  ·  {gb(shared)} in system RAM"
-        procs = snap.get("processes") or []
-        holders = sorted((p for p in procs if (p.get("shared_bytes") or 0) > 32 * MIB),
-                         key=lambda p: p.get("shared_bytes") or 0, reverse=True)
-        if holders:
-            named = ", ".join(
-                f"{p.get('name') or ('pid ' + str(p.get('pid')))} "
-                f"{gb(p.get('shared_bytes'))}" for p in holders[:2])
-            if len(holders) > 2:
-                named += f" +{len(holders) - 2} more"
-            caption += f"  ·  shared by {named}"
+        tiles = owner_map_tiles(
+            procs, vram_total=snap.get("vram_total"),
+            vram_used=snap.get("vram_used"),
+            ram_used=system.get("ram_used") or 0,
+            ram_total=system.get("ram_total"))
+        if not tiles:
+            return None, ""
+        used_vram = float(tiles.get("vram_used") or 0)
+        caption = (f"{snap.get('gpu') or 'This card'}: {gb(used_vram)} of "
+                   f"{gb(total_vram) if total_vram else '?'} VRAM in use")
+        owners = [(p.get("name") or f"pid {p.get('pid')}",
+                   float(p.get("vram_bytes") or 0)) for p in procs
+                  if (p.get("vram_bytes") or 0) > 0]
+        owners.sort(key=lambda item: item[1], reverse=True)
+        shown = [item for item in owners if item[1] >= PROCESS_SLICE_FLOOR]
+        if not shown and owners:
+            shown = owners[:1]
+        if shown:
+            caption += "  ·  " + ", ".join(f"{name} {gb(size)}"
+                                           for name, size in shown[:3])
+            if len(shown) > 3:
+                caption += f" +{len(shown) - 3} more"
         shared_total = sum(float(p.get("shared_bytes") or 0) for p in procs)
+        if shared_total > 64 * MIB:
+            caption += f"  ·  {gb(shared_total)} shared GPU memory"
         free = (total_vram - used_vram) if total_vram and used_vram else None
         if spill_state(shared_total, free, total_vram or None):
             caption += "  ·  ⚠ spilling out of VRAM"
@@ -5873,7 +5970,7 @@ class MainWindow(QMainWindow):
             bits.append("dedicated unknown (the driver reports more than the card holds)")
         else:
             bits.append(f"dedicated {human_mem(proc.get('vram_bytes'))}")
-        bits.append(f"shared {human_mem(proc.get('shared_bytes'))}")
+        bits.append(f"shared GPU memory {human_mem(proc.get('shared_bytes'))}")
         if proc.get("committed_bytes"):
             bits.append(f"committed {human_mem(proc['committed_bytes'])}")
         if proc.get("paged_out_bytes"):
@@ -5971,7 +6068,7 @@ class MainWindow(QMainWindow):
         if proc.get("vram_bytes"):
             sub_bits.append(f"{gb(proc['vram_bytes'])} VRAM")
         if proc.get("shared_bytes"):
-            sub_bits.append(f"{gb(proc['shared_bytes'])} in system RAM")
+            sub_bits.append(f"{gb(proc['shared_bytes'])} shared GPU memory")
         set_label_text(self.model_sub, "   ·   ".join(sub_bits))
 
         # Placement needs the live occupancy, which the worker payload does not

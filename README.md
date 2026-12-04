@@ -68,9 +68,10 @@ server, the model's memory map, and its GGUF details.
 **Setup EXE (recommended).** Grab `GPU-Observe-<version>.<build>-Setup.exe` from the
 [latest release](https://github.com/JustJoshinYaBud/GPU-Observe/releases/latest)
 and run it. Per-user by default (no admin) into
-`%LOCALAPPDATA%\Programs\GPU-Observe`, with a Start Menu shortcut, optional
-Desktop shortcut, and a normal uninstaller in *Apps & features*. Administrators
-can choose an all-users install in the wizard.
+`%LOCALAPPDATA%\Programs\GPU-Observe`, with a Start Menu shortcut, a Desktop
+shortcut (checked by default - untick it in the wizard to skip it), and a
+normal uninstaller in *Apps & features*. Administrators can choose an all-users
+install in the wizard.
 
 **Portable.** Download `GPU-Observe.exe` from the
 [releases page](https://github.com/JustJoshinYaBud/GPU-Observe/releases) and run

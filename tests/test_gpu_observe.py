@@ -587,7 +587,7 @@ def test_shared_memory_never_wears_the_kv_cache_colour():
                                      vram_used=7.5, kv_host=0.5,
                                      spill_label="shared")
     assert t["spill_label"] == "shared"          # widget paints it SEG_CPU
-    assert t["spill_legend"] == "shared in system RAM"
+    assert t["spill_legend"] == "Shared GPU memory"
 
 
 def test_spill_warning_starts_at_a_gigabyte():
@@ -803,7 +803,7 @@ def test_memory_map_tiles_carry_labels_for_the_generic_map():
                                      spill_label="shared", main_legend="VRAM used")
     assert t["main_label"] == "game.exe"
     assert t["main_legend"] == "VRAM used"
-    assert t["spill_legend"] == "shared in system RAM"
+    assert t["spill_legend"] == "Shared GPU memory"
 
 
 def test_memory_map_legend_is_a_descriptor_not_the_model_name():
@@ -1366,6 +1366,64 @@ def test_pending_tiles_show_the_card_while_counters_warm_up():
 def test_pending_tiles_with_nothing_to_show():
     assert gpu_observe.pending_tiles(0.0, 16.0) == {}
     assert gpu_observe.pending_tiles(5.6, None) == {}
+
+
+def test_owner_map_names_every_process_over_a_gigabyte():
+    """The whole-card map is per process, with a 1 GB floor for the long tail.
+
+    The row used to be one blue "VRAM used" block plus an anonymous grey
+    remainder, which read as a half-explained bar. Now every owner over a
+    gigabyte is named and the remainder says what it is.
+    """
+    G = gpu_observe.GIB
+    rows = [{"name": "chrome.exe", "vram_bytes": int(3.0 * G),
+             "shared_bytes": int(0.2 * G)},
+            {"name": "game.exe", "vram_bytes": int(2.4 * G), "shared_bytes": 0},
+            {"name": "helper.exe", "vram_bytes": int(0.4 * G),
+             "shared_bytes": int(0.1 * G)}]
+    t = gpu_observe.owner_map_tiles(rows, vram_total=16 * G,
+                                    vram_used=int(6.0 * G),
+                                    ram_used=int(12 * G), ram_total=32 * G)
+    assert [s["label"] for s in t["vram_slices"]] == ["chrome.exe 3.00 GB",
+                                                       "game.exe 2.40 GB"]
+    assert len({s["colour"] for s in t["vram_slices"]}) == 2   # distinct hues
+    assert abs(t["vram_other"] - 0.6 * G) < 1                 # the long tail
+    assert abs(t["free_vram"] - 10.0 * G) < 1
+    assert abs(t["ram_kv"] - 0.3 * G) < 4                     # Shared GPU memory
+    assert t["spill_label"] == "shared"
+    assert t["spill_legend"] == "Shared GPU memory"
+    assert t["main_legend"] == "VRAM used"
+    assert t["content"] > 0
+
+
+def test_owner_map_keeps_the_top_holder_below_the_floor():
+    """An idle desktop still names dwm.exe instead of "Other apps" only."""
+    G = gpu_observe.GIB
+    rows = [{"name": "dwm.exe", "vram_bytes": int(0.94 * G),
+             "shared_bytes": int(0.3 * G)},
+            {"name": "explorer.exe", "vram_bytes": int(0.1 * G)}]
+    t = gpu_observe.owner_map_tiles(rows, vram_total=16 * G,
+                                    vram_used=int(1.2 * G),
+                                    ram_used=int(10 * G), ram_total=32 * G)
+    assert [s["name"] for s in t["vram_slices"]] == ["dwm.exe"]
+    assert abs(t["vram_other"] - 0.26 * G) < 1
+
+
+def test_owner_map_cannot_paint_past_the_card():
+    """A driver that over-reports is cut at the measured card usage."""
+    G = gpu_observe.GIB
+    rows = [{"name": "a.exe", "vram_bytes": int(10 * G)},
+            {"name": "b.exe", "vram_bytes": int(10 * G)}]
+    t = gpu_observe.owner_map_tiles(rows, vram_total=16 * G,
+                                    vram_used=int(8 * G))
+    assert sum(s["bytes"] for s in t["vram_slices"]) <= 8 * G
+
+
+def test_owner_map_with_no_processes_is_empty():
+    assert gpu_observe.owner_map_tiles([], vram_total=16 * 2**30, vram_used=0) == {}
+    zero = [{"name": "idle.exe", "vram_bytes": 0, "shared_bytes": 0}]
+    assert gpu_observe.owner_map_tiles(zero, vram_total=16 * 2**30,
+                                       vram_used=0) == {}
 
 
 def test_window_size_scales_with_the_screen_and_is_capped():

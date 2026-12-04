@@ -30,7 +30,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 166, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 174, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -57,7 +57,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   166 tests. Green, or stop and read the named files.
+   174 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -313,21 +313,27 @@ DATA {"time":ms,
   only be pulled back into VRAM when the card had room left, so on a full card
   the map showed gigabytes of phantom spill while the Info tab's `+X shared`,
   Task Manager and the driver all said ~0.3 GB.
-* **VRAM Insights = memory map + processes.** `self.vram_map` is fed from every
-  payload by `_update_vram_map()`: it takes the process with the most
-  dedicated+shared bytes, so a game reads like an LLM (main slice blue, its
-  host-visible shared memory on the SYSTEM RAM row, every other app's VRAM
-  grey, other apps' RAM grey). That shared block is **amber** (`SEG_CPU`),
-  never red: red is the KV cache's colour everywhere, and a whole-adapter
-  map's shared slice is host-visible memory (D3D staging/upload heaps), not
-  the cache. Whether it is a *spill* is a separate question, answered by
-  `spill_state()`: over `SPILL_WARNING` (1 GiB) **and** the card out of room
-  (under 5% free, floored at 256 MiB), summed across the card's processes.
-  WDDM hands out system-backed memory on request and keeps ~0.6 GB of it mapped
-  on an idle desktop, so size alone proves nothing. The alarm lives in the
-  MEMORY card, the chart chip and the caption - not in the slice's hue. The
-  caption names the holders (`shared by cod.exe 0.48 GB`, `+N more` when
-  several processes contribute).
+* **VRAM Insights = memory map + processes.** With a model loaded
+  `self.vram_map` is fed the model's own map (below), so both tabs draw the
+  same picture. With no model it is fed `owner_map_tiles()`: the card broken
+  up **by owner**, where every process holding at least `PROCESS_SLICE_FLOOR`
+  (1 GiB) gets its own slice from `OWNER_COLORS` and the long tail is one grey
+  "Other apps" block. The largest holder is always named, so an idle desktop
+  still reads `dwm.exe` rather than dissolving into "Other apps"; the legend
+  names every hue and adjacent same-colour slices keep a 1 px seam. The SYSTEM
+  RAM row carries the **Shared GPU memory** slice - the WDDM shared counter
+  summed across the card's processes, Windows' own name for video memory that
+  lives in system RAM - in **amber** (`SEG_CPU`), never red: red is the KV
+  cache's colour everywhere, and a whole-adapter map's shared slice is
+  host-visible memory (D3D staging/upload heaps), not the cache. Whether it is
+  a *spill* is a separate question, answered by `spill_state()`: over
+  `SPILL_WARNING` (1 GiB) **and** the card out of room (under 5% free, floored
+  at 256 MiB), summed across the card's processes. WDDM hands out system-backed
+  memory on request and keeps ~0.6 GB of it mapped on an idle desktop, so size
+  alone proves nothing. The alarm lives in the MEMORY card, the chart chip and
+  the caption - not in the slice's hue. The caption names the owners and the
+  shared total (`chrome.exe 3.60 GB, game.exe 2.40 GB  ·  0.80 GB shared GPU
+  memory`).
   **One map, two projections.** `_compute_memory_map()` builds the tiles once
   per payload (`_top_holder_map` for the frame the VRAM tab describes, the
   model's own process for LLM Insights) and both tabs draw them unchanged -
@@ -731,8 +737,9 @@ the app tick); this is a collector gap, not a UI/render bug.
 * **Installer (EXE, Inno Setup)** `install/gpu-observe.iss`, built by
   `tools\build-installer.bat` → `dist\GPU-Observe-<version>.<build>-Setup.exe`.
   Per-user by default (`PrivilegesRequired=lowest`,
-  `{localappdata}\Programs\GPU-Observe`), Start Menu + optional Desktop icon,
-  `[UninstallDelete]` removes
+  `{localappdata}\Programs\GPU-Observe`), a Start Menu shortcut plus a Desktop
+  icon (checked by default in the wizard - untick it to skip), `[UninstallDelete]`
+  removes
   `gpu-observe.ini` / `gpu-observe.log`; `SetupIconFile` reuses
   `assets/gpu-observe.ico`. `AppId` is a fixed GUID
   `{B7E3B6A2-…}` so upgrades replace instead of stacking. Verified silent
@@ -804,7 +811,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 166 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 174 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -824,7 +831,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 166 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 174 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

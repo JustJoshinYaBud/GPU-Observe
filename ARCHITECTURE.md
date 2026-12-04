@@ -89,7 +89,7 @@ Three tabs, all driven by the same payload:
 | Tab | What it answers |
 |---|---|
 | **Info** | "What is this card doing?" One chart per value the card broadcasts, in an adaptive grid that re-flows instead of scrolling. The VRAM chart is also the spill alarm: a solid "⚠ Warning: VRAM capacity exceeded" chip (the line itself stays blue) on a real spill - over 1 GiB of system-backed memory (`SPILL_WARNING`) **and** under 5% free, see `spill_state()`. |
-| **VRAM Insights** | "Where did the VRAM go?" A live memory map (biggest GPU process vs everything else; a VRAM bar above a system-RAM bar, with the model name, Vision and KV cache called out; a process's shared memory is amber and the caption names who holds it) and the process table. Needs no model, so it is never blank. |
+| **VRAM Insights** | "Where did the VRAM go?" A live memory map broken up **per process** when no model is loaded: every owner over 1 GiB gets its own labelled slice, the rest is one grey "Other apps" block, and the system-RAM bar carries the measured **Shared GPU memory**. With a model loaded the same bar shows the model name, Vision, Draft model and KV cache instead. Either way the caption names the holders, and the tab needs no model, so it is never blank. |
 | **LLM Insights** | "What is the model doing?" KV occupancy, throughput, the model's memory map (the model name / Vision / Draft model / KV cache, with the same colours on the VRAM and SYSTEM RAM rows), and the GGUF details panel at the bottom with its text-weight, vision and draft sizes. |
 
 ### Memory map maths
@@ -108,6 +108,14 @@ capacities:
   rows (model blue, Vision green, draft magenta, KV cache red); the row and the ⚠ warning
   mark the spill. `--no-kv-offload` passes `kv_in_vram=False`, so the used KV
   stays on this row even when the card has room.
+
+With no model loaded, `owner_map_tiles()` (pure, unit-tested) builds the same
+two bars by **owner**: each process holding at least `PROCESS_SLICE_FLOOR`
+(1 GiB) becomes a named slice, the long tail is one grey "Other apps" block,
+and the largest holder is always named so an idle desktop does not dissolve
+into "Other apps". Its SYSTEM RAM row's GPU-sourced slice is the measured
+**Shared GPU memory** - the WDDM shared counter summed across the card's
+processes.
 
 The card's capacity is the one exact number, so it is authoritative; the caption
 always quotes the *measured* numbers (the driver pages some memory without
@@ -244,7 +252,8 @@ End users have three options:
 
 - **Setup EXE**: `GPU-Observe-<version>.<build>-Setup.exe` (Inno Setup). Per-user by
 default (no admin) into `%LOCALAPPDATA%\Programs\GPU-Observe`, Start Menu icon,
-optional Desktop icon, and a standard uninstaller under
+Desktop icon (checked by default in the wizard; untick it to skip), and a
+standard uninstaller under
 `HKCU\…\Uninstall\{B7E3B6A2-…}_is1`. `[UninstallDelete]` also removes the
 app's `gpu-observe.ini` / `gpu-observe.log`. Administrators can pick an
 all-users install in the wizard (`PrivilegesRequiredOverridesAllowed=dialog`).
