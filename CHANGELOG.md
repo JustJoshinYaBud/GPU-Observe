@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **Coincident chart series are drawn side by side.** The GPU and memory
+  temperatures are routinely identical, and the later series painted straight
+  over the earlier one - the red GPU line simply was not there, just the yellow
+  line and the legend. `HistoryChart._separate` nudges each later series down
+  2 px where it lands on a line already drawn, so both edges stay visible; the
+  values are untouched and the header still shows them exactly. This is the
+  Info tab's Temperatures chart, and every other multi-series chart with it.
 - **One memory map, projected onto both tabs.** VRAM Insights and LLM Insights
   each built their own two bars from different numbers - the LLM tab from the
   loader's plan (model file, `-ngl`, KV pool), the VRAM tab from measurements -

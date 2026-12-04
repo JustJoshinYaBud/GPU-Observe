@@ -1354,6 +1354,32 @@ def test_the_map_never_sheds_a_block_past_the_card():
     assert abs(t["free_vram"]) < 1e-9
 
 
+def test_coincident_series_are_drawn_side_by_side():
+    """GPU and memory temperatures are routinely identical.
+
+    The later series used to paint straight over the earlier one, so the red GPU
+    line simply was not there - the eye saw only the yellow line and the legend.
+    """
+    chart = gpu_observe.HistoryChart
+    drawn = []
+    gpu = chart._separate([100.0, 120.0], drawn)
+    drawn.append(gpu)
+    memory = chart._separate([100.0, 120.0], drawn)
+    assert gpu == [100.0, 120.0]                   # the first series never moves
+    assert all(m > g for m, g in zip(memory, gpu))  # the second one clears it
+
+
+def test_distinct_series_never_move():
+    chart = gpu_observe.HistoryChart
+    assert chart._separate([160.0, 10.0], [[100.0, 140.0]]) == [160.0, 10.0]
+
+
+def test_missing_samples_survive_the_nudge():
+    chart = gpu_observe.HistoryChart
+    assert chart._separate([100.0, None, 140.0], [[100.0, None, 140.0]]) == \
+        [102.0, None, 142.0]
+
+
 def test_measured_model_tiles_follow_the_card_not_the_file():
     """Replay of a 19.71 GB model on a 16 GB card, loaded and idle.
 

@@ -3682,6 +3682,7 @@ class HistoryChart(QWidget):
 
         step = plot.width() / max(1, count - 1)
         plotted = {}
+        drawn: list[list] = []
         for name in live:
             points = []
             for index, value in enumerate(self.series[name]):
@@ -3690,6 +3691,15 @@ class HistoryChart(QWidget):
                 else:
                     points.append((plot.left() + index * step,
                                    plot.bottom() - min(1.0, value / top) * plot.height()))
+            ys = [None if point is None else point[1] for point in points]
+            # Two series at the same value drew one exactly on top of the other,
+            # and the later one won - a GPU temperature equal to the memory
+            # temperature vanished under it. Nudge each later series down where
+            # it lands on a line already drawn; the header keeps the real figure.
+            ys = self._separate(ys, drawn)
+            drawn.append(ys)
+            points = [None if y is None else (point[0], y)
+                      for point, y in zip(points, ys)]
             plotted[name] = (points, self._runs(points))
 
         # Every chart is filled, not only the single-line ones. With several
@@ -3721,6 +3731,30 @@ class HistoryChart(QWidget):
                 p.drawEllipse(QRectF(newest[0] - 2.6, newest[1] - 2.6, 5.2, 5.2))
 
         self._paint_hover(p, plot, live, count, step, top)
+
+    @staticmethod
+    def _separate(ys, drawn, gap: float = 2.2, shift: float = 2.0):
+        """Move a series down where it would land on one already drawn.
+
+        Only the drawn y moves, by a pixel or two, and only where the lines
+        collide - the values are untouched and the header legend shows them
+        exactly. Without it, coincident series (GPU and Memory temperatures are
+        routinely identical) painted straight over each other and the earlier
+        line disappeared.
+        """
+        if not drawn or not ys:
+            return list(ys)
+        out = []
+        for index, y in enumerate(ys):
+            if y is not None:
+                offset = 0.0
+                for series in drawn:
+                    prev = series[index] if index < len(series) else None
+                    if prev is not None and abs(y - prev) < gap:
+                        offset += shift
+                y += offset
+            out.append(y)
+        return out
 
     @staticmethod
     def _runs(points):

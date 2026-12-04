@@ -356,7 +356,11 @@ DATA {"time":ms,
 * **Every chart is filled**, not only the single-line ones. Multi-series charts
   (temperatures, engine loads, compute, PCIe RX/TX) get a lighter gradient
   (alpha 34 vs 70), and all the fills are painted before any line so one
-  series' area cannot hide another series' line.
+  series' area cannot hide another series' line. Series that land on the same
+  row are then nudged apart by `HistoryChart._separate` (2 px per collision,
+  drawn only - the values stay exact and the header legend shows them), because
+  GPU and memory temperatures are routinely identical and the later line used
+  to paint the earlier one out entirely.
 * The card strip is hidden on the Info tab (it would duplicate the charts).
 * LLM Insights and the VRAM-Insights model section are **server-wide** (merged
   across adapters) and **vendor-neutral**: they come from the server's command line (psutil), the GGUF
