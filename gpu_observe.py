@@ -205,6 +205,23 @@ WINDOW_CAP = (1500, 980)        # above this a monitor app is just a wall of pan
 WINDOW_FLOOR = (980, 640)       # below this the adaptive grid has no room
 
 
+def pending_tiles(used, total, ram_used=0.0, ram_total=None) -> dict:
+    """Tiles for a card whose per-process counters have not arrived yet.
+
+    A cold PDH session takes tens of seconds to enumerate a game's per-process
+    instances, and the map is driven by them - but the card's own usage is
+    known immediately, so show it unattributed instead of a blank panel. The
+    caption says what is still collecting.
+    """
+    used = max(0.0, float(used or 0))
+    if used <= 0 or not total:
+        return {}
+    return memory_map_tiles(weights_total=used, vram_used=used, vram_total=total,
+                            kv_host=0, ram_used=ram_used, ram_total=ram_total,
+                            main_label="in use", main_legend="VRAM used",
+                            spill_label="shared", other_kind="apps")
+
+
 def window_size(avail_w: int, avail_h: int) -> tuple[int, int]:
     """Default window size for a screen: a fraction of the desktop, capped.
 
@@ -4463,6 +4480,7 @@ class MainWindow(QMainWindow):
         # one map computation per payload, projected onto both tabs
         self._vram_map_tiles: dict | None = None
         self._vram_map_caption = ""
+        self._ever_processes = False
         self._llm_map_tiles: dict | None = None
         self._llm_map_caption = ""
 
@@ -5567,7 +5585,16 @@ class MainWindow(QMainWindow):
         is the frame it describes (the selected card); the LLM tab's is the
         model, which is server-wide, so with one card the two are the same map.
         """
+        if snap.get("processes"):
+            self._ever_processes = True
         self._vram_map_tiles, self._vram_map_caption = self._top_holder_map(snap)
+        if self._vram_map_tiles is None:
+            # no per-process rows yet (or nothing holds VRAM): the card's own
+            # usage is measured and on screen within ~2 s, so show it instead of
+            # a blank panel while the counters warm up
+            sensors = self._view_sensors or {}
+            self._vram_map_tiles, self._vram_map_caption = self._pending_map(
+                sensors.get("mem_used"), sensors.get("mem_total"), snap.get("gpu"))
         llm_procs = [p for p in (everywhere.get("processes") or []) if p.get("llm")]
         if llm_procs:
             proc = max(llm_procs, key=lambda p: (p.get("vram_bytes") or 0)
@@ -5578,12 +5605,33 @@ class MainWindow(QMainWindow):
                 return
         self._llm_map_tiles, self._llm_map_caption = None, ""
 
+    def _pending_map(self, used, total, name: str) -> tuple[dict | None, str]:
+        """The card's own usage while per-process counters are still collecting.
+
+        A cold PDH session needs tens of seconds to enumerate a game's
+        per-process instances, and the map is driven by them - but the card's
+        own usage is measured and on screen in ~2 s, so show it unattributed and
+        say what is missing instead of sitting on the "waiting" panel.
+        """
+        system = self.last_payload.get("system") or {}
+        tiles = pending_tiles(used, total, system.get("ram_used") or 0,
+                              system.get("ram_total"))
+        if not tiles:
+            return None, ""
+        pending = not getattr(self, "_ever_processes", False)
+        caption = (f"{name or 'This card'}: {gb(used)} of {gb(total) if total else '?'}"
+                   " VRAM in use"
+                   + ("  ·  per-process counters still collecting…" if pending
+                      else "  ·  no process holds VRAM right now"))
+        return tiles, caption
+
     def _top_holder_map(self, snap: dict) -> tuple[dict | None, str]:
         """Tiles for whatever holds the most GPU memory in this frame."""
         procs = [p for p in (snap.get("processes") or [])
                  if p.get("vram_bytes") or p.get("shared_bytes")]
         if not procs:
             return None, ""
+        self._ever_processes = True
         top = max(procs, key=lambda p: (p.get("vram_bytes") or 0)
                   + (p.get("shared_bytes") or 0))
         if top.get("llm"):
@@ -5723,6 +5771,8 @@ class MainWindow(QMainWindow):
         if rejected:
             note += (f"   ·   {rejected} row{'s' if rejected != 1 else ''} rejected:"
                      " the driver reported more than the card holds")
+        if not procs and used:
+            note += "   ·   collecting per-process counters…"
         set_label_text(
             self.proc_caption,
             f"{len(procs)} process{'es' if len(procs) != 1 else ''} on this GPU   ·   "

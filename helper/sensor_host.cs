@@ -512,19 +512,34 @@ public static class GpuWatcher
         long adapterStamp = 0;
         while (true)
         {
+            // Adapter-level counters are cheap (a handful of instances) and the
+            // per-process enumeration is not (hundreds on a cold session, tens
+            // of seconds the first time). Publish the card totals on their own
+            // pass so the UI can show the card's usage while the per-process
+            // attribution is still being collected - an all-or-nothing snapshot
+            // left the map blank for that whole warm-up.
             try
             {
-                Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>> processes =
-                    GpuCounterSource.Snapshot();
                 Dictionary<string, long> memory = GpuCounterSource.AdapterMemory();
                 Dictionary<string, long> shared = GpuCounterSource.AdapterSharedMemory();
                 lock (Gate)
                 {
-                    _processes = processes;
                     _adapterMemory = memory;
                     _adapterShared = shared;
                 }
+            }
+            catch (Exception) { }
 
+            try
+            {
+                Dictionary<string, Dictionary<int, GpuCounterSource.ProcRow>> processes =
+                    GpuCounterSource.Snapshot();
+                lock (Gate) { _processes = processes; }
+            }
+            catch (Exception) { }
+
+            try
+            {
                 long now = Environment.TickCount;
                 if (adapterStamp == 0 || now - adapterStamp > 10000)
                 {

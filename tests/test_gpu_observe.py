@@ -1354,6 +1354,20 @@ def test_the_map_never_sheds_a_block_past_the_card():
     assert abs(t["free_vram"]) < 1e-9
 
 
+def test_pending_tiles_show_the_card_while_counters_warm_up():
+    """A cold PDH session takes ~30 s to enumerate per-process instances."""
+    t = gpu_observe.pending_tiles(5.6, 16.0, ram_used=22.0, ram_total=64.0)
+    assert abs(t["text_vram"] - 5.6) < 1e-9          # the card's own usage
+    assert abs(t["free_vram"] - 10.4) < 1e-9
+    assert t["content"] > 0                          # renders, not "waiting"
+    assert abs(t["ram_other"] - 22.0) < 1e-9         # machine RAM, unattributed
+
+
+def test_pending_tiles_with_nothing_to_show():
+    assert gpu_observe.pending_tiles(0.0, 16.0) == {}
+    assert gpu_observe.pending_tiles(5.6, None) == {}
+
+
 def test_window_size_scales_with_the_screen_and_is_capped():
     """Not a fixed size, and not ~94% of the desktop either."""
     # 1080p laptop with a taskbar: 86% of 1040 is 894, capped at 1500 wide

@@ -851,7 +851,10 @@ untested code guarding tested code.
   DXGI/PDH watcher can take ~18 s or return empty while sensors still arrive;
   `--once` waits 15 s and can come back empty. `Get-Counter` and
   `llm_process_info(pid)` still work. Next fix: retry/log/reinitialize the
-  watcher and wait for the first non-empty sample in `--once`.
+  watcher and wait for the first non-empty sample in `--once`. Partially fixed
+  (1.1.24): the helper publishes the adapter-level counters on their own pass
+  and the map shows the card's measured usage with a `collecting…` caption
+  while per-process attribution warms up, instead of ~30 s of blank map.
 * Per-process engine attribution: the Processes table has per-process GPU %, the
   Compute activity chart is adapter-wide.
 * The chosen view is not persisted — only the interval is.

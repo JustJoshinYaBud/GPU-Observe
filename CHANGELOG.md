@@ -49,6 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **The VRAM Insights map no longer sits blank for ~30 s on a cold session.**
+  The map is driven by per-process counters, and a cold PDH session needs tens
+  of seconds to enumerate a game's instances (hundreds of engine/adapter
+  instances; a direct helper run once filled 156 process rows at ~18 s). The
+  helper published nothing until that whole snapshot was done, so the map sat
+  on its "waiting" panel even though the card's own usage was already measured.
+  The helper now publishes the adapter-level counters on their own pass (a
+  handful of instances, ~1 s), and while per-process rows have not arrived the
+  map draws the card's measured usage unattributed - `in use 5.6 GB` + free,
+  with `per-process counters still collecting…` in the caption - upgrading to
+  the attributed view the moment rows arrive. The process table's caption says
+  the same.
 - **MoE CPU weights are the model, not "runtime".** With `--n-cpu-moe` (LM
   Studio's experts-on-system-RAM setting) the map hid the loader's planned CPU
   weights entirely - `ram_text` only carried unplanned spill - so ~9.7 GB of a
