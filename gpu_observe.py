@@ -267,6 +267,14 @@ KIB = float(1 << 10)
 # own paging (a few hundred MB of CUDA bookkeeping) is not worth an alarm.
 SPILL_WARNING = 512 * MIB
 
+# Per-process VRAM is the driver's account of one process; the adapter counters
+# are the card's. A healthy driver keeps the two within a few percent, so rows
+# that add up to far more than the card reports are not a measurement - they are
+# a counter that has gone wrong. Windows documents the bug behind this
+# (KB4490156, "GPU process memory counters report incorrect values"); on AMD it
+# is severe, reporting 22.7 GB for a 130 MB process on a 16 GB card.
+VRAM_TRUST_RATIO = 1.5
+
 
 def spill_state(shared_bytes, free_bytes=None, total_bytes=None) -> bool:
     """True only when memory is host-backed *and* the card had nowhere to put it.
@@ -285,6 +293,50 @@ def spill_state(shared_bytes, free_bytes=None, total_bytes=None) -> bool:
         return True                      # size is all we know
     slack = max(256 * MIB, 0.05 * float(total_bytes))
     return float(free_bytes) < slack
+
+
+def normalize_process_vram(processes: list, adapter_used) -> tuple[list, bool]:
+    """Fit the driver's per-process VRAM into what the adapter says is in use.
+
+    The card is authoritative: it cannot be using less than one process holds,
+    so a row claiming more than the whole adapter is a broken counter, not a
+    resident allocation, and its figure is dropped (``vram_unreliable``) rather
+    than drawn as a bar longer than the card. If the survivors still overshoot,
+    every figure is scaled to fit and marked ``vram_estimated`` so the UI can
+    say so instead of printing an attribution nobody can reconcile.
+
+    Returns ``(rows, corrected)``. Corrected means the numbers on screen came
+    from the adapter's total, not from the driver's per-process counter.
+    """
+    rows = list(processes or [])
+    try:
+        used = float(adapter_used or 0)
+    except (TypeError, ValueError):
+        used = 0.0
+    if not rows or used <= 0:
+        return rows, False                 # nothing to check the rows against
+
+    def total() -> float:
+        return sum(float(row.get("vram_bytes") or 0) for row in rows)
+
+    if total() <= used * VRAM_TRUST_RATIO:
+        return rows, False                 # the accounts agree
+
+    corrected = False
+    for row in rows:
+        if float(row.get("vram_bytes") or 0) > used:
+            row["vram_unreliable"] = True
+            row["vram_bytes"] = 0
+            corrected = True
+    if total() > used * VRAM_TRUST_RATIO:
+        scale = used / total()
+        for row in rows:
+            value = float(row.get("vram_bytes") or 0)
+            if value:
+                row["vram_bytes"] = int(value * scale)
+                row["vram_estimated"] = True
+        corrected = True
+    return rows, corrected
 
 
 # Sample interval until the user picks one. 0.1 s is the floor (the helper's own
@@ -387,6 +439,12 @@ SEG_CPU = "#f59e0b"
 # separately from the text weights. Green is far from the blue text block and
 # the magenta KV block, so the three never blur together.
 SEG_VISION = "#4ade80"
+
+# Series name for system-backed GPU memory on the Info tab's VRAM chart: the
+# part of the GPU's working set that lives in system RAM. It is *not* system-RAM
+# utilisation - the System memory chart next to it answers that - and Windows
+# calls the same counter "Shared GPU memory".
+SHARED_SERIES = "shared GPU memory"
 
 SEGMENT_COLORS = {"weights": SEG_WEIGHTS, "weights_cpu": SEG_CPU,
                   "vision": SEG_VISION, "draft": SEG_DRAFT,
@@ -2476,6 +2534,7 @@ class SensorHost(QThread):
         self.adapters_payload: list = []
         self.proc_rows: dict = {}
         self.adapter_memory: dict = {}
+        self.proc_memory_source: str | None = None
         self.error: str | None = None
         self._stop = threading.Event()
         self._proc = None
@@ -2553,6 +2612,8 @@ class SensorHost(QThread):
                         self.proc_rows = payload["processes"]
                     if payload.get("adapter_memory") is not None:
                         self.adapter_memory = payload["adapter_memory"]
+                    if payload.get("proc_memory_source"):
+                        self.proc_memory_source = payload["proc_memory_source"]
             except Exception as exc:
                 self.error = f"{type(exc).__name__}: {exc}"
 
@@ -2720,6 +2781,7 @@ class MonitorWorker(QThread):
         self._row_errors: set = set()
         self._driver_cache: dict = {}
         self._tooling_logged = False
+        self._memory_source_logged = False
         self._smi_cache = {}
         self._inventory = []
         self._inventory_ts = 0.0
@@ -2899,6 +2961,15 @@ class MonitorWorker(QThread):
             if not (entry["vram_bytes"] or entry["shared_bytes"] or entry["gpu_pct"]):
                 continue
             processes.append(entry)
+        # the driver cannot out-vote the card it is running on
+        processes, corrected = normalize_process_vram(processes, used)
+        if corrected:
+            for entry in processes:
+                if entry.get("llm"):
+                    # segments were cut from the raw figure; cut them again
+                    # from the one the card can vouch for
+                    entry["llm"]["segments"] = llm_segments(
+                        entry["llm"], entry["vram_bytes"], entry["shared_bytes"])
         processes.sort(key=lambda item: item["vram_bytes"], reverse=True)
         return {
             "gpu": adapter.get("name"),
@@ -2939,6 +3010,21 @@ class MonitorWorker(QThread):
                           for name in names)
         log_event(f"vendor tools: {found}")
 
+    def _log_memory_source(self) -> None:
+        """Once per session: which per-process counters the helper settled on.
+
+        ``local`` is the resident pair (Windows 10 1903+); ``committed`` means
+        the old Dedicated/Shared counters, which Microsoft documents as
+        over-reporting and which ``normalize_process_vram`` has to reconcile.
+        """
+        if self._memory_source_logged or self.helper is None:
+            return
+        source = getattr(self.helper, "proc_memory_source", None)
+        if not source:
+            return
+        self._memory_source_logged = True
+        log_event(f"per-process memory counters: {source}")
+
     def _row_error(self, text: str) -> None:
         """Log a per-process read failure once (the table retries twice a second)."""
         if text in self._row_errors:
@@ -2973,6 +3059,7 @@ class MonitorWorker(QThread):
 
                 self._adopt_adapters()
                 self._log_vendor_tools()
+                self._log_memory_source()
                 if now - self._inventory_ts >= self.INVENTORY_INTERVAL or not self._inventory:
                     fresh = smi.inventory()
                     if fresh:            # keep the last good list on a failed call
@@ -4507,8 +4594,12 @@ class MainWindow(QMainWindow):
             self.chart_load.set_series([("utilisation", brand)])
             # The line keeps its colour; the alarm lives in the MEMORY card's
             # number and the warning chip (see _update_metrics).
+            # The second series is the part of the GPU's working set that lives
+            # in system RAM (WDDM shared), *not* how much of the machine's RAM
+            # is in use - the System memory chart next to it answers that, and
+            # two different numbers under one name read as a lie.
             self.chart_mem.set_series([("VRAM used", "#60a5fa"),
-                                       ("system RAM", "#f87171")])
+                                       (SHARED_SERIES, SEG_CPU)])
             self.chart_temp.set_series([("GPU", "#f87171"), ("Hot Spot", "#fb923c"),
                                         ("Memory", "#facc15")])
             self.chart_sm.set_series([("clock", "#f59e0b")])
@@ -4529,7 +4620,7 @@ class MainWindow(QMainWindow):
                       self.chart_memclk, self.chart_engine, self.chart_compute,
                       self.chart_power, self.chart_voltage, self.chart_fan):
             chart.set_series(spec)
-        self.chart_mem.set_series(spec + [("system RAM", "#f87171")])
+        self.chart_mem.set_series(spec + [(SHARED_SERIES, SEG_CPU)])
         self.chart_ram.set_series([("used", "#22d3ee")])
 
     # ---------------------------------------------------------------- updates
@@ -4941,7 +5032,7 @@ class MainWindow(QMainWindow):
                          for p in (entries[0]["snap"].get("processes") or []))
             self.chart_load.push(sensors.get("gpu_util"))
             self.chart_mem.push_values({"VRAM used": used / GIB if used else None,
-                                        "system RAM": shared / GIB if shared else None})
+                                        SHARED_SERIES: shared / GIB if shared else None})
             # a spill can exceed the card size; keep the line on the chart
             self.chart_mem.fixed_max = max(1.0, max(total or 0, shared) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
@@ -5007,7 +5098,7 @@ class MainWindow(QMainWindow):
             for entry in entries:
                 used, _total = self._memory_totals(entry["snap"], entry["sensors"])
                 memory_values[entry["label"]] = (used / GIB) if used else None
-            memory_values["system RAM"] = (shared_total / GIB) if shared_total else None
+            memory_values[SHARED_SERIES] = (shared_total / GIB) if shared_total else None
             self.chart_mem.push_values(memory_values)   # one call: all series aligned
             self.chart_mem.fixed_max = max(1.0, max(capacity, shared_total) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
@@ -5071,6 +5162,11 @@ class MainWindow(QMainWindow):
         total_vram = float(snap.get("vram_total") or 0)
         used_vram = float(snap.get("vram_used") or 0)
         free_vram = (total_vram - used_vram) if total_vram and used_vram else None
+        # The card is the ceiling. A block longer than the card used to be
+        # "shed" into a system-RAM slice, which is how an idle AMD card came to
+        # claim 6.7 GB of host memory: its driver reports committed bytes, not
+        # residency, and said 22.7 GB for a 130 MB process on a 16 GB card.
+        shown = min(dedicated, total_vram) if total_vram else dedicated
         spilling = spill_state(shared_total, free_vram, total_vram or None)
         system = self.last_payload.get("system") or {}
         top_llm = top.get("llm") or {}
@@ -5080,14 +5176,14 @@ class MainWindow(QMainWindow):
             # Reuse the LLM map: it already separates model spill (weights on
             # CPU) from KV spill (--no-kv-offload or measured shared pages).
             tiles = dict(llm_tiles)
-            caption = (f"{name}: {gb(dedicated)} VRAM  ·  "
+            caption = (f"{name}: {gb(shown)} VRAM  ·  "
                        f"{getattr(self, '_llm_tiles_caption', '')}")
         else:
             top_flags = top_llm.get("flags") or {}
             vision = top_llm.get("vision") or {}
             vision_total = (0.0 if top_flags.get("no_mmproj_offload")
-                            else min(float(vision.get("bytes") or 0), dedicated))
-            tiles = memory_map_tiles(weights_total=dedicated,
+                            else min(float(vision.get("bytes") or 0), shown))
+            tiles = memory_map_tiles(weights_total=shown,
                                      vision_total=vision_total,
                                      vram_total=snap.get("vram_total"),
                                      vram_used=snap.get("vram_used"),
@@ -5096,11 +5192,17 @@ class MainWindow(QMainWindow):
                                      ram_total=system.get("ram_total"),
                                      main_label=name, spill_label="shared",
                                      main_legend="VRAM used")
-            caption = f"{name}: {gb(dedicated)} VRAM"
-            if vision_total > 0:
-                caption += f"  ·  {gb(vision_total)} vision"
-            if shared > 64 * MIB:
-                caption += f"  ·  {gb(shared)} in system RAM"
+            if top.get("vram_unreliable"):
+                # the driver's figure for this process was thrown away, so there
+                # is no block to name - say that instead of drawing an empty row
+                caption = (f"{name}: driver reports more VRAM than the card holds"
+                           f"  ·  {gb(used_vram)} used in total")
+            else:
+                caption = f"{name}: {gb(shown)} VRAM"
+                if vision_total > 0:
+                    caption += f"  ·  {gb(vision_total)} vision"
+                if shared > 64 * MIB:
+                    caption += f"  ·  {gb(shared)} in system RAM"
             # say who is holding it: the map's block is the top process, but
             # the card-wide total can come from several
             holders = sorted(
@@ -5136,11 +5238,20 @@ class MainWindow(QMainWindow):
         self._table_ts = now
 
         attributed = snap.get("attributed") or 0
+        estimated = sum(1 for proc in procs if proc.get("vram_estimated"))
+        rejected = sum(1 for proc in procs if proc.get("vram_unreliable"))
+        note = ""
+        if estimated:
+            note += "   ·   per-process VRAM estimated from the card"
+        if rejected:
+            note += (f"   ·   {rejected} row{'s' if rejected != 1 else ''} rejected:"
+                     " the driver reported more than the card holds")
         set_label_text(
             self.proc_caption,
             f"{len(procs)} process{'es' if len(procs) != 1 else ''} on this GPU   ·   "
             f"attributed {gb(attributed)} of {gb(used)} used"
-            + (f"   ·   {min(len(procs), 40)} shown" if len(procs) > 40 else ""))
+            + (f"   ·   {min(len(procs), 40)} shown" if len(procs) > 40 else "")
+            + note)
 
         selected = self._selected_proc()
         selected_pid = selected.get("pid") if selected else None
@@ -5151,11 +5262,18 @@ class MainWindow(QMainWindow):
             self.table.setRowCount(len(rows))
         for row, proc in enumerate(rows):
             vram = proc.get("vram_bytes") or 0
+            if proc.get("vram_unreliable"):
+                # the driver's figure contradicted the card; a blank beats a lie
+                vram_text = "--"
+            elif proc.get("vram_estimated"):
+                vram_text = "~" + human_mem(vram)
+            else:
+                vram_text = human_mem(vram)
             cells = [
                 str(proc.get("pid", "")),
                 proc.get("name") or "",
                 proc.get("kind") or "",
-                human_mem(vram),
+                vram_text,
                 human_mem(proc.get("shared_bytes")),
                 pct(proc.get("gpu_pct"), 0) if proc.get("gpu_pct") is not None else "--",
                 self._proc_detail(proc),
@@ -5183,6 +5301,13 @@ class MainWindow(QMainWindow):
                     if proc.get("ports"):
                         tip.append("ports " + ", ".join(str(p) for p in proc["ports"]))
                     item.setToolTip("\n".join(tip))
+                elif col == 3:
+                    # reused cells keep their old tooltip, so clear it too
+                    item.setToolTip(
+                        "This driver reports more VRAM for this process than the\n"
+                        "whole card holds, so the figure is not residency and is\n"
+                        "left out of the totals."
+                        if proc.get("vram_unreliable") else "")
                 elif col == 6 and text:
                     item.setToolTip(text)
         self.table.setUpdatesEnabled(True)
@@ -5217,7 +5342,10 @@ class MainWindow(QMainWindow):
                 "Click a row for its full breakdown · double-click an LLM row to open its model")
             return
         bits = [f"PID {proc.get('pid')}", proc.get("name") or "", f"{proc.get('kind')}"]
-        bits.append(f"dedicated {human_mem(proc.get('vram_bytes'))}")
+        if proc.get("vram_unreliable"):
+            bits.append("dedicated unknown (the driver reports more than the card holds)")
+        else:
+            bits.append(f"dedicated {human_mem(proc.get('vram_bytes'))}")
         bits.append(f"shared {human_mem(proc.get('shared_bytes'))}")
         if proc.get("committed_bytes"):
             bits.append(f"committed {human_mem(proc['committed_bytes'])}")

@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 152, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 157, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,7 +47,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   152 tests. Green, or stop and read the named files.
+   157 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -363,6 +363,19 @@ DATA {"time":ms,
    returned the moment it was replaced). `Pdh.Collect()` throttles to 200 ms
    because rates need two samples, so the first sample reads 0 - that is
    expected. `PDH_MORE_DATA` is `0x800007D2` (the off-by-two cost a round).
+   **Which counters:** the per-process figure comes from `Local Usage` /
+   `Non Local Usage` (resident bytes, Windows 10 1903+), never from
+   `Dedicated Usage` / `Shared Usage`. The committed pair counts what a process
+   has *committed*, not what sits in VRAM: Microsoft documents the drift
+   (KB4490156) and warns that Task Manager's Details pane shares the bug, and on
+   AMD's WDDM provider an idle 16 GB RX 7800 XT reported 22.7 GB for a 130 MB
+   process and 30 GB across all processes against the 2.9 GB the card itself
+   reported. The resident pair sums to the adapter's own counters. The helper
+   falls back to the committed pair on old builds and names what it used
+   (`proc_memory_source` → `local` / `committed`), `normalize_process_vram()`
+   catches a driver that over-reports anyway, and the generic map caps its block
+   at `vram_total` — the tile maths "sheds" an oversized block into a CPU spill,
+   which is how that card came to claim 6.7 GB of system RAM it never used.
 7. **Not every card broadcasts everything.** No fan RPM / hot spot / PCIe byte
    counters on many laptops; Intel iGPUs often report nothing through LHM, and
    `D3D Compute_*` / `D3D Cuda` / `D3D Copy` are absent where the driver exposes
@@ -377,7 +390,8 @@ DATA {"time":ms,
 9. **A silent stop must leave a trace.** `gpu-observe.log` records
    `start … build=YYYY-MM-DD HH:MM`, `default view:`, `llm view:`,
    `window closing`, `event loop finished`, `qt <level>: …`, `thread crashed`,
-   `sampler stopped`, `skipping a process row`, `vendor tools:` (AMD/Intel).
+   `sampler stopped`, `skipping a process row`, `vendor tools:` (AMD/Intel),
+   `per-process memory counters: local|committed`.
    Ask a tester for that file first: a *missing* log means the binary never ran,
    an `event loop finished` tail means a normal close, and anything else is the
    crash. PyQt6 aborts on an unhandled exception in a slot, so `sys.excepthook`
@@ -702,7 +716,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 152 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 157 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -722,7 +736,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 152 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 157 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

@@ -225,6 +225,59 @@ internal static class Pdh
         return value.Status == 0 ? value.Large : 0;
     }
 
+    private static readonly Dictionary<string, HashSet<string>> CounterNames =
+        new Dictionary<string, HashSet<string>>();
+
+    /// <summary>Counter names a counter object publishes, or null if it is not there.</summary>
+    public static HashSet<string> Counters(string englishObject)
+    {
+        HashSet<string> cached;
+        if (CounterNames.TryGetValue(englishObject, out cached)) return cached;
+        HashSet<string> names = null;
+        uint counterLen = 0;
+        uint instanceLen = 0;
+        uint status = PdhEnumObjectItemsW(null, null, englishObject, IntPtr.Zero, ref counterLen,
+                                          IntPtr.Zero, ref instanceLen, DETAIL_WIZARD, 0);
+        if (status == MORE_DATA && counterLen > 0)
+        {
+            IntPtr counterBuf = Marshal.AllocHGlobal((int)Math.Max(counterLen, 1) * 2);
+            IntPtr instanceBuf = Marshal.AllocHGlobal((int)Math.Max(instanceLen, 1) * 2);
+            try
+            {
+                status = PdhEnumObjectItemsW(null, null, englishObject, counterBuf, ref counterLen,
+                                             instanceBuf, ref instanceLen, DETAIL_WIZARD, 0);
+                if (status == 0)
+                {
+                    names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    long at = counterBuf.ToInt64();
+                    while (true)
+                    {
+                        string name = Marshal.PtrToStringUni(new IntPtr(at));
+                        if (name == null || name.Length == 0) break;
+                        names.Add(name);
+                        at += (name.Length + 1) * 2;
+                    }
+                }
+            }
+            catch (Exception) { }
+            finally
+            {
+                Marshal.FreeHGlobal(counterBuf);
+                Marshal.FreeHGlobal(instanceBuf);
+            }
+        }
+        if (names == null) return null;      // do not cache: a driver can appear later
+        CounterNames[englishObject] = names;
+        return names;
+    }
+
+    /// <summary>Does this build of Windows publish that counter on that object?</summary>
+    public static bool HasCounter(string englishObject, string counter)
+    {
+        HashSet<string> names = Counters(englishObject);
+        return names != null && names.Contains(counter);
+    }
+
     /// <summary>Instance names of a counter object, addressed by its English name.</summary>
     public static List<string> Instances(string englishObject)
     {
@@ -264,6 +317,37 @@ internal static class Pdh
 /// <summary>Per-process GPU memory and utilisation from the Windows GPU counters.</summary>
 public static class GpuCounterSource
 {
+    // "Dedicated Usage" counts bytes a process has *committed*, not bytes that
+    // are resident in VRAM. Microsoft documents the counter drifting up on its
+    // own (KB4490156: "GPU process memory counters report incorrect values") and
+    // warns that Task Manager's Details pane shows the same figure. On AMD's
+    // WDDM provider it is not a rounding error: an idle 16 GB RX 7800 XT
+    // reported 22.7 GB for AMDRSServ (a 130 MB process) and 30 GB summed over
+    // all processes against 2.9 GB the card itself reports in use.
+    //
+    // Windows 10 1903+ publishes "Local Usage" / "Non Local Usage" - the same
+    // two facts counted where the memory actually lives. Their sums match the
+    // adapter's own counters (2.4 GB / 0.64 GB on that card, both within the
+    // driver's own overhead). Prefer them; fall back on older builds, where the
+    // committed pair is the only per-process reading there is.
+    private static int _resident = -1;
+
+    public static bool ResidentCounters()
+    {
+        if (_resident < 0)
+        {
+            _resident = (Pdh.HasCounter("GPU Process Memory", "Local Usage")
+                         && Pdh.HasCounter("GPU Process Memory", "Non Local Usage")) ? 1 : 0;
+        }
+        return _resident == 1;
+    }
+
+    /// <summary>Which pair of counters "dedicated"/"shared" are read from.</summary>
+    public static string MemorySource
+    {
+        get { return ResidentCounters() ? "local" : "committed"; }
+    }
+
     public class ProcRow
     {
         public int Pid;
@@ -299,6 +383,8 @@ public static class GpuCounterSource
         Dictionary<string, Dictionary<int, ProcRow>> data =
             new Dictionary<string, Dictionary<int, ProcRow>>();
         Pdh.Collect();
+        string dedicatedCounter = ResidentCounters() ? "Local Usage" : "Dedicated Usage";
+        string sharedCounter = ResidentCounters() ? "Non Local Usage" : "Shared Usage";
 
         List<string> instances = Pdh.Instances("GPU Process Memory");
         for (int i = 0; i < instances.Count; i++)
@@ -309,9 +395,9 @@ public static class GpuCounterSource
             if (pid <= 0 || luid.Length == 0) continue;
             ProcRow row = Row(data, luid, pid);
             row.Dedicated += Pdh.Large(Pdh.Counter(
-                "\\GPU Process Memory(" + instance + ")\\Dedicated Usage"));
+                "\\GPU Process Memory(" + instance + ")\\" + dedicatedCounter));
             row.Shared += Pdh.Large(Pdh.Counter(
-                "\\GPU Process Memory(" + instance + ")\\Shared Usage"));
+                "\\GPU Process Memory(" + instance + ")\\" + sharedCounter));
         }
 
         instances = Pdh.Instances("GPU Engine");
@@ -570,7 +656,10 @@ static class SensorHost
                 sb.Append("\"").Append(pair.Key).Append("\":").Append(pair.Value);
             }
 
-            sb.Append("},\"processes\":{");
+            sb.Append("},\"proc_memory_source\":\"")
+              .Append(GpuCounterSource.MemorySource).Append("\"");
+
+            sb.Append(",\"processes\":{");
             bool firstLuid = true;
             foreach (KeyValuePair<string, Dictionary<int, GpuCounterSource.ProcRow>> luidPair in processes)
             {

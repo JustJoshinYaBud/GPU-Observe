@@ -63,7 +63,10 @@ helper is a child process assigned to a Windows job with
    - merges the helper's GPUs with the vendor data per adapter,
    - walks the per-process GPU counters into process rows (dedicated/shared
      bytes, GPU %), including the LLM process detection (`llama-server`,
-     `vllm`, LM Studio's runtime),
+     `vllm`, LM Studio's runtime). `dedicated` is the *resident* figure
+     (`Local Usage`, falling back to `Dedicated Usage` on pre-1903 Windows) and
+     `normalize_process_vram()` drops or fits any row the adapter's own usage
+     contradicts, so the rows can never add up to more than the card,
    - reads the model GGUF header, the optional `--mmproj` projector, the
      `--spec-draft-model` draft and the KV-offload flag (`--no-kv-offload`), so
      the row carries text-weight, vision-encoder, draft and host-side KV

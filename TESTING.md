@@ -74,6 +74,13 @@ Desktop or a USB stick — and that never happens.
   corner; it disappears again once the spill stops. VRAM Insights' memory map
   puts the spilled megabytes in a red slice on the SYSTEM RAM row. A card that
   is merely full, without spilling, keeps the normal blue line and no chip.
+- **Per-card sanity (especially on AMD).** On an idle desktop the MEMORY card
+  and the VRAM Insights map must agree: the map's VRAM row carries the same
+  used/total as the card (`2.9 GB of 15.98 GB`), the SYSTEM RAM row holds only
+  the small `shared` block, and no process row is larger than the card. Where a
+  driver over-reports, the affected rows read `--` (hover for why) or a
+  `~`-prefixed figure with "estimated" in the caption. A 22 GB row on a 16 GB
+  card, or gigabytes of "spill" on an idle machine, is the bug this replaced.
 - **The GPU dropdown.** Switch between `All GPUs` and each card. Charts should
   re-label (per-card series vs the single card's detailed breakdown) and the
   header badge should follow the selected card.

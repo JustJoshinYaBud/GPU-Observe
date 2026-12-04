@@ -1246,3 +1246,95 @@ def test_metrics_sample_accepts_percent_scaled_usage():
     latest, _ = gpu_observe.metrics_sample(
         {"vllm:kv_cache_usage_perc": [42.0]}, None, now=1.0)
     assert abs(latest["kv_usage_pct"] - 42.0) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Per-process VRAM vs the card - the AMD counter bug
+# ---------------------------------------------------------------------------
+
+AMD_SNAPSHOT = [
+    # pid, name, dedicated as the AMD driver reported it, shared (both in GB)
+    (15868, "AMDRSServ.exe", 22.683, 0.007),
+    (2588, "dwm.exe", 4.915, 0.407),
+    (23944, "steamwebhelper.exe", 0.537, 0.029),
+    (30820, "firefox.exe", 0.455, 0.021),
+    (2024, "csrss.exe", 0.087, 0.039),
+]
+
+
+def _amd_rows() -> list:
+    G = gpu_observe.GIB
+    return [{"pid": pid, "name": name, "vram_bytes": int(ded * G),
+             "shared_bytes": int(shared * G)}
+            for pid, name, ded, shared in AMD_SNAPSHOT]
+
+
+def test_a_process_cannot_hold_more_than_the_card_is_using():
+    """Replay of the RX 7800 XT reading: 22.7 GB on a 16 GB card.
+
+    Rows claiming more than the whole adapter were never resident; dropping
+    them leaves figures that agree with the adapter's own 2.9 GB, so the map
+    has something it can draw and the table has something it can defend.
+    """
+    G = gpu_observe.GIB
+    out, corrected = gpu_observe.normalize_process_vram(_amd_rows(), 2.915 * G)
+    assert corrected is True
+    assert max(row["vram_bytes"] for row in out) <= 2.915 * G
+    by_pid = {row["pid"]: row for row in out}
+    assert by_pid[15868]["vram_bytes"] == 0
+    assert by_pid[15868]["vram_unreliable"] is True
+    assert by_pid[2588]["vram_unreliable"] is True
+    # the survivors fit, so their figures stay exactly as reported
+    assert by_pid[30820]["vram_bytes"] == int(0.455 * G)
+    assert not any(row.get("vram_estimated") for row in out)
+    assert sum(row["vram_bytes"] for row in out) <= 2.915 * G
+
+
+def test_resident_counters_are_left_alone():
+    """The Local/Non Local pair adds up with the card, so nothing is rewritten."""
+    G = gpu_observe.GIB
+    rows = [{"pid": 2588, "vram_bytes": int(1.053 * G)},
+            {"pid": 23944, "vram_bytes": int(0.399 * G)},
+            {"pid": 15868, "vram_bytes": int(0.129 * G)}]
+    before = [row["vram_bytes"] for row in rows]
+    out, corrected = gpu_observe.normalize_process_vram(rows, 2.98 * G)
+    assert corrected is False
+    assert [row["vram_bytes"] for row in out] == before
+    assert not any(row.get("vram_estimated") for row in out)
+
+
+def test_rows_that_still_overshoot_are_scaled_and_labelled():
+    G = gpu_observe.GIB
+    rows = [{"pid": 1, "vram_bytes": int(2.0 * G)},
+            {"pid": 2, "vram_bytes": int(2.0 * G)}]
+    out, corrected = gpu_observe.normalize_process_vram(rows, 2.0 * G)
+    assert corrected is True
+    assert all(row["vram_estimated"] for row in out)
+    assert sum(row["vram_bytes"] for row in out) <= 2.0 * G
+    assert out[0]["vram_bytes"] == out[1]["vram_bytes"]   # the ranking survives
+
+
+def test_no_adapter_figure_means_no_guessing():
+    rows = _amd_rows()
+    before = [row["vram_bytes"] for row in rows]
+    out, corrected = gpu_observe.normalize_process_vram(rows, None)
+    assert corrected is False
+    assert [row["vram_bytes"] for row in out] == before
+
+
+def test_the_map_never_sheds_a_block_past_the_card():
+    """A block capped at the card must not come back as invented host memory.
+
+    The generic map passes ``weights_total=min(dedicated, vram_total)``. With
+    the block at the boundary the tile maths has to leave the SYSTEM RAM row to
+    the measured shared bytes instead of inventing a 6.7 GB CPU copy - the
+    "AMDRSServ.exe 6.70 GB" that appeared on an idle card.
+    """
+    t = gpu_observe.memory_map_tiles(weights_total=15.98, vram_total=15.98,
+                                     vram_used=2.91, kv_host=0.006,
+                                     ram_used=17.4, ram_total=64.0,
+                                     spill_label="shared")
+    assert t["weights_cpu"] == 0
+    assert t["ram_weights"] == 0
+    assert abs(t["ram_kv"] - 0.006) < 1e-9
+    assert abs(t["free_vram"]) < 1e-9

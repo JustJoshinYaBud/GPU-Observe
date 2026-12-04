@@ -32,6 +32,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **Per-process VRAM is read from the resident counters, so AMD cards stop
+  inventing VRAM and spills.** The helper summed
+  `\GPU Process Memory(*)\Dedicated Usage`, which counts bytes a process has
+  *committed*, not bytes that are in VRAM - a counter Microsoft documents as
+  over-reporting (KB4490156) and warns that Task Manager's Details pane shows
+  too. On a 16 GB RX 7800 XT it read **22.7 GB for AMDRSServ** (a 130 MB
+  process) and 30 GB across all processes, while the card itself reported
+  2.9 GB in use; the VRAM Insights map then drew a full card and "shed" the
+  impossible remainder into a **6.7 GB system-RAM block**, a spill that never
+  happened. The helper now reads `Local Usage` / `Non Local Usage` (Windows 10
+  1903+, resident bytes; their sums match the adapter's own counters) and only
+  falls back to the committed pair on older builds, naming what it used in the
+  log (`per-process memory counters: local`). `normalize_process_vram()` covers
+  a driver that still over-reports: a row claiming more than the whole adapter
+  is dropped from the totals and shown as `--` with the reason in its tooltip,
+  and rows that still overshoot are fitted to the card, marked `~` and
+  captioned "estimated". The generic map also caps its block at `vram_total`,
+  so no driver figure can become a fabricated CPU spill again.
+- **The Info tab's VRAM chart stops calling shared VRAM "system RAM".** The
+  second series on "VRAM usage" is the WDDM shared figure - the part of the
+  GPU's working set that lives in system RAM - but it was labelled and coloured
+  like machine-RAM utilisation, so it read `system RAM 0.65 GB` beside a
+  "System memory used" chart saying `19.8 GB` of 64 GB. It is now **shared GPU
+  memory**, in the map's amber (`SEG_CPU`), so both tabs use one word and one
+  colour for one quantity.
 - **VRAM Insights paints shared memory amber, and names its holders.** The
   biggest-process map used the KV-red spill colour for any host-visible block,
   so an idle card with a game (cod.exe: 6.06 GB VRAM, 0.48 GB shared) showed a
