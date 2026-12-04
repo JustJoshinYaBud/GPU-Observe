@@ -85,10 +85,10 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.19` (build 19)** from
-  `a9e0076`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.19-Setup.exe` both report 1.1.19. `.build-number` is
-  19, so the next local build is 20. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.20` (build 20)** from
+  `b03fc7f`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.20-Setup.exe` both report 1.1.20. `.build-number` is
+  20, so the next local build is 21. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
 * **Verified:** all three tabs render from the built EXE on two very different
