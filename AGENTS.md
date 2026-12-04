@@ -30,7 +30,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 160, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 165, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -57,7 +57,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   160 tests. Green, or stop and read the named files.
+   165 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -78,19 +78,23 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `a9e0076` (resident per-process counters, no
+  single-instance guard) through `c8abc7a` (resident per-process counters, no
   invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
   memory map computed once and projected onto both tabs, per-stage build
   skips), plus the helper binary kept current with the C#.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.20` (build 20)** from
-  `b03fc7f`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.20-Setup.exe` both report 1.1.20. `.build-number` is
-  20, so the next local build is 21. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.22` (build 22)** from
+  `c8abc7a`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.22-Setup.exe` both report 1.1.22. `.build-number` is
+  22, so the next local build is 23. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
-  bump before tagging a release.
+  bump before tagging a release. (Build 21 was burned by a build that lost the
+  race with a running app - PyInstaller could not overwrite the locked
+  `dist\GPU-Observe.exe`; `taskkill //IM GPU-Observe.exe` closes it cleanly.
+  The number is consumed because `--next-build` runs before PyInstaller, so a
+  failed build leaves a gap - check `--artifacts` before handing one on.)
 * **Verified:** all three tabs render from the built EXE on two very different
   machines. **NVIDIA** (RTX 4060 laptop + Intel UHD, last recorded on 1.1.13,
   39 process rows, COD holding the card at 76%, no model): the map sums to the
@@ -113,7 +117,10 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   needs >1 GiB host-backed **and** the card under 5% free - the 35B spills
   10.14 GB with 1.11 GB free (7%), so it paints the amber block and names the
   spill in the caption but does not trip the ⚠ chip. That floor is the open
-  question, not the numbers. `preflight` green: pyflakes clean, 160 tests.
+  question, not the numbers. **Window** (1.1.22): the built EXE opens
+  `1500x980` on this desktop (was 1640x1080) and a 1234x777 size round-trips
+  through `gpu-observe.ini` exactly. `preflight` green: pyflakes clean, 165
+  tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
@@ -772,7 +779,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 160 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 165 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -792,7 +799,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 160 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 165 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)
