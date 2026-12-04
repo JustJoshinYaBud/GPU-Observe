@@ -21,6 +21,10 @@ LibreHardwareMonitor assembly is PE32+.
   ~3 s - so `GPU_OBSERVE_FORCE_HELPER=1`, `GPU_OBSERVE_FORCE_APP=1` and
   `GPU_OBSERVE_FORCE_INSTALLER=1` rebuild a stage regardless. PyInstaller's
   workpath (`build\`) is its cache: never add `--clean` or delete it.
+  The whole build (build.bat relaunches itself) runs at **BelowNormal**
+  priority, so PyInstaller's ~30 s of single-threaded CPU yields to everything
+  else the machine is doing and only runs flat out when it is idle;
+  `GPU_OBSERVE_PRIORITY=idle` is even kinder (and starvable), `normal` opts out.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)

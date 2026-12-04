@@ -13,6 +13,8 @@ rem  Overrides:
 rem    set PYTHON=C:\path\to\python.exe    use that interpreter
 rem    set GPU_OBSERVE_NO_INSTALLER=1      build the portable EXE only
 rem    set GPU_OBSERVE_ALLOW_DIRTY=1       build with uncommitted changes
+rem    set GPU_OBSERVE_PRIORITY=normal     run at normal priority instead of
+rem                                       BelowNormal ("idle" is even lower)
 rem ===========================================================================
 setlocal EnableExtensions
 cd /d "%~dp0"
@@ -21,6 +23,22 @@ echo ============================================================
 echo  GPU Observe - build
 echo ============================================================
 echo.
+
+rem --- 0. the whole build runs below normal priority -------------------------
+rem The heavy stages (PyInstaller's analysis and single-file repack) are
+rem single-threaded CPU hogs - extra cores give them nothing to feed, but they
+rem can still starve whatever else the machine is doing. Relaunching the whole
+rem build at BelowNormal makes every child (csc, python, ISCC) yield to normal
+rem work: full speed on an idle machine, a polite background job otherwise.
+rem GPU_OBSERVE_PRIORITY=normal opts out; "idle" is even kinder, and can be
+rem starved indefinitely by anything busy.
+if defined GPU_OBSERVE_PRIORITY_SET goto :priority_ok
+if not defined GPU_OBSERVE_PRIORITY set "GPU_OBSERVE_PRIORITY=belownormal"
+if /i "%GPU_OBSERVE_PRIORITY%"=="normal" goto :priority_ok
+set "GPU_OBSERVE_PRIORITY_SET=1"
+start "GPU-Observe build" /b /%GPU_OBSERVE_PRIORITY% /wait "%~f0" %*
+exit /b %errorlevel%
+:priority_ok
 
 rem --- 0. a build starts from a commit ---------------------------------------
 rem A build should be reproducible from what is committed: stamping, artefacts
