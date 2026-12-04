@@ -80,15 +80,16 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   `install.ps1` and `LICENSE`, and its notes open with the one-time relaunch
   guidance. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
   alias.
-* **Local only (not pushed):** nothing - the updater hotfix, the screenshots
-  and the AGENTS record are pushed; `main` is in sync. Pushing is still opt-in:
-  the hook refuses anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Version:** release line `1.1`, build **`1.1.29` (build 29)** from
-  `7e17345`, tagged `v1.1.29` at `075c643` and released;
-  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.29-Setup.exe` both report
-  1.1.29. `.build-number` is 29, so the next local build is 30. `CHANGELOG.md` `## [Unreleased]` is empty;
-  the whole 1.1-line notes live in `## [1.1]`, which is the release body a
-  `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
+* **Local only (not pushed):** the 1.1.30 hotfix (`86f117b`: staged update
+  progress + measured VRAM warnings) and this AGENTS record are local until
+  pushed. Pushing is still opt-in: the hook refuses anything without
+  `GPU_OBSERVE_PUSH_APPROVED=1`.
+* **Version:** release line `1.1`, local build **`1.1.30` (build 30)** from
+  `86f117b`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.30-Setup.exe` both report 1.1.30. `.build-number` is
+  30, so the next local build is 31. `CHANGELOG.md` `## [Unreleased]` is empty;
+  the 1.1-line notes (including the **Hotfix 1.1.30** blockquote) live in
+  `## [1.1]`, which is the release body a `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
   `dist\GPU-Observe.exe`; `taskkill //IM GPU-Observe.exe` closes it cleanly.
   The number is consumed because `--next-build` runs before PyInstaller, so a
@@ -150,7 +151,16 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   were retaken from 1.1.29 with Qwen3.8-9B Q5 (6.19 GB model, 2.06 GB KV pool,
   4 slots, port 8123): Info charts, the per-app VRAM map, and LLM Insights
   (33 layers, Q5_K, 16,384 context). `preflight` green: pyflakes clean,
-  177 tests.
+  177 tests. **Hotfix 1.1.30** (local build 30, from `86f117b`): the update
+  window now uses a determinate bar that steps through waiting/copying/
+  restarting and stays up for at least 1.2 s; every LLM warning uses the map's
+  capped `kv_host` and the process's `shared_bytes` (never `kv_placement()`'s
+  theoretical overflow); `llm_segments()` uses the same weights-first split as
+  `measured_model_tiles`, so resident weights are never called spilled; host KV
+  is capped at `shared - model_ram`. Verified with the 1.1.29 -> 1.1.30
+  simulation (window rendered, target 1.1.30.0, `start 1.1.30 frozen=True`) and
+  a live Qwen3.8-9B run (`+0.32 GB shared GPU memory`, `0.12 GB in system RAM`,
+  no warnings). 180 tests; the built 1.1.30 EXE renders tab 1 with v1.1.30.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
