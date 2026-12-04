@@ -75,16 +75,18 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
 ## Where things stand (2026-12-04)
 
-* **Published:** `v1.1.28` (tag `8d183b4`, built 1.1.28) is still the latest
-  GitHub release; the `v1.1.29` updater hotfix is tagged and published next.
-  v1.1.28 carries the versioned EXE plus a temporary byte-identical
-  `GPU-Observe.exe` so installs older than 1.1.28 can update.
-* **Local only (not pushed):** the 1.1.29 hotfix commits (`7e17345` updater
-  fix + window, `5aa44e4` screenshots) are local until pushed. Pushing is still
-  opt-in: the hook refuses anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
+* **Published:** `v1.1.29` (tag `075c643`, built 1.1.29) is the latest GitHub
+  release; it attaches exactly one EXE, `GPU-Observe-1.1.29.exe`, plus
+  `install.ps1` and `LICENSE`, and its notes open with the one-time relaunch
+  guidance. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
+  alias.
+* **Local only (not pushed):** nothing - the updater hotfix, the screenshots
+  and the AGENTS record are pushed; `main` is in sync. Pushing is still opt-in:
+  the hook refuses anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
 * **Version:** release line `1.1`, build **`1.1.29` (build 29)** from
-  `7e17345`; `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.29-Setup.exe`
-  both report 1.1.29. `.build-number` is 29, so the next local build is 30. `CHANGELOG.md` `## [Unreleased]` is empty;
+  `7e17345`, tagged `v1.1.29` at `075c643` and released;
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.29-Setup.exe` both report
+  1.1.29. `.build-number` is 29, so the next local build is 30. `CHANGELOG.md` `## [Unreleased]` is empty;
   the whole 1.1-line notes live in `## [1.1]`, which is the release body a
   `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
