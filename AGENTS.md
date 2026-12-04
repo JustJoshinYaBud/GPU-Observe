@@ -63,35 +63,42 @@ Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 `--shot` grabs the window in-process and never steals focus. Close the
 interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
-## Where things stand (2026-12-02)
+## Where things stand (2026-12-03)
 
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `fda2654` (amber shared slice, named holders,
-  pressure-aware alarm), plus a helper rebuild after each build.
+  single-instance guard) through `4ba82be` (resident per-process counters, no
+  invented spill, `shared GPU memory` chart series), plus a helper rebuild after
+  each build.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.13` (build 13)** from
-  `fda2654`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.13-Setup.exe` both report 1.1.13. `.build-number` is
-  13, so the next local build is 14. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.14` (build 14)** from
+  `4ba82be`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.14-Setup.exe` both report 1.1.14. `.build-number` is
+  14, so the next local build is 15. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
-* **Verified:** 2 adapters (RTX 4060 laptop + Intel UHD), 39 process rows on
-  the last `--once` (COD holding the card at 76%, no model loaded); all three
-  tabs render from the built EXE, which opens at 0.25 s. The map sums to the
-  card, the LLM host share is the measured WDDM shared counter (0.27 GB, not
-  the 3.09 GB the estimate claimed), COD's 0.48 GB of shared memory paints
-  amber with `shared by cod.exe 0.48 GB` in the caption and no alarm (0 red
-  pixels in the MEMORY card, 1.9 GB free), and a real spill - over 512 MiB
-  with the card out of room - still turns the number and chip red. The
-  single-instance mutex and kill-on-close helper job were tested;
-  `preflight --artifacts` 59 passed (152 tests).
-* **Open threads:** no code signing (SmartScreen on first run), AMD still not
-  validated on retail hardware, TGI has no live feed, `vllm serve <repo>`
-  (positional model id) is unparsed, the chosen GPU view is not persisted,
+* **Verified:** 1.1.14 renders all three tabs from the built EXE on two very
+  different machines. **NVIDIA** (RTX 4060 laptop + Intel UHD, 39 process rows,
+  COD holding the card at 76%, no model): the map sums to the card, the LLM host
+  share is the measured WDDM shared counter (0.27 GB, not the 3.09 GB the
+  estimate claimed), COD's 0.48 GB of shared memory paints amber with
+  `shared by cod.exe 0.48 GB` and no alarm (1.9 GB free), and a real spill -
+  over 512 MiB with the card out of room - still turns the number and chip red.
+  The single-instance mutex and kill-on-close helper job were tested there.
+  **AMD** (RX 7800 XT, Adrenalin 32.0.x, 27 process rows, idle desktop):
+  `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top holder,
+  `attributed 2.38 GB of 2.93 GB used`, a sliver of real shared memory and **no
+  invented spill**, and `per-process memory counters: local` in the log. That
+  machine is what proved the committed counters unusable (22.7 GB for a 130 MB
+  process, 30 GB summed against 2.9 GB in use); no LLM has been run on it yet.
+  `preflight` green: pyflakes clean, 157 tests.
+* **Open threads:** no code signing (SmartScreen on first run), AMD validated
+  on one card only (RX 7800 XT, no LLM run yet), TGI has no live feed,
+  `vllm serve <repo>` (positional model id) is unparsed, the chosen GPU view is
+  not persisted,
   `--once` is a single raw sample. **A server with no `/slots`** (Ollama's
   runner on some builds, KoboldCpp, TGI) reports no token count, so `kv_used`
   is 0 and the LLM map draws no spill at all even when the driver reports one;
@@ -765,7 +772,10 @@ untested code guarding tested code.
 * Per-process engine attribution: the Processes table has per-process GPU %, the
   Compute activity chart is adapter-wide.
 * The chosen view is not persisted — only the interval is.
-* AMD validation on retail hardware — the code paths exist but are untested.
+* AMD LLM validation — the RX 7800 XT run was an idle desktop (no model
+  loaded), so the LLM Insights map and the AMD `shared`/KV split are still
+  unproven on that card. The per-process counters are settled:
+  `Local Usage`/`Non Local Usage`, never `Dedicated Usage`/`Shared Usage`.
 * No code signing: a fresh download may trip SmartScreen, so testers should use
   "More info → Run anyway".
 * `--once` is intentionally simple (one helper sample); a proper CLI JSON dump
