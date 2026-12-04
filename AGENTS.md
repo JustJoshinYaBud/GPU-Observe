@@ -75,14 +75,14 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   single-instance guard) through `a9e0076` (resident per-process counters, no
   invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
   memory map computed once and projected onto both tabs, per-stage build
-  skips), plus the helper committed when the C# changes.
+  skips), plus the helper binary kept current with the C#.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.18` (build 18)** from
+* **Version:** release line `1.1`, local build **`1.1.19` (build 19)** from
   `a9e0076`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.18-Setup.exe` both report 1.1.18. `.build-number` is
-  18, so the next local build is 19. `CHANGELOG.md` `## [Unreleased]` holds the
+  `dist\GPU-Observe-1.1.19-Setup.exe` both report 1.1.19. `.build-number` is
+  19, so the next local build is 20. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
 * **Verified:** all three tabs render from the built EXE on two very different
