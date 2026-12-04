@@ -78,18 +78,18 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `83e95c9` (resident per-process counters, no
+  single-instance guard) through `d4f570c` (resident per-process counters, no
   invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
   memory map computed once and projected onto both tabs, a cache that no longer
-  resizes the model block, per-stage build skips), plus the helper binary kept
-  current with the C#.
+  resizes the model block, MoE CPU weights itemized and drawn as the model,
+  per-stage build skips), plus the helper binary kept current with the C#.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.23` (build 23)** from
-  `83e95c9`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.23-Setup.exe` both report 1.1.23. `.build-number` is
-  23, so the next local build is 24. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.24` (build 24)** from
+  `d4f570c`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.24-Setup.exe` both report 1.1.24. `.build-number` is
+  24, so the next local build is 25. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -124,8 +124,12 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   loaded (6.19 GB file, 18.96 GB pool, 24.8% used) the map reads `6.19 GB model
   + 5.54 GB KV + 1.37 GB other apps + 2.88 GB free` on a `13.10 of 15.98 GB`
   card, identical on both tabs, and the model block stays at its file size as
-  the context fills. `preflight` green: pyflakes clean, 166
-  tests.
+  the context fills. **MoE CPU weights** (1.1.24): with the 19.71 GB 35B-A3B
+  loaded under `-ngl 21 --n-cpu-moe 8` (LM Studio's experts-in-RAM setting),
+  the map reads VRAM `Qwen 6.72 GB` + `KV cache 5.25 GB` + other apps + free,
+  SYSTEM RAM `Qwen 10.04 GB` (blue, named) + other apps + free - the expert
+  weights are the model, no longer a giant "Runtime buffer". `preflight` green:
+  pyflakes clean, 168 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
