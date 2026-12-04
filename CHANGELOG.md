@@ -43,6 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **A filling context no longer shrinks the model block.** The map split the
+  process's resident block by KV *usage* (`kv_vram = min(kv_used, resident)`,
+  weights take the rest), so every prompt moved bytes off the model - ~11.8 GB
+  of weights became ~8 GB while the context filled, and the cache looked like it
+  was eating the file. It splits by *allocation* now: the weights claim their
+  file size first, the cache gets the room that is left capped at its pool, and
+  KV that is in use with no resident slice is drawn red on the SYSTEM RAM row.
+  Occupancy moves with every prompt, allocation does not - so the model block
+  stays at its real size, and on a card this full the cache has no resident
+  room of its own to take in the first place.
 - **Coincident chart series are drawn side by side.** The GPU and memory
   temperatures are routinely identical, and the later series painted straight
   over the earlier one - the red GPU line simply was not there, just the yellow

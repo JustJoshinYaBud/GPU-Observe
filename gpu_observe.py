@@ -413,8 +413,10 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
 
     - ``vram_bytes`` is the process's resident block (Local Usage) and
       ``shared_bytes`` its host-backed block (Non Local Usage);
-    - the KV cache in use is resident first - it must sit beside the attention
-      kernels - and the model's weights take what is left of that block;
+    - the weights claim their file size first and the cache takes the room left,
+      capped at its reservation: occupancy moves with every prompt, allocation
+      does not, so a filling context cannot resize the model block. KV that is
+      in use but has no resident slice is host-backed (GPU-accessible RAM);
     - whatever of the model did not fit is host-backed, named after the model,
       and any host-backed bytes the plan cannot explain stay grey as the
       process's own runtime (staging heaps, command buffers).
@@ -429,6 +431,7 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     draft_total = max(0.0, min(float(draft_total or 0), weights_total))
     weights_cpu = max(0.0, min(float(weights_cpu or 0), weights_total))
     kv_used = max(0.0, float(kv_used or 0))
+    kv_pool = max(0.0, float(kv_pool or 0))
     resident = max(0.0, float(vram_bytes or 0))
     host = max(0.0, float(shared_bytes or 0))
 
@@ -439,9 +442,17 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     vision_gpu = min(vision_total, max(0.0, planned_gpu - draft_gpu))
     text_gpu = max(0.0, planned_gpu - draft_gpu - vision_gpu)
 
-    kv_vram = min(kv_used, resident) if kv_in_vram else 0.0
-    weights_resident = max(0.0, resident - kv_vram)
-    scale = min(1.0, weights_resident / planned_gpu) if planned_gpu else 0.0
+    # The weights claim their file size first; the cache takes the room that is
+    # left, capped at its reservation. Neither figure reads kv_used: the
+    # *allocation* is what competes for VRAM, while occupancy rises with every
+    # prompt. Splitting by occupancy made the model block shrink from ~11.8 GB
+    # to ~8 GB as the context filled - a file on disk does not do that, and on a
+    # card this full the cache has no room of its own anyway.
+    weights_resident = min(planned_gpu, resident)
+    room = max(0.0, resident - weights_resident)
+    kv_vram = min(kv_pool or kv_used, room) if kv_in_vram else 0.0
+    runtime_vram = max(0.0, resident - weights_resident - kv_vram)
+    scale = (weights_resident / planned_gpu) if planned_gpu else 0.0
     text_vram = text_gpu * scale
     vision_vram = vision_gpu * scale
     draft_vram = draft_gpu * scale
@@ -449,7 +460,9 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
                                       - vision_vram - draft_vram))
 
     weights_host = max(0.0, weights_total - weights_resident - weights_cpu)
-    kv_host = max(0.0, kv_used - kv_vram)
+    # KV that is in use but has no resident slice is GPU-accessible system RAM:
+    # the cache grew past the card, it did not evict the weights to get there.
+    kv_host = max(0.0, kv_used - min(kv_used, kv_vram))
     host_runtime = max(0.0, host - weights_host - kv_host)
 
     used = max(0.0, float(vram_used or 0))
@@ -468,6 +481,7 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
             "vision_vram": vision_vram,
             "draft_vram": draft_vram,
             "vram_other": vram_other,
+            "vram_runtime": runtime_vram,
             "overhead": 0.0,
             "other_kind": other_kind,
             "main_label": main_label,
@@ -4011,7 +4025,7 @@ class MemoryMap(QWidget):
             entries.append((tiles.get("draft_legend", "Draft model"), SEG_DRAFT))
         if tiles.get("kv_vram", 0) > 0 or tiles.get("ram_kv", 0) > 0:
             entries.append((kv_text, kv_colour))
-        if tiles.get("ram_runtime", 0) > 0:
+        if tiles.get("ram_runtime", 0) > 0 or tiles.get("vram_runtime", 0) > 0:
             entries.append(("Runtime buffer", SEG_ACTIVATION))
         labels = set()
         if tiles.get("vram_other", 0) > 0:
@@ -4068,6 +4082,10 @@ class MemoryMap(QWidget):
         if draft_vram > 0:
             vram_segments.append((draft_vram, SEG_DRAFT,
                                   tiles.get("draft_label", "Draft model"), True))
+        runtime_vram = tiles.get("vram_runtime", 0)
+        if runtime_vram > 0:
+            vram_segments.append((runtime_vram, SEG_ACTIVATION,
+                                  f"Runtime buffer {gb(runtime_vram)}", True))
         vram_segments += [
             (kv, SEG_KV, f"KV cache {gb(kv)}", True),
             (tiles.get("vram_other", 0), other_colour,

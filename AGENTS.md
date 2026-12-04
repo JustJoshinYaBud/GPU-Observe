@@ -325,10 +325,14 @@ DATA {"time":ms,
   same slices, same caption. Every total is a measurement (`measured_model_tiles`:
   the subject's Local Usage for what is resident, Non Local Usage for what is
   host-backed, the card's own usage, the machine's RAM); the loader's plan only
-  decides what the resident bytes are *called*. The cache in use is resident
-  first, the weights take what is left of that block, whatever did not fit is
-  drawn blue and named after the model on the SYSTEM RAM row, and host-backed
-  bytes the plan cannot explain stay grey as the process's runtime. The old
+  decides what the resident bytes are *called*. The weights claim their file
+  size first and the cache takes the room left, capped at its reservation -
+  split by *allocation*, never by occupancy: splitting by occupancy made the
+  model block shrink from ~11.8 GB to ~8 GB while the context filled, which no
+  file on disk does. Whatever did not fit is drawn blue and named after the
+  model on the SYSTEM RAM row, KV in use with no resident slice is red there,
+  and host-backed bytes the plan cannot explain stay grey as the process's
+  runtime. The old
   split - the LLM tab sizing its bars from the model *file* (a 19.71 GB model
   drawn as 15.98 GB at "100% used") and the VRAM tab measuring - is gone, as is
   the anonymous amber "shared in system RAM" block for a model. It needs no

@@ -1415,21 +1415,47 @@ def test_measured_model_tiles_follow_the_card_not_the_file():
         vram_used=14.88 * G, vram_total=15.98 * G,
         ram_used=25.02 * G, ram_total=63.90 * G,
         main_label="Qwen3.6-35B-A3B")
-    # the KV cache in use is resident, the weights take what is left
-    assert abs(t["kv_vram"] - 0.68 * G) < 1.0
-    assert abs(t["text_vram"] - 11.84 * G) < 1.0
+    # the weights hold the card; the cache has no room of its own on a card
+    # this full, so what it uses is GPU-accessible system RAM
+    assert t["kv_vram"] == 0.0
+    assert abs(t["text_vram"] - 12.52 * G) < 1.0
     assert abs(t["vram_other"] - 2.36 * G) < 1.0     # dwm, Steam and friends
     assert abs(t["free_vram"] - 1.10 * G) < 1.0
-    assert abs(t["weights_vram"] + t["kv_vram"] + t["vram_other"]
-               + t["free_vram"] - 15.98 * G) < 1.0
+    assert abs(t["weights_vram"] + t["vram_runtime"] + t["kv_vram"]
+               + t["vram_other"] + t["free_vram"] - 15.98 * G) < 1.0
     # the spill is the model, named - not an anonymous "shared" block
-    assert abs(t["ram_text"] - 7.87 * G) < 1.0
-    assert abs(t["ram_kv"]) < 1.0
+    assert abs(t["ram_text"] - 7.19 * G) < 1.0
+    assert abs(t["ram_kv"] - 0.68 * G) < 1.0
     # host-backed bytes the plan cannot explain are the process's own runtime
     assert abs(t["ram_runtime"] - 2.27 * G) < 1.0
     assert abs(t["ram_other"] - 14.88 * G) < 1.0
     assert abs(t["ram_kv"] + t["ram_text"] + t["ram_runtime"] + t["ram_other"]
                + t["ram_free"] - 63.90 * G) < 1.0
+
+
+def test_a_filling_context_does_not_shrink_the_model_block():
+    """Occupancy moves, allocation does not.
+
+    The block used to be split by KV *usage*, so every prompt took bytes off the
+    model: 11.8 GB of weights became 8 GB while the context filled, and the
+    cache appeared to be eating the model. Nothing on disk changed, and on a
+    card this full the cache has no resident room in the first place.
+    """
+    G = gpu_observe.GIB
+    common = dict(weights_total=19.71 * G, kv_pool=6.10 * G,
+                  vram_bytes=12.52 * G, shared_bytes=10.14 * G,
+                  vram_used=14.88 * G, vram_total=15.98 * G,
+                  ram_used=25.02 * G, ram_total=63.90 * G)
+    idle = gpu_observe.measured_model_tiles(kv_used=0.5 * G, **common)
+    full = gpu_observe.measured_model_tiles(kv_used=5.2 * G, **common)
+    assert abs(idle["text_vram"] - full["text_vram"]) < 1.0   # the model holds
+    assert abs(idle["vram_other"] - full["vram_other"]) < 1.0
+    assert abs(idle["free_vram"] - full["free_vram"]) < 1.0
+    # the extra cache is host-backed, and the rows still sum to the card
+    assert full["ram_kv"] > idle["ram_kv"]
+    assert abs(full["ram_kv"] - 5.2 * G) < 1.0
+    assert abs(full["weights_vram"] + full["vram_runtime"] + full["kv_vram"]
+               + full["vram_other"] + full["free_vram"] - 15.98 * G) < 1.0
 
 
 def test_measured_model_tiles_keep_the_kv_cache_whole_and_named():
