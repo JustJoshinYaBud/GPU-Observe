@@ -75,18 +75,16 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
 ## Where things stand (2026-12-04)
 
-* **Published:** `v1.1.28` (tag `8d183b4`, built 1.1.28) is the latest GitHub
-  release; `origin/main` carries the same work plus the README merge and the
-  CI asset fix. The release carries the versioned EXE plus a temporary
-  byte-identical `GPU-Observe.exe` so installs older than 1.1.28 can update.
-* **Local only (not pushed):** nothing - the `55b44be`..`79d1d29` work, the
-  `v1.1.28` tag and the merge with the README commit are all on `origin`.
-  Pushing is still opt-in: the hook refuses anything without
-  `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Version:** release line `1.1`, build **`1.1.28` (build 28)** from
-  `79d1d29`, tagged `v1.1.28` at `8d183b4` and released;
-  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.28-Setup.exe` both report
-  1.1.28. `.build-number` is 28, so the next local build is 29. `CHANGELOG.md` `## [Unreleased]` is empty;
+* **Published:** `v1.1.28` (tag `8d183b4`, built 1.1.28) is still the latest
+  GitHub release; the `v1.1.29` updater hotfix is tagged and published next.
+  v1.1.28 carries the versioned EXE plus a temporary byte-identical
+  `GPU-Observe.exe` so installs older than 1.1.28 can update.
+* **Local only (not pushed):** the 1.1.29 hotfix commits (`7e17345` updater
+  fix + window, `5aa44e4` screenshots) are local until pushed. Pushing is still
+  opt-in: the hook refuses anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
+* **Version:** release line `1.1`, build **`1.1.29` (build 29)** from
+  `7e17345`; `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.29-Setup.exe`
+  both report 1.1.29. `.build-number` is 29, so the next local build is 30. `CHANGELOG.md` `## [Unreleased]` is empty;
   the whole 1.1-line notes live in `## [1.1]`, which is the release body a
   `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -141,6 +139,16 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   the new floor itself) + `Other apps 1.09 GB` + `free 13.96 GB`. The same
   commit adds `llms.txt`, `CLAUDE.md`, the README FAQ/keywords, and the
   Discoverability section above; `preflight` green: pyflakes clean, 175 tests.
+  **Update hotfix** (1.1.29): the swap now shows a WinForms "Installing GPU
+  Observe update..." window and strips `_PYI_APPLICATION_HOME_DIR` / `_MEIPASS2`
+  / `_PYI_PARENT_PROCESS_LEVEL` from the relaunch, fixing `Failed to load
+  Python DLL ... python313.dll`. Verified by running the actual script (window
+  rendered, log `waiting -> copied -> relaunched`) and by reading the live
+  process tree, which carries `_PYI_APPLICATION_HOME_DIR`. README screenshots
+  were retaken from 1.1.29 with Qwen3.8-9B Q5 (6.19 GB model, 2.06 GB KV pool,
+  4 slots, port 8123): Info charts, the per-app VRAM map, and LLM Insights
+  (33 layers, Q5_K, 16,384 context). `preflight` green: pyflakes clean,
+  177 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
   there), TGI has no live feed,
