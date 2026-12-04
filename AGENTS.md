@@ -78,23 +78,24 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `0d6f0b5` (resident per-process counters, no
+  single-instance guard) through `79d1d29` (resident per-process counters, no
   invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
   memory map computed once and projected onto both tabs, a cache that no longer
   resizes the model block, MoE CPU weights itemized and drawn as the model,
   per-stage build skips, the per-process owner map with a 500 MB slice floor,
-  the Setup wizard's desktop icon on by default, and the discoverability files
-  `llms.txt` / `CLAUDE.md` plus the README FAQ), plus the helper binary kept
+  the Setup wizard's desktop icon on by default, the discoverability files
+  `llms.txt` / `CLAUDE.md` plus the README FAQ, the user-facing CHANGELOG
+  rewrite, and one versioned EXE per release), plus the helper binary kept
   current with the C#.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.27` (build 27)** from
-  `0d6f0b5`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.27-Setup.exe` both report 1.1.27. `.build-number` is
-  27, so the next local build is 28. `CHANGELOG.md` `## [Unreleased]` holds the
-  post-1.1.6 work; `## [1.1]` is still the published release body - merge or
-  bump before tagging a release. (Build 21 was burned by a build that lost the
+* **Version:** release line `1.1`, local build **`1.1.28` (build 28)** from
+  `79d1d29`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.28-Setup.exe` both report 1.1.28. `.build-number` is
+  28, so the next local build is 29. `CHANGELOG.md` `## [Unreleased]` is empty;
+  the whole 1.1-line notes live in `## [1.1]`, which is the release body a
+  `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
   `dist\GPU-Observe.exe`; `taskkill //IM GPU-Observe.exe` closes it cleanly.
   The number is consumed because `--next-build` runs before PyInstaller, so a
