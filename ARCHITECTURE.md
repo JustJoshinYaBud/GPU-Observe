@@ -229,9 +229,17 @@ GET api.github.com/repos/<GITHUB_REPO>/releases/latest
         → ask the user
         → download assets[GPU-Observe-<version>.exe] to %TEMP%\GPU-Observe-update.exe
         → write %TEMP%\gpu-observe-update.ps1
-        → quit the app; the script waits for our PID, copies over the exe,
-          relaunches it and deletes itself
+        → quit the app; the script shows an "Installing GPU Observe update..."
+          window, drops PyInstaller's _PYI_*/_MEIPASS2 variables, waits for our
+          PID, copies over the exe, relaunches it and deletes itself
 ```
+
+The environment cleanup matters: a one-file build exports
+`_PYI_APPLICATION_HOME_DIR` (its `_MEI…` extraction folder) to children, so a
+relaunch that inherits it reuses the old folder and dies with `Failed to load
+Python DLL ... python313.dll` when the old bootloader deletes it. Builds up to
+1.1.28 carry that bug in their own updater, so moving to a fixed build needs
+one manual relaunch.
 
 `GITHUB_REPO` is baked in at build time: CI writes `_build_info.py` from
 `${{ github.repository }}` before PyInstaller runs, so a released EXE always

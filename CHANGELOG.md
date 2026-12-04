@@ -7,6 +7,12 @@ for people using the app, not how it is built.
 
 ## [1.1] - 2026-12-01
 
+> **Updating from 1.1.28 or older?** The bug is in the updater those builds
+> carry, so the first update to this build may still show "Failed to load
+> Python DLL" after the new files are copied. The update **is** installed -
+> dismiss the error and launch GPU Observe once. This build's updater
+> relaunches correctly from then on.
+
 ### Added
 - **Per-app VRAM breakdown.** With no model loaded, the memory map now gives
   every app using at least 500 MB its own labelled, coloured slice. Smaller
@@ -22,6 +28,11 @@ for people using the app, not how it is built.
   Insights is not limited to LM Studio.
 
 ### Changed
+- **A window stays up while an update installs.** The app no longer just
+  disappears when it restarts: a small "Installing GPU Observe update..."
+  window remains on screen while the new build replaces the old one, then
+  closes as the app reopens. If the swap fails, the window says so and points
+  at the update log.
 - **One EXE, named with its version.** Releases now publish
   `GPU-Observe-<version>.<build>.exe`; the duplicate unversioned download is
   gone, so every download says which build it is.
@@ -65,6 +76,10 @@ for people using the app, not how it is built.
   unticking it skips the desktop icon.
 
 ### Fixed
+- **An update can start the new build again.** The updater was handing the new
+  process the old PyInstaller extraction folder, so it failed with "Failed to
+  load Python DLL ... python313.dll"; those variables are now cleared before
+  the relaunch.
 - **AMD cards no longer invent VRAM or spills.** Per-process memory is read
   from the counter that reports what is actually in VRAM, so a 16 GB card no
   longer reports 22.7 GB for a 130 MB process or a phantom 6.7 GB spill.

@@ -738,8 +738,18 @@ the app tick); this is a collector gap, not a UI/render bug.
   frozen builds only. A newer tag shows a Yes / No / *Skip this version* prompt
   (the skip is stored as `skip_update` in the ini), then a modal
   `QProgressDialog` streams the EXE to `%TEMP%\GPU-Observe-update.exe` with a
-  working Cancel, then a detached `gpu-observe-update.ps1` waits for our PID,
-  copies over `sys.executable`, relaunches and deletes itself. Every step logs
+  working Cancel, then a detached `gpu-observe-update.ps1` shows a small
+  "Installing GPU Observe update..." window (WinForms, started with `-Sta`;
+  keep the script ASCII-only because Windows PowerShell 5.1 reads the UTF-8
+  file as ANSI), waits for our PID, copies over `sys.executable`, relaunches
+  and deletes itself. **Before the relaunch, drop PyInstaller's `_MEIPASS2` /
+  `_PYI_*` variables** (`clean_update_env()` and the script's own `Remove-Item`):
+  a one-file build inherits them, reuses the old `_MEI...` folder, and dies with
+  `Failed to load Python DLL ... python313.dll` when the old bootloader deletes
+  it. **Bootstrap note:** builds up to 1.1.28 carry the `_PYI_` bug in their
+  own updater, so moving *to* the fixed build must be a one-time manual
+  download/run; from the fixed build on, the updater relaunches correctly.
+  Every step logs
   `update: …`, including the repository slug. `--shot` runs set
   `window.headless`. **`GITHUB_REPO` comes from `_build_info.py`, which CI
   rewrites with the real `github.repository` before building**, so forks and

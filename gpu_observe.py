@@ -6597,25 +6597,107 @@ class UpdateDownload(QThread):
 
 
 SWAP_SCRIPT = r"""param([int]$ProcessId, [string]$Source, [string]$Target)
-# Windows locks a running exe: wait for the old process, swap, relaunch.
-try { Wait-Process -Id $ProcessId -Timeout 30 -ErrorAction SilentlyContinue } catch {}
-Start-Sleep -Milliseconds 800
+# Never let the new process inherit the old PyInstaller extraction folder:
+# a one-file build reuses `_PYI_APPLICATION_HOME_DIR`/`_MEIPASS2`, then the
+# old bootloader deletes it.
+Remove-Item Env:_MEIPASS2 -ErrorAction SilentlyContinue
+Remove-Item Env:_PYI_APPLICATION_HOME_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:_PYI_PARENT_PROCESS_LEVEL -ErrorAction SilentlyContinue
+Remove-Item Env:_PYI_ARCHIVE_FILE -ErrorAction SilentlyContinue
+# Windows locks a running exe: show an "updating" window first, then wait for
+# the old process to exit, swap the binary, relaunch it and close the window.
+# ASCII only: Windows PowerShell 5.1 reads this UTF-8 file as ANSI.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'GPU Observe'
+$form.ClientSize = New-Object System.Drawing.Size -ArgumentList 380, 132
+$form.StartPosition = 'CenterScreen'
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
+$form.MinimizeBox = $false
+$form.ShowInTaskbar = $true
+$form.TopMost = $true
+try { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($Target) } catch {}
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = 'Installing GPU Observe update...'
+$title.Font = New-Object System.Drawing.Font -ArgumentList 'Segoe UI', 10, ([System.Drawing.FontStyle]::Bold)
+$title.TextAlign = 'MiddleCenter'
+$title.SetBounds(12, 20, 356, 36)
+
+$detail = New-Object System.Windows.Forms.Label
+$detail.Text = 'The app will reopen when the update is finished.'
+$detail.Font = New-Object System.Drawing.Font -ArgumentList 'Segoe UI', 9
+$detail.TextAlign = 'MiddleCenter'
+$detail.SetBounds(12, 58, 356, 24)
+
+$bar = New-Object System.Windows.Forms.ProgressBar
+$bar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+$bar.MarqueeAnimationSpeed = 30
+$bar.SetBounds(12, 96, 356, 16)
+
+$form.Controls.Add($title)
+$form.Controls.Add($detail)
+$form.Controls.Add($bar)
+$form.Show()
+[System.Windows.Forms.Application]::DoEvents()
+
+$log = Join-Path $env:TEMP 'gpu-observe-update.log'
+Add-Content -LiteralPath $log -Value ("{0} update: waiting for process {1}" -f (Get-Date -Format o), $ProcessId)
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+    Start-Sleep -Milliseconds 100
+    [System.Windows.Forms.Application]::DoEvents()
+}
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.Application]::DoEvents()
 try {
     Copy-Item -LiteralPath $Source -Destination $Target -Force
+    Add-Content -LiteralPath $log -Value ("{0} update: copied new build" -f (Get-Date -Format o))
     Start-Process -FilePath $Target
+    Add-Content -LiteralPath $log -Value ("{0} update: relaunched" -f (Get-Date -Format o))
 } catch {
-    Add-Content -LiteralPath "$env:TEMP\gpu-observe-update.log" -Value $_.Exception.Message
+    Add-Content -LiteralPath $log -Value ("{0} update failed: {1}" -f (Get-Date -Format o), $_.Exception.Message)
+    [System.Windows.Forms.MessageBox]::Show(
+        "The update could not be installed.`n`n" + $_.Exception.Message + "`n`nLog: " + $log,
+        'GPU Observe',
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+} finally {
+    $form.Close()
 }
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
+
+
+UPDATE_ENV_DROP = frozenset({"_MEIPASS2"})
+
+
+def clean_update_env(environ=None) -> dict:
+    """Drop PyInstaller's extraction variables before relaunching the new build.
+
+    A one-file build exports ``_PYI_APPLICATION_HOME_DIR`` (the ``_MEI…``
+    folder it extracted to), ``_PYI_PARENT_PROCESS_LEVEL`` and, on older
+    bootloaders, ``_MEIPASS2`` to its children. If the updater passes them on,
+    the new bootloader reuses the old process's folder instead of extracting;
+    the old bootloader then deletes that folder and the new app dies with
+    "Failed to load Python DLL ... python313.dll".
+    """
+    source = os.environ if environ is None else environ
+    return {key: value for key, value in source.items()
+            if key.upper() not in UPDATE_ENV_DROP
+            and not key.upper().startswith("_PYI_")}
 
 
 def install_update(new_exe: str) -> bool:
     """Swap the running EXE for *new_exe* once this process exits.
 
     The replacement cannot happen in-process (the binary is locked), so a
-    detached PowerShell script waits for our PID, copies the new build over the
-    old one, relaunches it and deletes itself. Returns False for a source run.
+    detached PowerShell script shows a small "installing update" window, waits
+    for our PID, copies the new build over the old one, relaunches it and
+    deletes itself. Returns False for a source run.
     """
     if not getattr(sys, "frozen", False):
         return False
@@ -6623,11 +6705,11 @@ def install_update(new_exe: str) -> bool:
     with open(script_path, "w", encoding="utf-8") as handle:
         handle.write(SWAP_SCRIPT)
     subprocess.Popen(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        ["powershell", "-NoProfile", "-Sta", "-ExecutionPolicy", "Bypass",
          "-File", script_path,
          "-ProcessId", str(os.getpid()),
          "-Source", new_exe, "-Target", sys.executable],
-        creationflags=NO_WINDOW, close_fds=True)
+        creationflags=NO_WINDOW, close_fds=True, env=clean_update_env())
     return True
 
 

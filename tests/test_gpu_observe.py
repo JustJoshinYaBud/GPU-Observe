@@ -780,6 +780,26 @@ def test_download_asset_refuses_a_tiny_payload(tmp_path):
         raise AssertionError("a 1 KB download must be rejected")
 
 
+def test_update_swap_shows_an_installing_window():
+    """The app closes before the swap, so the script owns the visible window."""
+    script = gpu_observe.SWAP_SCRIPT
+    assert "System.Windows.Forms" in script
+    assert "Installing GPU Observe update..." in script
+    assert "The app will reopen when the update is finished." in script
+    assert "DoEvents" in script
+    assert "Remove-Item Env:_MEIPASS2" in script
+    assert "Remove-Item Env:_PYI_APPLICATION_HOME_DIR" in script
+
+
+def test_update_environment_drops_pyinstaller_extraction():
+    """The new build must extract to its own folder, not the old _MEI one."""
+    env = {"PATH": "x", "_MEIPASS2": r"C:\Temp\_MEI123",
+           "_PYI_APPLICATION_HOME_DIR": "y", "_PYI_PARENT_PROCESS_LEVEL": "2",
+           "_PYI_ARCHIVE_FILE": "z", "_meipass2": "lower"}
+    assert gpu_observe.clean_update_env(env) == {"PATH": "x"}
+    assert gpu_observe.clean_update_env({}) == {}
+
+
 def test_update_asset_is_the_versioned_portable():
     release = {"tag_name": "v1.1.28", "assets": [
         {"name": "source.zip", "browser_download_url": "src"},
