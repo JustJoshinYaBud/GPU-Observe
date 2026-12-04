@@ -28,7 +28,9 @@ memory on the system-RAM row.
 ![VRAM Insights](docs/vram-insights.png)
 
 **LLM Insights** — live KV-cache occupancy and throughput from the model
-server, the model's memory map, and its GGUF details.
+server, the model's memory map, and its GGUF details. It also shows how much of
+the model and KV cache is spilling from VRAM into system memory, and how many
+layers are running on the GPU versus the CPU.
 
 ![LLM Insights](docs/llm-insights.png)
 
