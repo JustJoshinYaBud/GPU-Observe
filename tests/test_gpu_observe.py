@@ -1354,6 +1354,26 @@ def test_the_map_never_sheds_a_block_past_the_card():
     assert abs(t["free_vram"]) < 1e-9
 
 
+def test_window_size_scales_with_the_screen_and_is_capped():
+    """Not a fixed size, and not ~94% of the desktop either."""
+    # 1080p laptop with a taskbar: 86% of 1040 is 894, capped at 1500 wide
+    assert gpu_observe.window_size(1920, 1040) == (1500, 894)
+    # a 4K desktop does not get a 4K-wide monitoring window
+    assert gpu_observe.window_size(3840, 2100) == (1500, 980)
+    # small/high-DPI screen: 86% of 680 is under the floor, so the floor wins
+    w, h = gpu_observe.window_size(1280, 680)
+    assert 1090 <= w <= 1110 and h == 640 and h <= 680
+    # ...and on a screen smaller than the floor, the screen wins
+    w, h = gpu_observe.window_size(1024, 600)
+    assert (w, h) == (980, 600)
+
+
+def test_window_size_never_exceeds_a_tiny_screen():
+    for avail_w, avail_h in ((800, 600), (640, 480), (320, 240)):
+        w, h = gpu_observe.window_size(avail_w, avail_h)
+        assert 0 < w <= avail_w and 0 < h <= avail_h
+
+
 def test_coincident_series_are_drawn_side_by_side():
     """GPU and memory temperatures are routinely identical.
 

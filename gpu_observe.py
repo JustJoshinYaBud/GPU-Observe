@@ -40,8 +40,8 @@ import urllib.error
 import urllib.request
 
 try:
-    from PyQt6.QtCore import (Qt, QPointF, QRectF, QSettings, QSize, QThread,
-                              QTimer, pyqtSignal)
+    from PyQt6.QtCore import (Qt, QByteArray, QPointF, QRectF, QSettings, QSize,
+                              QThread, QTimer, pyqtSignal)
     from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QKeySequence,
                              QLinearGradient, QPainter, QPainterPath, QPen,
                              QBrush, QShortcut)
@@ -177,6 +177,56 @@ def save_interval(value: float) -> None:
     try:
         store = settings_store()
         store.setValue("interval", float(value))
+        store.sync()
+    except Exception:
+        pass
+
+
+WINDOW_FRACTION = 0.86          # of the available desktop, never a fixed size
+WINDOW_CAP = (1500, 980)        # above this a monitor app is just a wall of panels
+WINDOW_FLOOR = (980, 640)       # below this the adaptive grid has no room
+
+
+def window_size(avail_w: int, avail_h: int) -> tuple[int, int]:
+    """Default window size for a screen: a fraction of the desktop, capped.
+
+    Never a fixed size - a window that is comfortable on a 4K display is
+    unusable on a laptop - and deliberately not ~94% either, which read as "the
+    app took the whole screen" on a 1080p one. The floor is clamped to the
+    screen so a small display (or a high DPI scale) can never make the window
+    taller than the desktop.
+    """
+    avail_w = max(1, int(avail_w))
+    avail_h = max(1, int(avail_h))
+    floor_w = min(WINDOW_FLOOR[0], avail_w)
+    floor_h = min(WINDOW_FLOOR[1], avail_h)
+    width = min(max(round(avail_w * WINDOW_FRACTION), floor_w), WINDOW_CAP[0], avail_w)
+    height = min(max(round(avail_h * WINDOW_FRACTION), floor_h), WINDOW_CAP[1], avail_h)
+    return int(width), int(height)
+
+
+def load_window_geometry():
+    """Window placement from the last session, if one was stored."""
+    try:
+        raw = settings_store().value("window_geometry")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    if isinstance(raw, QByteArray):
+        return raw
+    try:
+        return QByteArray.fromBase64(str(raw).encode("ascii"))
+    except Exception:
+        return None
+
+
+def save_window_geometry(window) -> None:
+    """Remember size and position, so a resize survives the next launch."""
+    try:
+        store = settings_store()
+        blob = bytes(window.saveGeometry().toBase64()).decode("ascii")
+        store.setValue("window_geometry", blob)
         store.sync()
     except Exception:
         pass
@@ -4349,14 +4399,7 @@ class MainWindow(QMainWindow):
         self._llm_map_caption = ""
 
         self.setWindowTitle("GPU Observe")
-        screen = QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            self.resize(max(980, min(int(avail.width() * 0.94), 1640)),
-                        max(640, min(int(avail.height() * 0.94), 1080)))
-        else:
-            self.resize(1400, 920)
-        self.setMinimumSize(980, 640)
+        self._place_window()
         self.setStyleSheet(APP_QSS)
 
         self.headless = False
@@ -4366,6 +4409,42 @@ class MainWindow(QMainWindow):
         # GPU_OBSERVE_NO_UPDATE=1 keeps a smoke test from ever updating itself.
         if getattr(sys, "frozen", False) and not os.environ.get("GPU_OBSERVE_NO_UPDATE"):
             QTimer.singleShot(5000, self._check_updates)
+
+    def _place_window(self) -> None:
+        """Open at a sensible size on *this* screen, or where it was left.
+
+        A saved geometry wins while it still fits the desktop it is opening on -
+        a window resized on a 4K display must not open taller than a laptop's
+        available area, which is why a restore that does not fit is discarded
+        rather than clamped (a clamped restore would keep a silly position).
+        Otherwise `window_size()` gives 86% of the available desktop, capped at
+        1500x980 and centred. The old default was 94% up to 1640x1080, i.e. a
+        wall of panels that looked like it had taken the screen.
+        """
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1400, 920)
+            self.setMinimumSize(*WINDOW_FLOOR)
+            return
+        avail = screen.availableGeometry()
+        self.setMinimumSize(min(WINDOW_FLOOR[0], avail.width()),
+                            min(WINDOW_FLOOR[1], avail.height()))
+
+        saved = load_window_geometry()
+        if saved is not None and self.restoreGeometry(saved):
+            frame = self.frameGeometry()
+            fits = (self.width() >= self.minimumWidth()
+                    and self.height() >= self.minimumHeight()
+                    and frame.width() <= avail.width()
+                    and frame.height() <= avail.height()
+                    and avail.intersects(frame))
+            if fits:
+                return
+        width, height = window_size(avail.width(), avail.height())
+        self.resize(width, height)
+        frame = self.frameGeometry()
+        frame.moveCenter(avail.center())
+        self.move(frame.topLeft())
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -6023,6 +6102,7 @@ class MainWindow(QMainWindow):
         """Stop threads *and* the sensor helper: the collector's teardown can
         take seconds, so the helper is stopped directly, not via the worker."""
         log_event("window closing")
+        save_window_geometry(self)      # a resize survives the next launch
         download = getattr(self, "_update_download", None)
         if download is not None and download.isRunning():
             download.cancel()

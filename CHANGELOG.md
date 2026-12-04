@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The window opens smaller, and remembers where you left it.** It opened at
+  94% of the desktop (up to 1640x1080), which on a 1080p laptop is effectively
+  the whole screen, and it forgot any resize on the next launch. `window_size()`
+  now gives 86% of the available area capped at 1500x980 (floor 980x640, and
+  clamped to the screen so a small or high-DPI display can never make the window
+  taller than the desktop), centred, and `closeEvent` stores the geometry in
+  `gpu-observe.ini`: the next launch reuses it as long as it still fits the
+  screen it opens on - a window sized on a 4K display is discarded rather than
+  clamped when it opens on a laptop.
 - **The VRAM spill warning starts at 1 GiB** (`SPILL_WARNING`), up from 256 MiB
   via 512: WDDM keeps 0.3-0.7 GB of shared GPU memory mapped when nothing is
   wrong - 0.64 GB measured on an idle RX 7800 XT with 13 GB of VRAM free - so

@@ -361,6 +361,14 @@ DATA {"time":ms,
   drawn only - the values stay exact and the header legend shows them), because
   GPU and memory temperatures are routinely identical and the later line used
   to paint the earlier one out entirely.
+* **The window sizes itself to the desktop it opens on.** `window_size()` is
+  pure and unit-tested: 86% of `availableGeometry()`, capped at 1500x980 with a
+  980x640 floor clamped to the screen (94% read as "the app took the whole
+  screen" on a 1080p laptop, and one fixed size is wrong on both a laptop and a
+  4K monitor). `closeEvent` saves `saveGeometry()` into the ini and
+  `_place_window()` restores it when it still fits the current screen; a restore
+  that does not fit is dropped, not clamped, so a stale position cannot strand
+  the window off-screen. The same ini that carries `interval`.
 * The card strip is hidden on the Info tab (it would duplicate the charts).
 * LLM Insights and the VRAM-Insights model section are **server-wide** (merged
   across adapters) and **vendor-neutral**: they come from the server's command line (psutil), the GGUF
