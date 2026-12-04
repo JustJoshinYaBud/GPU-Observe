@@ -5,7 +5,7 @@ If something here contradicts the code, the code wins — then fix this file.
 
 ## TL;DR
 
-A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~5.9k lines, v1.1) plus a
+A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~6.8k lines, v1.1) plus a
 tiny C# helper (`helper/sensor_host.cs`) that does all the measuring. The helper
 prints one JSON line per sample on stdout; Python reads it and feeds the UI.
 No Python dependencies beyond **PyQt6** and **psutil**, no kernel driver.
@@ -72,6 +72,10 @@ checklist to hand to whoever tests a build.
 Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 `--shot` grabs the window in-process and never steals focus. Close the
 interactive app first: the single-instance mutex refuses `--shot` while it runs.
+
+Current release: **v1.1.30** (one versioned EXE). In-app updates from 1.1.29+
+work normally; 1.1.28 and older need one manual start after the known DLL error
+(see the auto-update notes below).
 
 ## Where things stand (2026-12-04)
 
@@ -151,8 +155,9 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   were retaken from 1.1.29 with Qwen3.8-9B Q5 (6.19 GB model, 2.06 GB KV pool,
   4 slots, port 8123): Info charts, the per-app VRAM map, and LLM Insights
   (33 layers, Q5_K, 16,384 context). `preflight` green: pyflakes clean,
-  177 tests. **Hotfix 1.1.30** (local build 30, from `86f117b`): the update
-  window now uses a determinate bar that steps through waiting/copying/
+  177 tests. **Hotfix 1.1.30** (published build 30, tag `v1.1.30` at
+  `c38edd5`; app code from `86f117b`): the update window now uses a
+  determinate bar that steps through waiting/copying/
   restarting and stays up for at least 1.2 s; every LLM warning uses the map's
   capped `kv_host` and the process's `shared_bytes` (never `kv_placement()`'s
   theoretical overflow); `llm_segments()` uses the same weights-first split as
@@ -169,8 +174,8 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   Setup process now exits after launch instead of waiting on a Finish page.
   180 tests; the built 1.1.30 EXE renders tab 1 with v1.1.30.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
-  on one card only (RX 7800 XT, and the 35B Q4 run is the only LLM tested
-  there), TGI has no live feed,
+  on one card only (RX 7800 XT: Qwen3.8-9B Q5 at 16k ctx / 4 slots, plus the
+  35B Q4 run), Intel Arc still unvalidated, TGI has no live feed,
   `vllm serve <repo>` (positional model id) is unparsed, the chosen GPU view is
   not persisted,
   `--once` is a single raw sample. **A server with no `/slots`** (Ollama's
@@ -781,8 +786,10 @@ the app tick); this is a collector gap, not a UI/render bug.
   a one-file build inherits them, reuses the old `_MEI...` folder, and dies with
   `Failed to load Python DLL ... python313.dll` when the old bootloader deletes
   it. **Bootstrap note:** builds up to 1.1.28 carry the `_PYI_` bug in their
-  own updater, so moving *to* the fixed build must be a one-time manual
-  download/run; from the fixed build on, the updater relaunches correctly.
+  own updater, so moving *to* a fixed build must be a one-time manual
+  download/run; from **1.1.29** on, the updater relaunches correctly. The
+  updater window is a determinate bar that steps through waiting, copying and
+  restarting.
   Every step logs
   `update: …`, including the repository slug. `--shot` runs set
   `window.headless`. **`GITHUB_REPO` comes from `_build_info.py`, which CI
@@ -962,9 +969,10 @@ untested code guarding tested code.
 * Per-process engine attribution: the Processes table has per-process GPU %, the
   Compute activity chart is adapter-wide.
 * The chosen view is not persisted — only the interval is.
-* AMD LLM validation — the RX 7800 XT run was an idle desktop (no model
-  loaded), so the LLM Insights map and the AMD `shared`/KV split are still
-  unproven on that card. The per-process counters are settled:
+* **AMD LLM validation** — validated on the RX 7800 XT with Qwen3.8-9B Q5
+  (16k context, 4 slots, 2.06 GB pool) and the 35B Q4 spill runs: the LLM map,
+  the `shared`/KV split and the warnings all agreed with the measured counters.
+  Intel Arc is still unvalidated. The per-process counters are settled:
   `Local Usage`/`Non Local Usage`, never `Dedicated Usage`/`Shared Usage`.
 * No code signing: a fresh download may trip SmartScreen, so testers should use
   "More info → Run anyway".

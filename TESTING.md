@@ -4,8 +4,10 @@ Thanks for trying it. This is the short path to a useful bug report.
 
 ## What you should have
 
-A single `GPU-Observe.exe` (36 MB). Nothing to install — Python, Qt, the sensor
-helper and the licence texts are inside it. Windows 10 1903+ or 11, 64-bit.
+A single `GPU-Observe-<version>.<build>.exe` (~37.5 MB). Nothing to install —
+Python, Qt, the sensor helper and the licence texts are inside it. Windows 10
+1903+ or 11, 64-bit. There is also a Setup EXE if you prefer Start Menu/desktop
+shortcuts.
 
 Double-click it. It writes two files next to itself:
 
@@ -26,14 +28,32 @@ Desktop or a USB stick — and that never happens.
 2. **Info tab** — one chart per value your card broadcasts. Every chart should
    have a live number in its top-right corner. Values your card does not report
    have no chart (that is deliberate, not a bug).
-3. **VRAM Insights** — the memory map on top (the biggest VRAM user against
-   everything else, VRAM bar above a system-RAM bar), then a row per process
-   using the GPU, sorted by VRAM. Click a row for details.
+3. **VRAM Insights** — the memory map on top (each process holding at least
+   500 MB gets its own slice; smaller apps group as **Other apps**, with the
+   largest holder always named), then a row per process using the GPU, sorted by
+   VRAM. Click a row for details.
 4. **LLM Insights** — only fills in when a model server is running (see below);
    until then it says so. With a model loaded it shows KV occupancy, throughput,
    the model's memory map, and the model's details at the bottom.
 5. **Close it.** Then check Task Manager: no `GPU-Observe.exe` and no
    `sensor-host.exe` should be left behind.
+
+## Installing and updating
+
+- **Setup EXE:** the Start Menu shortcut is always created, the Desktop icon is
+  checked by default, and the wizard closes as soon as it launches the app.
+  After it exits, Task Manager must show no lingering `setup.tmp` or `SET*.tmp`
+  processes.
+- **In-app update:** the app offers a newer release, downloads it with a
+  progress dialog, then shows a small **Installing GPU Observe update...**
+  window. It steps through *Waiting for GPU Observe to close...*, *Copying the
+  new build...* and *Restarting GPU Observe...*, then the app reopens by itself.
+  The updater log is `%TEMP%\gpu-observe-update.log`.
+- **Coming from 1.1.28 or older:** the old updater may show "Failed to load
+  Python DLL" after copying the new files. The new build is already installed -
+  dismiss the error and launch GPU Observe once. 1.1.29 and newer update cleanly.
+- **Version chip:** the header should read the release you installed
+  (`v1.1.N`).
 
 ## Worth exercising specifically
 
@@ -68,12 +88,13 @@ Desktop or a USB stick — and that never happens.
   caption saying `KV cache on CPU`. The spill warning stays. Fill the context
   with a long prompt and the KV slice should grow; the always-on VRAM Insights
   map should show the same split, not a single "shared" block.
-- **A game or any big app near the VRAM limit.** Expected: the Info tab's VRAM
-  graph turns **red**, keeps a second red *system RAM* line, and a solid
-  "⚠ Warning: VRAM capacity exceeded" chip appears in the plot's top-right
-  corner; it disappears again once the spill stops. VRAM Insights' memory map
-  puts the spilled megabytes in a red slice on the SYSTEM RAM row. A card that
-  is merely full, without spilling, keeps the normal blue line and no chip.
+- **A game or any big app near the VRAM limit.** Expected: the MEMORY card's
+  number turns **red**, a solid "⚠ Warning: VRAM capacity exceeded" chip appears
+  in the VRAM plot's top-right corner, and the amber **shared GPU memory**
+  series keeps plotting the host-backed part; the VRAM line itself stays blue.
+  VRAM Insights' SYSTEM RAM row puts the block in an amber **Shared GPU memory**
+  slice (red is reserved for the LLM KV cache). A card that is merely full,
+  without spilling, keeps the normal blue line and no chip.
 - **Per-card sanity (especially on AMD).** On an idle desktop the MEMORY card
   and the VRAM Insights map must agree: the map's VRAM row carries the same
   used/total as the card (`2.9 GB of 15.98 GB`), the SYSTEM RAM row holds only
@@ -114,12 +135,12 @@ and where it came from.
 - Motherboard/CPU sensors are out of scope (they would need a kernel driver).
 - Intel iGPUs often report very little through the sensor library — an almost
   empty Info tab on an Intel-only laptop is expected.
-- AMD is the least-tested path: the code is the same, but it has only been run
-  on NVIDIA hardware so far. On an AMD card expect sensors via ADL, per-process
-  VRAM, the compute chart and the driver version to work; the **PCIe RX/TX
-  chart hides itself**, because those byte counters come from `nvidia-smi`.
-  If you have ROCm installed and `amd-smi` is on `PATH`, the Info caption reads
-  `source: amd-smi + ADL` and edge temperature / socket power may appear as
-  well - that is the optional fallback, not a requirement.
+- AMD is validated on an RX 7800 XT (idle desktop and Qwen3.8-9B Q5 LLM
+  runs); Intel Arc is still unvalidated. On an AMD card expect sensors via ADL,
+  per-process VRAM, the compute chart and the driver version to work; the
+  **PCIe RX/TX chart hides itself**, because those byte counters come from
+  `nvidia-smi`. If you have ROCm installed and `amd-smi` is on `PATH`, the Info
+  caption reads `source: amd-smi + ADL` and edge temperature / socket power may
+  appear as well - that is the optional fallback, not a requirement.
 - Intel is fine for adapters/processes/compute; iGPUs rarely broadcast
   temperatures, clocks or power through the sensor library.
