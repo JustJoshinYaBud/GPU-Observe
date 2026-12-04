@@ -169,15 +169,15 @@ No. The app runs unelevated and spawns a child `sensor-host.exe` that uses
 vendor user-mode APIs only; it exits with the app. The portable EXE needs no
 installer at all.
 
-### How is this different from HWiNFO, GPU-Z or MSI Afterburner?
+### How is this different from other GPU monitoring tools?
 
-Those are sensor and monitoring tools: they show the card's temperatures,
-clocks and totals. GPU Observe shows the same sensors, but its focus is *where
-the memory went* - per-process dedicated and Shared GPU memory, a memory map
-that adds up to the card, and the placement of an LLM's weights, vision
-encoder, draft model and KV cache across VRAM and system RAM. It reads the same
-Windows GPU performance counters Task Manager uses, so it agrees with the OS
-and explains what Task Manager leaves unattributed.
+Most of them show the card's temperatures, clocks and totals. GPU Observe shows
+the same sensors, but its focus is *where the memory went* - per-process
+dedicated and Shared GPU memory, a memory map that adds up to the card, and the
+placement of an LLM's weights, vision encoder, draft model and KV cache across
+VRAM and system RAM. It reads the same Windows GPU performance counters Task
+Manager uses, so it agrees with the OS and explains what Task Manager leaves
+unattributed.
 
 ## Where the numbers come from
 
