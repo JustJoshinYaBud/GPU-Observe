@@ -90,6 +90,18 @@ jobs:
         shell: cmd
         run: tools\build-app.bat
 
+      - name: Name the portable with its version
+        shell: bash
+        run: |
+          # The release publishes one EXE - the portable app - and its name
+          # carries the version, so a download can never be mistaken for another
+          # build. The installer is still built (and verified) above, but it is
+          # no longer attached to the release.
+          ver="$(python tools/version.py)"
+          build="$(cat .build/build-number.txt)"
+          cp dist/GPU-Observe.exe "dist/GPU-Observe-${ver}.${build}.exe"
+          echo "Staged GPU-Observe-${ver}.${build}.exe"
+
       - name: Verify the EXE (x64 header + headless snapshot)
         shell: bash
         run: |
@@ -145,15 +157,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: gpu-observe-x64
-          path: dist/GPU-Observe.exe
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: gpu-observe-setup
-          path: dist/GPU-Observe-*-Setup.exe
+          path: dist/GPU-Observe-[0-9]*.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -172,12 +176,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: gpu-observe-x64
-          path: dist
-
-      - name: Download installer
-        uses: actions/download-artifact@v4
-        with:
-          name: gpu-observe-setup
           path: dist
 
       - name: Extract this release line's CHANGELOG section
@@ -209,8 +207,7 @@ jobs:
           name: GPU Observe ${{ github.ref_name }}
           body_path: release-notes.md
           files: |
-            dist/GPU-Observe.exe
-            dist/GPU-Observe-*-Setup.exe
+            dist/GPU-Observe-*.exe
             install/install.ps1
             LICENSE
           fail_on_unmatched_files: true

@@ -181,10 +181,10 @@ The gate's own helpers are unit-tested in `tests/test_preflight.py`.
 `.github/workflows/build.yml` runs the gate (`preflight.py --ci`, which includes
 pyflakes and pytest) and the tag/version guard on every push/PR, builds
 the EXE, verifies the PE machine type of both the app and the helper, takes a
-`--once` snapshot, installs Inno Setup and builds the Setup EXE, then uploads
-both artifacts. On a `v*` tag it attaches `GPU-Observe.exe` (what the updater
-downloads), the Setup EXE, the PowerShell installer and the licence to a GitHub
-Release.
+`--once` snapshot, installs Inno Setup and builds the Setup EXE (kept for local
+use), then renames the portable EXE to `GPU-Observe-<version>.<build>.exe` and
+uploads that. On a `v*` tag it attaches that one EXE (what the updater
+downloads), the PowerShell installer and the licence to a GitHub Release.
 
 ### Version and build numbers
 
@@ -227,7 +227,7 @@ The app checks GitHub Releases **once, ~5 s after start** (frozen builds only;
 GET api.github.com/repos/<GITHUB_REPO>/releases/latest
     tag_name newer than APP_VERSION?
         → ask the user
-        → download assets[GPU-Observe.exe] to %TEMP%\GPU-Observe-update.exe
+        → download assets[GPU-Observe-<version>.exe] to %TEMP%\GPU-Observe-update.exe
         → write %TEMP%\gpu-observe-update.ps1
         → quit the app; the script waits for our PID, copies over the exe,
           relaunches it and deletes itself

@@ -40,8 +40,16 @@ function Get-ReleaseExe {
     }
     Write-Host "Looking up the latest release of $Repo ..."
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-    $asset = @($release.assets | Where-Object { $_.name -eq 'GPU-Observe.exe' })[0]
-    if (-not $asset) { throw "Release $($release.tag_name) has no GPU-Observe.exe asset." }
+    # New releases name the portable app with its version; the unversioned
+    # GPU-Observe.exe is only a fallback for older releases. Never take the
+    # Setup EXE: this script installs the portable app itself.
+    $asset = @($release.assets | Where-Object {
+        $_.name -like 'GPU-Observe-*.exe' -and $_.name -notlike '*-Setup.exe'
+    })[0]
+    if (-not $asset) {
+        $asset = @($release.assets | Where-Object { $_.name -eq 'GPU-Observe.exe' })[0]
+    }
+    if (-not $asset) { throw "Release $($release.tag_name) has no portable GPU-Observe EXE asset." }
     $target = Join-Path $env:TEMP 'GPU-Observe.exe'
     Write-Host "Downloading $($release.tag_name) ..."
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $target -UseBasicParsing

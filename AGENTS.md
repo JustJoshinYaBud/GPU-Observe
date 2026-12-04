@@ -784,8 +784,11 @@ the app tick); this is a collector gap, not a UI/render bug.
   the published EXE reports the version the tag promised; every other run keeps
   `github.run_number`. A patch release therefore bumps nothing else - the tag
   *is* the version.
-* **Release assets** come from CI on `v*` tags: `GPU-Observe.exe`,
-  `GPU-Observe-<version>.<build>-Setup.exe`, `install/install.ps1`, `LICENSE`. The
+* **Release assets** come from CI on `v*` tags:
+  `GPU-Observe-<version>.<build>.exe` (the only EXE - the Setup EXE is still
+  built and verified but no longer attached), `install/install.ps1`, `LICENSE`.
+  The updater and the script installer look for the versioned name and fall back
+  to the old unversioned `GPU-Observe.exe` for earlier releases. The
   release body is the matching `## [<version>]` section of CHANGELOG.md
   (extracted by a workflow step into `release-notes.md`), and the title is
   `GPU Observe <tag>`. Bump `APP_VERSION`, `version_info.txt` and CHANGELOG

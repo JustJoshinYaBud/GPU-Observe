@@ -73,7 +73,12 @@ try:
 except Exception:                      # pragma: no cover - file is in the repo
     _BUILT_REPO = "JustJoshinYaBud/GPU-Observe"
 GITHUB_REPO = os.environ.get("GPU_OBSERVE_REPO") or _BUILT_REPO
+
+# The updater looks for the portable app the release attached. New releases
+# name it with the version (`GPU-Observe-1.1.28.exe`); UPDATE_ASSET is the old
+# unversioned name, kept only so releases made before that change still update.
 UPDATE_ASSET = "GPU-Observe.exe"
+UPDATE_ASSET_PREFIX = "GPU-Observe-"
 
 # Every build is stamped (tools/version.py --stamp), so two builds of the same
 # release are never confused: the release line stays 1.1 while the build number
@@ -5101,8 +5106,8 @@ class MainWindow(QMainWindow):
         if asset is None:
             QMessageBox.information(
                 self, "Update available",
-                f"{tag} is available, but that release has no {UPDATE_ASSET} "
-                "asset. See the release page on GitHub.")
+                f"{tag} is available, but that release has no portable "
+                "GPU-Observe EXE. See the release page on GitHub.")
             return
 
         box = QMessageBox(self)
@@ -6471,8 +6476,21 @@ def is_newer(latest: str, current: str = VERSION_FULL) -> bool:
 
 
 def pick_update_asset(release: dict) -> dict | None:
-    """The EXE the release workflow attached, if there is one."""
-    for asset in (release or {}).get("assets") or []:
+    """The portable app the release attached, if there is one.
+
+    New releases name it with the version (`GPU-Observe-1.1.28.exe`); the old
+    unversioned `GPU-Observe.exe` is only a fallback for earlier releases. The
+    installer (`...-Setup.exe`) is never an update: copying an installer over
+    the running app would leave nothing to launch.
+    """
+    assets = [asset for asset in (release or {}).get("assets") or []
+              if isinstance(asset, dict)]
+    for asset in assets:
+        name = str(asset.get("name") or "")
+        if (name.startswith(UPDATE_ASSET_PREFIX) and name.endswith(".exe")
+                and "-Setup" not in name):
+            return asset
+    for asset in assets:
         if asset.get("name") == UPDATE_ASSET:
             return asset
     return None

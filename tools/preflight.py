@@ -533,7 +533,8 @@ def check_workflow(g: Gate) -> None:
     g.check("the workflow keeps the tag/release-line guard",
             "Tag is a build of APP_VERSION" in workflow)
     g.check("tags still trigger the release", "refs/tags/v" in workflow)
-    g.check("the release still attaches the Setup EXE", "Setup.exe" in workflow)
+    g.check("the release still attaches one versioned app EXE",
+            "dist/GPU-Observe-*.exe" in workflow)
     g.check("the release still attaches install.ps1", "install/install.ps1" in workflow)
 
 

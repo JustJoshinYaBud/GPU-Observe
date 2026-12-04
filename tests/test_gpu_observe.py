@@ -780,12 +780,24 @@ def test_download_asset_refuses_a_tiny_payload(tmp_path):
         raise AssertionError("a 1 KB download must be rejected")
 
 
-def test_update_asset_is_the_release_exe():
-    release = {"tag_name": "v0.3.0", "assets": [
-        {"name": "source.zip", "browser_download_url": "x"},
-        {"name": gpu_observe.UPDATE_ASSET, "browser_download_url": "y"}]}
+def test_update_asset_is_the_versioned_portable():
+    release = {"tag_name": "v1.1.28", "assets": [
+        {"name": "source.zip", "browser_download_url": "src"},
+        {"name": "GPU-Observe-1.1.28-Setup.exe", "browser_download_url": "setup"},
+        {"name": "GPU-Observe-1.1.28.exe", "browser_download_url": "portable"}]}
     asset = gpu_observe.pick_update_asset(release)
-    assert asset is not None and asset["browser_download_url"] == "y"
+    assert asset is not None and asset["browser_download_url"] == "portable"
+
+    # older releases attached the unversioned name
+    legacy = {"assets": [{"name": gpu_observe.UPDATE_ASSET,
+                          "browser_download_url": "old"}]}
+    asset = gpu_observe.pick_update_asset(legacy)
+    assert asset is not None and asset["browser_download_url"] == "old"
+
+    # an installer is never an update
+    only_setup = {"assets": [{"name": "GPU-Observe-1.1.28-Setup.exe",
+                              "browser_download_url": "setup"}]}
+    assert gpu_observe.pick_update_asset(only_setup) is None
     assert gpu_observe.pick_update_asset({"assets": []}) is None
     assert gpu_observe.pick_update_asset({}) is None
 
