@@ -68,17 +68,17 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `e6b4032` (resident per-process counters, no
-  invented spill, `shared GPU memory` chart series, 1 GiB spill floor, the map
-  following the card when a model outgrows it), plus a helper rebuild after
-  each build.
+  single-instance guard) through `de708cd` (resident per-process counters, no
+  invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
+  memory map computed once and projected onto both tabs), plus a helper rebuild
+  after each build.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.16` (build 16)** from
-  `e6b4032`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.16-Setup.exe` both report 1.1.16. `.build-number` is
-  16, so the next local build is 17. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.17` (build 17)** from
+  `de708cd`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.17-Setup.exe` both report 1.1.17. `.build-number` is
+  17, so the next local build is 18. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
 * **Verified:** all three tabs render from the built EXE on two very different
@@ -88,15 +88,16 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   the 3.09 GB the estimate claimed), COD's 0.48 GB of shared memory paints
   amber with `shared by cod.exe 0.48 GB` and no alarm (1.9 GB free); the
   single-instance mutex and kill-on-close helper job were tested there. **AMD**
-  (RX 7800 XT, Adrenalin 32.0.x, re-checked on 1.1.16): idle desktop with 27
+  (RX 7800 XT, Adrenalin 32.0.x, re-checked on 1.1.17): idle desktop with 27
   process rows - `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top
   holder, `attributed 2.38 GB of 2.93 GB used`, 0.64 GB of shared memory (below
   the 1 GiB floor, so a healthy desktop cannot alarm), **no invented spill**, and
   `per-process memory counters: local` in the log. With a **19.71 GB model
-  loaded** (Qwen3.6-35B-A3B Q4_K, llama-server, ctx 150k) the same tab reads
-  `12.52 GB VRAM of Qwen3.6-35B-A3B 19.71 GB` + `Other apps 2.36 GB` + `free
-  1.11 GB`, summing to the card's `14.88 of 15.98 GB`, with `shared in system
-  RAM 10.14 GB` on the row below. That machine is what proved the committed
+  loaded** (Qwen3.6-35B-A3B Q4_K, llama-server, ctx 150k, generating at 137 W)
+  both tabs draw the same map: VRAM row `Qwen 11.20 GB` + `KV cache 1.44 GB`
+  (red, resident) + `Other apps 2.06 GB` + `free 1.28 GB`, summing to the
+  card's `14.70 of 15.98 GB`; SYSTEM RAM row `Qwen 8.51 GB` (the model, named)
+  + `Runtime buffer` + other apps + free. That machine is what proved the committed
   counters unusable (22.7 GB for a 130 MB process, 30 GB summed against 2.9 GB
   in use). The alarm itself is proven by tests, not by a run: `spill_state()`
   needs >1 GiB host-backed **and** the card under 5% free - the 35B spills
