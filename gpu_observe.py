@@ -263,9 +263,13 @@ GIB = float(1 << 30)
 MIB = float(1 << 20)
 KIB = float(1 << 10)
 
-# How much system-backed GPU memory counts as a spill. Below this the driver's
-# own paging (a few hundred MB of CUDA bookkeeping) is not worth an alarm.
-SPILL_WARNING = 512 * MIB
+# How much system-backed GPU memory counts as a spill. WDDM keeps a surprising
+# amount of it mapped when nothing is wrong: an idle RX 7800 XT reports 0.64 GB
+# of shared GPU memory (dwm's surfaces, staging heaps, the driver's own
+# bookkeeping) with 13 GB of VRAM free, and accelerated desktops sit in that
+# 0.3-0.7 GB band generally. Below a gigabyte it is the platform's housekeeping,
+# not pressure, so it is not worth an alarm.
+SPILL_WARNING = 1024 * MIB
 
 # Per-process VRAM is the driver's account of one process; the adapter counters
 # are the card's. A healthy driver keeps the two within a few percent, so rows
@@ -280,11 +284,11 @@ def spill_state(shared_bytes, free_bytes=None, total_bytes=None) -> bool:
     """True only when memory is host-backed *and* the card had nowhere to put it.
 
     WDDM hands out system-backed GPU memory on request - D3D staging and
-    upload heaps, host-visible buffers - so a program can hold several hundred
-    MB of it with gigabytes of VRAM free. A spill needs both halves: a
-    sizeable host-backed block (over SPILL_WARNING) and a card that is out of
-    room (under 5% free, floored at 256 MiB). Size alone made an idle card
-    with a game look like it was spilling.
+    upload heaps, host-visible buffers - and keeps roughly half a gigabyte of
+    it mapped on a desktop that is merely switched on. A spill needs both
+    halves: a sizeable host-backed block (over SPILL_WARNING, a gigabyte) and a
+    card that is out of room (under 5% free, floored at 256 MiB). Either half
+    alone made an idle card with a game look like it was spilling.
     """
     shared = float(shared_bytes or 0)
     if shared <= SPILL_WARNING:

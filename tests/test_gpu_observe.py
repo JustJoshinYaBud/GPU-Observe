@@ -565,14 +565,17 @@ def test_memory_map_tiles_split_kv_by_measured_shared():
 def test_a_spill_needs_pressure_not_just_shared_memory():
     """Host-visible memory with gigabytes free is not a spill."""
     G = gpu_observe.GIB
-    # 0.6 GB host-backed, card has 2 GB spare -> D3D staging heaps, not a spill
-    assert gpu_observe.spill_state(0.6 * G, 2.0 * G, 8.0 * G) is False
+    # 1.2 GB host-backed, card has 2 GB spare -> staging heaps, not a spill
+    assert gpu_observe.spill_state(1.2 * G, 2.0 * G, 8.0 * G) is False
     # the same block with the card nearly full -> a real spill
-    assert gpu_observe.spill_state(0.6 * G, 0.2 * G, 8.0 * G) is True
+    assert gpu_observe.spill_state(1.2 * G, 0.2 * G, 8.0 * G) is True
     # a small block on a full card is not an alarm either
     assert gpu_observe.spill_state(0.2 * G, 0.1 * G, 8.0 * G) is False
+    # Windows keeps ~0.7 GB mapped on an idle desktop; even on a full card that
+    # is the platform's housekeeping, not this process being pushed out
+    assert gpu_observe.spill_state(0.7 * G, 0.1 * G, 8.0 * G) is False
     # no capacity known: fall back to size alone
-    assert gpu_observe.spill_state(0.6 * G) is True
+    assert gpu_observe.spill_state(1.2 * G) is True
 
 
 def test_shared_memory_never_wears_the_kv_cache_colour():
@@ -585,10 +588,11 @@ def test_shared_memory_never_wears_the_kv_cache_colour():
     assert t["spill_legend"] == "shared in system RAM"
 
 
-def test_spill_warning_starts_at_half_a_gigabyte():
-    # The driver pages a few hundred MB of CUDA bookkeeping around even when
-    # nothing is wrong; the 256 MiB alarm was noise.
-    assert gpu_observe.SPILL_WARNING == 512 * gpu_observe.MIB
+def test_spill_warning_starts_at_a_gigabyte():
+    # WDDM keeps a few hundred MB of shared GPU memory mapped on an idle
+    # desktop - 0.64 GB measured on an RX 7800 XT with 13 GB of VRAM free - so
+    # the 256 MiB and then 512 MiB alarms were both noise.
+    assert gpu_observe.SPILL_WARNING == 1024 * gpu_observe.MIB
 
 
 def test_memory_map_never_paints_more_host_kv_than_the_driver_reports():

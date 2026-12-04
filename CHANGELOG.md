@@ -8,11 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **The VRAM spill warning starts at 512 MiB** (`SPILL_WARNING`), up from
-  256 MiB: the driver pages a few hundred MB of CUDA bookkeeping around even
-  when nothing is wrong, and the MEMORY card turning red on that was noise.
-  The chart chip, the red MEMORY value and the VRAM-Insights "spilling out of
-  VRAM" caption all use the one constant.
+- **The VRAM spill warning starts at 1 GiB** (`SPILL_WARNING`), up from 256 MiB
+  via 512: WDDM keeps 0.3-0.7 GB of shared GPU memory mapped when nothing is
+  wrong - 0.64 GB measured on an idle RX 7800 XT with 13 GB of VRAM free - so
+  both earlier thresholds lit up a healthy desktop. The chart chip, the red
+  MEMORY value and the VRAM-Insights "spilling out of VRAM" caption all use the
+  one constant, and the alarm still needs the card out of room as well, not just
+  a sizeable block.
 - **The default polling interval is 0.25 s** (`DEFAULT_INTERVAL`), down from
   0.5 s, so the window updates four times a second out of the box. A saved
   `interval` in `gpu-observe.ini` still wins, and the dropdown keeps 0.1-5 s.

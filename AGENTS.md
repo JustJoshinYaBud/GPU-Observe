@@ -86,7 +86,7 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   share is the measured WDDM shared counter (0.27 GB, not the 3.09 GB the
   estimate claimed), COD's 0.48 GB of shared memory paints amber with
   `shared by cod.exe 0.48 GB` and no alarm (1.9 GB free), and a real spill -
-  over 512 MiB with the card out of room - still turns the number and chip red.
+  over 1 GiB with the card out of room - still turns the number and chip red.
   The single-instance mutex and kill-on-close helper job were tested there.
   **AMD** (RX 7800 XT, Adrenalin 32.0.x, 27 process rows, idle desktop):
   `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top holder,
@@ -285,13 +285,13 @@ DATA {"time":ms,
   never red: red is the KV cache's colour everywhere, and a whole-adapter
   map's shared slice is host-visible memory (D3D staging/upload heaps), not
   the cache. Whether it is a *spill* is a separate question, answered by
-  `spill_state()`: over `SPILL_WARNING` (512 MiB) **and** the card out of room
+  `spill_state()`: over `SPILL_WARNING` (1 GiB) **and** the card out of room
   (under 5% free, floored at 256 MiB), summed across the card's processes.
-  WDDM hands out system-backed memory on request, so a game can hold several
-  hundred MB with gigabytes of VRAM free. The alarm lives in the MEMORY card,
-  the chart chip and the caption - not in the slice's hue. The caption names
-  the holders (`shared by cod.exe 0.48 GB`, `+N more` when several processes
-  contribute).
+  WDDM hands out system-backed memory on request and keeps ~0.6 GB of it mapped
+  on an idle desktop, so size alone proves nothing. The alarm lives in the
+  MEMORY card, the chart chip and the caption - not in the slice's hue. The
+  caption names the holders (`shared by cod.exe 0.48 GB`, `+N more` when
+  several processes contribute).
   For an LLM top process it reuses the tiles computed by
   `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
   model and KV cache keep the same labels and colours there too instead of one
@@ -310,16 +310,20 @@ DATA {"time":ms,
   the Info tab's system chart; `SystemInfoCard` and `_update_system()` are
   deleted. The status bar still carries `RAM x / y · CPU n%`.
 * **The VRAM chart is the spill alarm - but the line keeps its colour.**
-  `chart_mem` carries two series, *VRAM used* (`#60a5fa`) and *system RAM*
-  (`#f87171`, sum of per-process `shared_bytes`). On a real spill - over
-  `SPILL_WARNING` (512 MiB) **and** under 5% free, see `spill_state()` - the
-  axis grows to fit the spill if it exceeds the card, `set_warning()` draws
-  a solid red chip in the plot's top-right corner ("⚠ Warning: VRAM capacity
-  exceeded"), and **the MEMORY card's number turns red** with `+X shared` under
-  the total. The line itself stays blue: recolouring it made it look like a
-  third series next to the red system-RAM line. Everything clears the moment the
-  spill stops (empty string - no timer, no flicker). `_mem_spill` is computed
-  once per payload in `_update_metrics` and drives the number and the chip.
+  `chart_mem` carries two series, *VRAM used* (`#60a5fa`) and *shared GPU
+  memory* (`SEG_CPU` amber, sum of per-process `shared_bytes`). The second one
+  is the GPU's working set that lives in system RAM - never machine-RAM
+  utilisation, which the "System memory used" chart next door answers (calling
+  it *system RAM* put `0.65 GB` beside `19.8 GB` and read as a lie). On a real
+  spill - over `SPILL_WARNING` (1 GiB) **and** under 5% free, see
+  `spill_state()` - the axis grows to fit the spill if it exceeds the card,
+  `set_warning()` draws a solid red chip in the plot's top-right corner
+  ("⚠ Warning: VRAM capacity exceeded"), and **the MEMORY card's number turns
+  red** with `+X shared` under the total. The line itself stays blue:
+  recolouring it made it look like a third series next to the amber one.
+  Everything clears the moment the spill stops (empty string - no timer, no
+  flicker). `_mem_spill` is computed once per payload in `_update_charts` and
+  drives the number and the chip.
 * **Every chart is filled**, not only the single-line ones. Multi-series charts
   (temperatures, engine loads, compute, PCIe RX/TX) get a lighter gradient
   (alpha 34 vs 70), and all the fills are painted before any line so one
