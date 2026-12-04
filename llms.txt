@@ -1,0 +1,52 @@
+# GPU Observe
+
+> GPU Observe is a free, open-source GPU monitor for Windows 10 and 11 that
+> works on NVIDIA, AMD and Intel cards. It charts every sensor the card
+> broadcasts, breaks VRAM down per process - including Shared GPU memory backed
+> by system RAM - and shows how a running LLM (llama.cpp, LM Studio, vLLM,
+> KoboldCpp) is placed across VRAM and RAM, down to the KV cache and MoE expert
+> offload. One portable EXE, no administrator rights, no kernel driver, no
+> telemetry.
+
+It answers the questions Task Manager cannot: which process is holding my VRAM,
+is it spilling into system RAM, and how much of my model is on the CPU? The app
+is Python (PyQt6) plus a small C# sensor helper built on
+LibreHardwareMonitorLib; adapters and per-process memory come from DXGI and the
+Windows GPU performance counters, so the same numbers work on every vendor.
+
+## Start here
+
+- [README.md](README.md): screenshots, features, install options, FAQ and
+  privacy.
+- [ARCHITECTURE.md](ARCHITECTURE.md): threads, worker payload, tabs, and the
+  build/release/update flow.
+- [AGENTS.md](AGENTS.md): working rules, invariants and the gotcha list for
+  coding agents working on this repository.
+- [TESTING.md](TESTING.md): the manual checklist for a build.
+- [CHANGELOG.md](CHANGELOG.md): what changed per version and build.
+- [Releases](https://github.com/JustJoshinYaBud/GPU-Observe/releases/latest):
+  portable `GPU-Observe.exe` and the Setup EXE.
+- [LICENSE](LICENSE): GPL-3.0-or-later.
+
+## What it does
+
+- Per-process dedicated and shared VRAM, GPU utilisation, and a memory map that
+  names the model, its Vision encoder, a speculative draft model, the KV cache
+  and the long tail of other apps.
+- Spill detection: Windows' *Shared GPU memory* is measured, charted and named,
+  and a warning appears only when it is both large (over 1 GiB) and the card is
+  out of room.
+- LLM Insights: KV-cache occupancy, tokens cached, prompt/decode tok/s, slots,
+  prefix-cache hits, GGUF metadata, text-weight / vision / draft sizes, and
+  `-ngl` / `--n-cpu-moe` placement.
+- Sensors: GPU / hot-spot / memory-junction temperatures, clocks, board power,
+  voltage, fan, engine loads, PCIe throughput on NVIDIA.
+- Multi-GPU: opens on the primary discrete card; *All GPUs* merges the rest.
+
+## Keywords
+
+Windows GPU monitor, VRAM monitor, GPU memory usage per process, Shared GPU
+memory, dedicated vs shared GPU memory, Task Manager GPU alternative, NVIDIA,
+AMD Radeon, Intel Arc, ROCm, llama.cpp, LM Studio, vLLM, KoboldCpp, GGUF, KV
+cache, MoE experts on CPU, `--n-cpu-moe`, PyQt6, C#, LibreHardwareMonitor,
+Windows performance counters, DXGI, GPU-Observe.

@@ -30,7 +30,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 174, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 175, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -57,7 +57,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   174 tests. Green, or stop and read the named files.
+   175 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -327,7 +327,7 @@ DATA {"time":ms,
   `self.vram_map` is fed the model's own map (below), so both tabs draw the
   same picture. With no model it is fed `owner_map_tiles()`: the card broken
   up **by owner**, where every process holding at least `PROCESS_SLICE_FLOOR`
-  (1 GiB) gets its own slice from `OWNER_COLORS` and the long tail is one grey
+  (500 MB) gets its own slice from `OWNER_COLORS` and the long tail is one grey
   "Other apps" block. The largest holder is always named, so an idle desktop
   still reads `dwm.exe` rather than dissolving into "Other apps"; the legend
   names every hue and adjacent same-colour slices keep a 1 px seam. The SYSTEM
@@ -790,6 +790,34 @@ the app tick); this is a collector gap, not a UI/render bug.
   (`gpu-observe.ini`, `gpu-observe.log`, `_*.png`) and **`context.md`** are
   never published. `docs/*.png` are part of the repo.
 
+## Discoverability (repo settings + files)
+
+Search engines and coding agents find a GitHub repo through its name, About
+line, topics, README and any `llms.txt` / `AGENTS.md`. The files live in the
+repo; the About line and topics are repository settings (Settings → General),
+so only the maintainer can change them.
+
+* **About description** (under the repo name): `Open-source Windows GPU monitor:
+  per-process VRAM, Shared GPU memory, temps and LLM placement (llama.cpp,
+  LM Studio, vLLM) on NVIDIA, AMD and Intel.`
+* **Topics** (About → gear): `gpu-monitor`, `vram`, `gpu-memory`, `windows`,
+  `nvidia`, `amd`, `radeon`, `intel-arc`, `rocm`, `llama-cpp`, `lm-studio`,
+  `vllm`, `gguf`, `kv-cache`, `moe`, `pyqt6`, `hardware-monitoring`,
+  `task-manager`, `gpu-utilization`. With the GitHub CLI:
+  `gh repo edit JustJoshinYaBud/GPU-Observe --add-topic gpu-monitor ...`
+  (that edits the remote, so the user runs it).
+* **Social preview** (Settings → General): the VRAM Insights screenshot, so a
+  shared link shows the product instead of a grey rectangle.
+* **In-repo files:** `README.md` carries the keyword-led intro, the FAQ
+  (question headings are what people search for) and a Keywords section;
+  `llms.txt` is the machine-readable summary; `AGENTS.md` is the coding-agent
+  entry point and `CLAUDE.md` points at it.
+* **Off-repo** moves ranking further than file edits: a release announcement
+  with both screenshots, a GitHub Pages landing page with
+  `SoftwareApplication` JSON-LD, and listings in awesome-gpu / awesome-windows /
+  Task-Manager-alternative lists. Backlinks from real pages are the strongest
+  signal; GitHub topics are the first filter humans and agents use.
+
 ## The gate: preflight.py
 
 One command replaces the old prose checklist. `tools/preflight.py` checks, in
@@ -821,7 +849,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 174 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 175 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -841,7 +869,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 174 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 175 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

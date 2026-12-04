@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Machine-readable project summaries.** `llms.txt` gives AI agents and search
+  crawlers a concise description with the canonical links, and `CLAUDE.md`
+  points Claude Code at `AGENTS.md`. The README gained a keyword-led intro, a
+  FAQ with the questions people actually search for (per-process VRAM, Shared
+  GPU memory, why a model spills, AMD/Intel support) and a Keywords section;
+  `AGENTS.md` records the repo About line, topics and social-preview settings
+  that GitHub's own search ranks on.
+
 ### Changed
 - **The setup wizard offers the Desktop icon by default.** The Start Menu
   shortcut was always created, but the "Create a desktop icon" task started
@@ -17,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The VRAM Insights map is per process.** With no model loaded the row was
   one blue "VRAM used" block plus an anonymous grey remainder, which read as a
   half-explained bar. `owner_map_tiles()` now names every process holding at
-  least 1 GB (`PROCESS_SLICE_FLOOR`) in its own coloured slice and lumps the
+  least 500 MB (`PROCESS_SLICE_FLOOR`) in its own coloured slice and lumps the
   long tail into one labelled "Other apps" block; the largest holder is always
   named, so an idle desktop still reads `dwm.exe` instead of dissolving into
   "Other apps". The legend names every hue, and adjacent same-colour slices keep

@@ -1368,12 +1368,12 @@ def test_pending_tiles_with_nothing_to_show():
     assert gpu_observe.pending_tiles(5.6, None) == {}
 
 
-def test_owner_map_names_every_process_over_a_gigabyte():
-    """The whole-card map is per process, with a 1 GB floor for the long tail.
+def test_owner_map_names_every_process_over_the_floor():
+    """The whole-card map is per process, with a 500 MB floor for the long tail.
 
     The row used to be one blue "VRAM used" block plus an anonymous grey
-    remainder, which read as a half-explained bar. Now every owner over a
-    gigabyte is named and the remainder says what it is.
+    remainder, which read as a half-explained bar. Now every owner over
+    500 MB is named and the remainder says what it is.
     """
     G = gpu_observe.GIB
     rows = [{"name": "chrome.exe", "vram_bytes": int(3.0 * G),
@@ -1397,16 +1397,27 @@ def test_owner_map_names_every_process_over_a_gigabyte():
 
 
 def test_owner_map_keeps_the_top_holder_below_the_floor():
-    """An idle desktop still names dwm.exe instead of "Other apps" only."""
+    """Nothing over 500 MB: still name the largest holder, not just "Other apps"."""
     G = gpu_observe.GIB
-    rows = [{"name": "dwm.exe", "vram_bytes": int(0.94 * G),
-             "shared_bytes": int(0.3 * G)},
+    rows = [{"name": "dwm.exe", "vram_bytes": int(0.4 * G),
+             "shared_bytes": int(0.1 * G)},
             {"name": "explorer.exe", "vram_bytes": int(0.1 * G)}]
     t = gpu_observe.owner_map_tiles(rows, vram_total=16 * G,
-                                    vram_used=int(1.2 * G),
+                                    vram_used=int(0.6 * G),
                                     ram_used=int(10 * G), ram_total=32 * G)
     assert [s["name"] for s in t["vram_slices"]] == ["dwm.exe"]
-    assert abs(t["vram_other"] - 0.26 * G) < 1
+    assert abs(t["vram_other"] - 0.2 * G) < 4
+
+
+def test_owner_map_includes_a_half_gigabyte_process():
+    """500 MB is the floor: 0.6 GB gets a slice, 0.4 GB joins "Other apps"."""
+    G = gpu_observe.GIB
+    rows = [{"name": "editor.exe", "vram_bytes": int(0.6 * G)},
+            {"name": "helper.exe", "vram_bytes": int(0.4 * G)}]
+    t = gpu_observe.owner_map_tiles(rows, vram_total=16 * G,
+                                    vram_used=int(1.0 * G))
+    assert [s["name"] for s in t["vram_slices"]] == ["editor.exe"]
+    assert abs(t["vram_other"] - 0.4 * G) < 4
 
 
 def test_owner_map_cannot_paint_past_the_card():

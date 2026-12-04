@@ -5,10 +5,13 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
 ![Licence](https://img.shields.io/badge/licence-GPL--3.0--or--later-3da639)
 
-A Windows app that shows **everything your GPU is doing** — every sensor the
-card broadcasts, where the VRAM actually went, and what a running LLM is doing
-inside it. One portable EXE, no installer required, no administrator rights, no
-kernel driver, no telemetry.
+**GPU Observe is a free, open-source GPU monitor for Windows 10 and 11** that
+shows **everything your GPU is doing** - every sensor the card broadcasts on
+NVIDIA, AMD or Intel hardware, where the VRAM actually went per process
+(including **Shared GPU memory** backed by system RAM), and what a running LLM
+is doing inside it. It is a Task Manager alternative for the GPU: one portable
+EXE, no installer required, no administrator rights, no kernel driver, no
+telemetry.
 
 ![Info tab](docs/info-tab.png)
 
@@ -18,8 +21,9 @@ slow — how much of it is on the CPU?*
 
 ## Screens
 
-**VRAM Insights** — a memory map of the biggest VRAM user against everything
-else, plus every process on the card.
+**VRAM Insights** — a per-process memory map of the card (every owner over
+500 MB gets its own named slice) plus every process on the GPU, with Shared GPU
+memory on the system-RAM row.
 
 ![VRAM Insights](docs/vram-insights.png)
 
@@ -118,6 +122,63 @@ Every step is logged as `update: …` in `gpu-observe.log`.
 `Alt+1…3` switches tabs. Polling is **0.25 s by default** (0.1–5 s selectable) and
 the choice is remembered between launches.
 
+## FAQ
+
+### How do I see which process is using my VRAM?
+
+Open **VRAM Insights**. The memory map breaks the card up per process - every
+owner over 500 MB gets its own named, coloured slice, everything smaller shares
+one "Other apps" block - and the table below lists dedicated VRAM, Shared GPU
+memory and GPU % for every process. Click a row for the full breakdown.
+
+### What is "Shared GPU memory"?
+
+It is Windows' name (Task Manager uses the same term) for the part of the GPU's
+working set that the driver backs with system RAM instead of VRAM. GPU Observe
+measures it from the WDDM per-process counters, draws it on the SYSTEM RAM row
+in amber, and counts it in the MEMORY card (`+0.48 GB shared GPU memory`). WDDM
+keeps a few hundred MB mapped on a healthy desktop, so the spill warning needs
+both a sizeable block (over 1 GiB) and a card that is out of room.
+
+### Why does Task Manager show VRAM usage I can't attribute?
+
+Task Manager shows the driver's totals: dedicated VRAM for every process plus
+system-backed staging heaps and the desktop compositor. GPU Observe attributes
+the same counters per process and draws the unattributed remainder as "Other
+apps", so the row always adds up to what the card reports.
+
+### Why is my model in system RAM, or its KV cache on the CPU?
+
+The model did not fit. `-ngl` (or LM Studio's GPU-offload slider) decides how
+many layers stay on the GPU; `--n-cpu-moe N` keeps N MoE expert layers on the
+CPU; a KV cache larger than the room left after the weights spills too.
+**LLM Insights** draws the split on the VRAM and SYSTEM RAM rows and the model
+details name the text weights, Vision encoder, draft model and KV cache.
+
+### Does it work on AMD and Intel, not just NVIDIA?
+
+Yes. Device sensors come from the driver libraries through LibreHardwareMonitor
+(ADL on AMD, IGCL on Intel, NVAPI on NVIDIA), and the memory/process numbers
+come from DXGI and the Windows GPU performance counters - the same data Task
+Manager uses. The only NVIDIA-only values are the power limit, the PCIe link
+width and the PCIe byte-rate chart.
+
+### Does it need administrator rights or install a driver?
+
+No. The app runs unelevated and spawns a child `sensor-host.exe` that uses
+vendor user-mode APIs only; it exits with the app. The portable EXE needs no
+installer at all.
+
+### How is this different from HWiNFO, GPU-Z or MSI Afterburner?
+
+Those are sensor and monitoring tools: they show the card's temperatures,
+clocks and totals. GPU Observe shows the same sensors, but its focus is *where
+the memory went* - per-process dedicated and Shared GPU memory, a memory map
+that adds up to the card, and the placement of an LLM's weights, vision
+encoder, draft model and KV cache across VRAM and system RAM. It reads the same
+Windows GPU performance counters Task Manager uses, so it agrees with the OS
+and explains what Task Manager leaves unattributed.
+
 ## Where the numbers come from
 
 | Data | Source |
@@ -185,6 +246,8 @@ the binaries.
 - [AGENTS.md](AGENTS.md) — working rules, invariants and the trap list
 - [TESTING.md](TESTING.md) — the manual checklist for a build
 - [CHANGELOG.md](CHANGELOG.md) — what changed per version
+- [llms.txt](llms.txt) — a machine-readable summary for AI agents and search
+  crawlers
 - [CREDITS.md](CREDITS.md) — bundling and attribution
 
 ## Known limits
@@ -199,9 +262,17 @@ the binaries.
   schematic: the driver pages some of the spill without itemising it, so the red
   slice can differ slightly from the measured "backed by system RAM" figure in
   the caption.
-- AMD support shares the same code paths as NVIDIA but has not yet been exercised
-  on retail Radeon hardware; the log line `vendor tools: …` records what was
-  found.
+- AMD support shares the same code paths as NVIDIA and is validated on an RX
+  7800 XT (including ROCm llama-server runs); Intel Arc is not yet validated on
+  real hardware. The log line `vendor tools: …` records what was found.
+
+## Keywords
+
+GPU monitor for Windows, VRAM monitor, GPU memory usage per process, Shared GPU
+memory, dedicated vs shared GPU memory, Task Manager GPU alternative, NVIDIA,
+AMD Radeon, Intel Arc, ROCm, llama.cpp, LM Studio, vLLM, KoboldCpp, GGUF, KV
+cache, MoE experts on CPU, `--n-cpu-moe`, PyQt6, C#, LibreHardwareMonitor,
+Windows performance counters, DXGI.
 
 ## Licence & credits
 

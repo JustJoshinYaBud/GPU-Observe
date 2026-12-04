@@ -356,11 +356,13 @@ KIB = float(1 << 10)
 # not pressure, so it is not worth an alarm.
 SPILL_WARNING = 1024 * MIB
 
-# A process needs a gigabyte of VRAM before it earns its own slice in the
-# whole-card memory map; everything below that shares one grey "Other apps"
-# block. Naming every 30-40 MB helper made the bar unreadable, and leaving the
-# remainder anonymous made a half-used card look like a half-explained bar.
-PROCESS_SLICE_FLOOR = 1024 * MIB
+# A process needs half a gigabyte of VRAM before it earns its own slice in
+# the whole-card memory map; everything below that shares one grey "Other
+# apps" block. Naming every 30-40 MB helper made the bar unreadable, and
+# leaving the remainder anonymous made a half-used card look like a
+# half-explained bar. 500 MB keeps a browser or a game engine's helpers visible
+# without turning the row into a stripe of 0.1 GB slivers.
+PROCESS_SLICE_FLOOR = 500 * MIB
 
 # Per-process VRAM is the driver's account of one process; the adapter counters
 # are the card's. A healthy driver keeps the two within a few percent, so rows
@@ -1492,7 +1494,7 @@ def owner_map_tiles(rows, *, vram_total=None, vram_used=None,
 
     Returns the same tile dictionary as `memory_map_tiles`, plus a
     ``vram_slices`` list that the memory map draws instead of its model-specific
-    segments. Every process holding at least ``floor`` (a gigabyte) is named in
+    segments. Every process holding at least ``floor`` (500 MB) is named in
     its own slice; the rest share one grey "Other apps" block, so the bar never
     ends in an unexplained remainder. The largest holder is always named, which
     keeps an idle desktop reading ``dwm.exe`` instead of dissolving into
@@ -5799,7 +5801,7 @@ class MainWindow(QMainWindow):
     def _owner_map(self, snap: dict) -> tuple[dict | None, str]:
         """The card broken up by owner when no model holds it.
 
-        Every process over a gigabyte is named in its own slice; the long tail
+        Every process over 500 MB is named in its own slice; the long tail
         is one grey "Other apps" block, so the row never ends in an anonymous
         remainder that reads as a second, unexplained category.
         """
