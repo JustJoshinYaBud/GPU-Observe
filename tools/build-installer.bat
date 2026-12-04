@@ -15,6 +15,18 @@ if not exist "dist\GPU-Observe.exe" (
     exit /b 1
 )
 
+rem Skip when the EXE has not changed since the Setup EXE was built: Inno has no
+rem incremental mode, and a no-change build does not need to spend its ~5 s
+rem re-packing an identical 39 MB payload. GPU_OBSERVE_FORCE_INSTALLER=1 builds
+rem regardless.
+if not defined GPU_OBSERVE_FORCE_INSTALLER (
+    powershell -NoProfile -Command "$exe = Get-Item 'dist\GPU-Observe.exe'; $setups = Get-ChildItem 'dist\GPU-Observe-*-Setup.exe' -ErrorAction SilentlyContinue; if ($setups -and (($setups | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime -ge $exe.LastWriteTime)) { exit 0 } else { exit 1 }"
+    if not errorlevel 1 (
+        echo Setup EXE is up to date - skipping the installer ^(set GPU_OBSERVE_FORCE_INSTALLER=1 to force^)
+        exit /b 0
+    )
+)
+
 if defined PYTHON (
     set "PY=%PYTHON%"
 ) else (

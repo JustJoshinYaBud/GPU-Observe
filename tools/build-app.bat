@@ -34,6 +34,21 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem Skip the build when nothing it bundles has changed: PyInstaller's analysis
+rem and the single-file repack are ~30 s of single-threaded work, and an
+rem unchanged tree produces an identical EXE. The fingerprint covers the
+rem script, everything embedded via --add-data, the icon and the stamped
+rem version file. GPU_OBSERVE_FORCE_APP=1 builds regardless - and it has to be
+rem checked before the stamp, so an unchanged build does not burn a number.
+if defined GPU_OBSERVE_FORCE_APP goto :stamp
+if exist "dist\GPU-Observe.exe" if exist ".build\app-fingerprint.txt" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0app-fingerprint.ps1"
+    if not errorlevel 1 (
+        echo app is up to date - skipping the PyInstaller build ^(set GPU_OBSERVE_FORCE_APP=1 to force^)
+        goto :installer
+    )
+)
+:stamp
 rem Reserve this build's number, then write _build_stamp.py and the stamped
 rem version_info.txt that PyInstaller embeds in the EXE.
 for /f "usebackq delims=" %%b in (`%PY% tools\version.py --next-build`) do set "BUILD=%%b"
@@ -54,7 +69,7 @@ if not exist "helper\sensor-host.exe" (
     if errorlevel 1 exit /b 1
 )
 
-%PY% -m PyInstaller --noconfirm --clean --windowed --onefile --name GPU-Observe ^
+%PY% -m PyInstaller --noconfirm --windowed --onefile --name GPU-Observe ^
     --version-file ".build\version_info.txt" ^
     --icon "assets\gpu-observe.ico" ^
     --add-data "helper;helper" ^
@@ -66,12 +81,17 @@ if not exist "helper\sensor-host.exe" (
     --distpath dist --workpath build gpu_observe.py
 if errorlevel 1 exit /b 1
 
-rmdir /S /Q build 2>nul
+rem The workpath (build\) is PyInstaller's cache: keeping it turns the next
+rem build's analysis into a 1 s change check instead of a full re-scan. It is
+rem gitignored, and --clean would throw the saving away again.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0app-fingerprint.ps1" -Write
 echo.
 echo built dist\GPU-Observe.exe - %FULLVER% (build %BUILD%)
 
+:installer
 rem Every build also produces the Setup EXE, so the two artifacts always match.
-rem GPU_OBSERVE_NO_INSTALLER=1 builds the portable EXE only.
+rem GPU_OBSERVE_NO_INSTALLER=1 builds the portable EXE only - and an app that
+rem was skipped above still falls through here, so a stale Setup EXE is caught.
 if not defined GPU_OBSERVE_NO_INSTALLER (
     echo.
     call tools\build-installer.bat

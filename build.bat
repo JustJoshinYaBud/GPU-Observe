@@ -96,14 +96,18 @@ if errorlevel 1 (
     echo        Repair the Python installation, or set PYTHON to another one.
     exit /b 1
 )
-echo [2/4] Installing / checking Python dependencies ...
-%PY% -m pip install --disable-pip-version-check --quiet --upgrade pip >nul 2>nul
+echo [2/4] Checking Python dependencies ...
+rem An import probe costs ~0.3 s; pip's resolver costs seconds and needs the
+rem network, so it only runs when something is actually missing.
+%PY% -c "import PyQt6, psutil, PyInstaller, pytest, pyflakes" >nul 2>nul
+if not errorlevel 1 goto :deps_ok
 %PY% -m pip install --disable-pip-version-check --quiet -r requirements.txt pyinstaller pytest pyflakes
 if errorlevel 1 (
     echo ERROR: could not install the build dependencies.
     echo        Check your network/proxy, then run build.bat again.
     exit /b 1
 )
+:deps_ok
 
 rem --- 3. the C# collector --------------------------------------------------
 echo [3/4] Compiling the sensor helper ...
