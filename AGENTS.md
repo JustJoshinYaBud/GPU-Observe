@@ -68,33 +68,35 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 * **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
   `origin/main` is at `6ae0f3a`.
 * **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `4ba82be` (resident per-process counters, no
-  invented spill, `shared GPU memory` chart series), plus a helper rebuild after
-  each build.
+  single-instance guard) through `3edc9e2` (resident per-process counters, no
+  invented spill, `shared GPU memory` chart series, 1 GiB spill floor), plus a
+  helper rebuild after each build.
   `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
   local only. The user asked for local builds - do not push without an
   explicit request.
-* **Version:** release line `1.1`, local build **`1.1.14` (build 14)** from
-  `4ba82be`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.14-Setup.exe` both report 1.1.14. `.build-number` is
-  14, so the next local build is 15. `CHANGELOG.md` `## [Unreleased]` holds the
+* **Version:** release line `1.1`, local build **`1.1.15` (build 15)** from
+  `3edc9e2`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.15-Setup.exe` both report 1.1.15. `.build-number` is
+  15, so the next local build is 16. `CHANGELOG.md` `## [Unreleased]` holds the
   post-1.1.6 work; `## [1.1]` is still the published release body - merge or
   bump before tagging a release.
-* **Verified:** 1.1.14 renders all three tabs from the built EXE on two very
-  different machines. **NVIDIA** (RTX 4060 laptop + Intel UHD, 39 process rows,
-  COD holding the card at 76%, no model): the map sums to the card, the LLM host
-  share is the measured WDDM shared counter (0.27 GB, not the 3.09 GB the
-  estimate claimed), COD's 0.48 GB of shared memory paints amber with
-  `shared by cod.exe 0.48 GB` and no alarm (1.9 GB free), and a real spill -
-  over 1 GiB with the card out of room - still turns the number and chip red.
-  The single-instance mutex and kill-on-close helper job were tested there.
-  **AMD** (RX 7800 XT, Adrenalin 32.0.x, 27 process rows, idle desktop):
-  `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top holder,
-  `attributed 2.38 GB of 2.93 GB used`, a sliver of real shared memory and **no
-  invented spill**, and `per-process memory counters: local` in the log. That
-  machine is what proved the committed counters unusable (22.7 GB for a 130 MB
-  process, 30 GB summed against 2.9 GB in use); no LLM has been run on it yet.
-  `preflight` green: pyflakes clean, 157 tests.
+* **Verified:** all three tabs render from the built EXE on two very different
+  machines. **NVIDIA** (RTX 4060 laptop + Intel UHD, last recorded on 1.1.13,
+  39 process rows, COD holding the card at 76%, no model): the map sums to the
+  card, the LLM host share is the measured WDDM shared counter (0.27 GB, not
+  the 3.09 GB the estimate claimed), COD's 0.48 GB of shared memory paints
+  amber with `shared by cod.exe 0.48 GB` and no alarm (1.9 GB free); the
+  single-instance mutex and kill-on-close helper job were tested there. **AMD**
+  (RX 7800 XT, Adrenalin 32.0.x, re-checked on 1.1.15, 27 process rows, idle
+  desktop): `2.93 GB of 15.98 GB` on the card, `dwm.exe 0.94 GB` as the top
+  holder, `attributed 2.38 GB of 2.93 GB used`, 0.64 GB of shared memory -
+  below the 1 GiB floor, so a healthy desktop cannot alarm - and **no invented
+  spill**, with `per-process memory counters: local` in the log. That machine
+  is what proved the committed counters unusable (22.7 GB for a 130 MB process,
+  30 GB summed against 2.9 GB in use); no LLM has been run on it yet. The spill
+  alarm itself is proven by tests rather than by either run: `spill_state()`
+  needs >1 GiB host-backed **and** the card under 5% free. `preflight` green:
+  pyflakes clean, 157 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, no LLM run yet), TGI has no live feed,
   `vllm serve <repo>` (positional model id) is unparsed, the chosen GPU view is
