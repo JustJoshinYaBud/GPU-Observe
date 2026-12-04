@@ -75,25 +75,17 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
 ## Where things stand (2026-12-04)
 
-* **Published:** `v1.1.6` from `9826977` is still the latest GitHub release;
-  `origin/main` is at `6ae0f3a`.
-* **Local only (not pushed):** `55b44be` (LLM vision/draft slices, KV placement,
-  single-instance guard) through `79d1d29` (resident per-process counters, no
-  invented spill, `shared GPU memory` chart series, 1 GiB spill floor, one
-  memory map computed once and projected onto both tabs, a cache that no longer
-  resizes the model block, MoE CPU weights itemized and drawn as the model,
-  per-stage build skips, the per-process owner map with a 500 MB slice floor,
-  the Setup wizard's desktop icon on by default, the discoverability files
-  `llms.txt` / `CLAUDE.md` plus the README FAQ, the user-facing CHANGELOG
-  rewrite, and one versioned EXE per release), plus the helper binary kept
-  current with the C#.
-  `git log --oneline origin/main..HEAD` lists them; `preflight` reports them as
-  local only. The user asked for local builds - do not push without an
-  explicit request.
-* **Version:** release line `1.1`, local build **`1.1.28` (build 28)** from
-  `79d1d29`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.28-Setup.exe` both report 1.1.28. `.build-number` is
-  28, so the next local build is 29. `CHANGELOG.md` `## [Unreleased]` is empty;
+* **Published:** `v1.1.28` (tag `8d183b4`, built 1.1.28) is the latest GitHub
+  release; `origin/main` carries the same work plus the README merge and the
+  CI asset fix.
+* **Local only (not pushed):** nothing - the `55b44be`..`79d1d29` work, the
+  `v1.1.28` tag and the merge with the README commit are all on `origin`.
+  Pushing is still opt-in: the hook refuses anything without
+  `GPU_OBSERVE_PUSH_APPROVED=1`.
+* **Version:** release line `1.1`, build **`1.1.28` (build 28)** from
+  `79d1d29`, tagged `v1.1.28` at `8d183b4` and released;
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.28-Setup.exe` both report
+  1.1.28. `.build-number` is 28, so the next local build is 29. `CHANGELOG.md` `## [Unreleased]` is empty;
   the whole 1.1-line notes live in `## [1.1]`, which is the release body a
   `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -789,7 +781,10 @@ the app tick); this is a collector gap, not a UI/render bug.
   `GPU-Observe-<version>.<build>.exe` (the only EXE - the Setup EXE is still
   built and verified but no longer attached), `install/install.ps1`, `LICENSE`.
   The updater and the script installer look for the versioned name and fall back
-  to the old unversioned `GPU-Observe.exe` for earlier releases. The
+  to the old unversioned `GPU-Observe.exe` for earlier releases. The upload
+  step stages the portable under `dist/release/` first, so the Setup EXE cannot
+  be swept up by the glob (the first v1.1.28 run attached it; the extra asset
+  was deleted from the release). The
   release body is the matching `## [<version>]` section of CHANGELOG.md
   (extracted by a workflow step into `release-notes.md`), and the title is
   `GPU Observe <tag>`. Bump `APP_VERSION`, `version_info.txt` and CHANGELOG
