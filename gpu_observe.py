@@ -343,6 +343,27 @@ def normalize_process_vram(processes: list, adapter_used) -> tuple[list, bool]:
     return rows, corrected
 
 
+def llm_tiles_match_card(tiles: dict | None, vram_bytes) -> bool:
+    """Can the LLM memory map stand in for what the card measures?
+
+    The LLM tiles are built from the model's file size and the loader's flags -
+    where the model was *meant* to go. The card reports where it ended up. They
+    agree whenever the model fits, which is the common case and keeps the map's
+    weights / vision / draft / KV split. They disagree when the model is bigger
+    than the card: a 19.7 GB model was drawn as a 15.98 GB block, "100% used"
+    with no free space and no room for the 2.4 GB that dwm and friends really
+    hold, while the driver measured 12.5 GB for that process. Then the measured
+    figure has to win and the map says what the card says.
+    """
+    if not tiles:
+        return False
+    vram = float(vram_bytes or 0)
+    if vram <= 0:
+        return True                      # nothing to check the tiles against
+    mapped = float(tiles.get("weights_vram") or 0) + float(tiles.get("kv_vram") or 0)
+    return abs(mapped - vram) <= max(256 * MIB, 0.1 * vram)
+
+
 # Sample interval until the user picks one. 0.1 s is the floor (the helper's own
 # minimum); anything faster only makes the process counters lag behind the UI.
 DEFAULT_INTERVAL = 0.25
@@ -5175,10 +5196,17 @@ class MainWindow(QMainWindow):
         system = self.last_payload.get("system") or {}
         top_llm = top.get("llm") or {}
         llm_tiles = getattr(self, "_llm_tiles", None)
-        if (top_llm and llm_tiles
-                and getattr(self, "_llm_tiles_pid", None) == top.get("pid")):
+        model = (top_llm.get("models") or [{}])[0] if top_llm else {}
+        model_name = str(model.get("name") or "")
+        model_total = float(model.get("size_bytes") or 0)
+        if (top_llm and getattr(self, "_llm_tiles_pid", None) == top.get("pid")
+                and llm_tiles_match_card(llm_tiles, dedicated)):
             # Reuse the LLM map: it already separates model spill (weights on
-            # CPU) from KV spill (--no-kv-offload or measured shared pages).
+            # CPU) from KV spill (--no-kv-offload or measured shared pages) -
+            # but only while its blocks agree with what the card measures. A
+            # model bigger than the card is drawn from its file size there, and
+            # that made a 19.7 GB model a 15.98 GB block with "100% used", no
+            # free space and nowhere for the 2.4 GB the desktop really holds.
             tiles = dict(llm_tiles)
             caption = (f"{name}: {gb(shown)} VRAM  ·  "
                        f"{getattr(self, '_llm_tiles_caption', '')}")
@@ -5194,7 +5222,8 @@ class MainWindow(QMainWindow):
                                      kv_host=shared,
                                      ram_used=system.get("ram_used") or 0,
                                      ram_total=system.get("ram_total"),
-                                     main_label=name, spill_label="shared",
+                                     main_label=model_name or name,
+                                     spill_label="shared",
                                      main_legend="VRAM used")
             if top.get("vram_unreliable"):
                 # the driver's figure for this process was thrown away, so there
@@ -5203,6 +5232,10 @@ class MainWindow(QMainWindow):
                            f"  ·  {gb(used_vram)} used in total")
             else:
                 caption = f"{name}: {gb(shown)} VRAM"
+                if model_name and model_total:
+                    # the block can only carry the resident part, so name the
+                    # whole model next to it - the rest is on the row below
+                    caption += f" of {model_name} {gb(model_total)}"
                 if vision_total > 0:
                     caption += f"  ·  {gb(vision_total)} vision"
                 if shared > 64 * MIB:

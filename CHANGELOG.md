@@ -34,6 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ⚠ warning are what mark it, not a recolour.
 
 ### Fixed
+- **VRAM Insights follows the card, not the loader's plan.** When the biggest
+  holder was a model, the map reused the LLM tiles - and those are sized from
+  the model's *file*, so a 19.71 GB model on a 16 GB card was drawn as a
+  15.98 GB block labelled `100% used`, with no free space and nowhere for the
+  2.38 GB that dwm, Steam and friends really held, while the driver measured
+  12.52 GB for that process. The process rows were right the whole time; the
+  bar was the thing that lied. `llm_tiles_match_card()` now hands the map over
+  to the measured figures when the tiles and the card disagree by more than 10%
+  (or 256 MiB); when they agree the weights / vision / draft / KV split stays.
+  The block is labelled with the model name and the caption puts the whole
+  model beside the resident part: `12.52 GB VRAM of Qwen3.6-35B-A3B 19.71 GB ·
+  10.14 GB in system RAM`.
 - **Per-process VRAM is read from the resident counters, so AMD cards stop
   inventing VRAM and spills.** The helper summed
   `\GPU Process Memory(*)\Dedicated Usage`, which counts bytes a process has

@@ -20,7 +20,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 157, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 158, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -47,7 +47,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   157 tests. Green, or stop and read the named files.
+   158 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -96,7 +96,7 @@ interactive app first: the single-instance mutex refuses `--shot` while it runs.
   30 GB summed against 2.9 GB in use); no LLM has been run on it yet. The spill
   alarm itself is proven by tests rather than by either run: `spill_state()`
   needs >1 GiB host-backed **and** the card under 5% free. `preflight` green:
-  pyflakes clean, 157 tests.
+  pyflakes clean, 158 tests.
 * **Open threads:** no code signing (SmartScreen on first run), AMD validated
   on one card only (RX 7800 XT, no LLM run yet), TGI has no live feed,
   `vllm serve <repo>` (positional model id) is unparsed, the chosen GPU view is
@@ -297,8 +297,14 @@ DATA {"time":ms,
   For an LLM top process it reuses the tiles computed by
   `_update_llm_insights` (`self._llm_tiles`), so the model name, Vision, draft
   model and KV cache keep the same labels and colours there too instead of one
-  undifferentiated "shared" block. It needs no model, so the tab is never
-  blank.
+  undifferentiated "shared" block - but only while those tiles add up to what
+  the card measures (`llm_tiles_match_card`, 10% or 256 MiB). The LLM tiles are
+  sized from the model *file*, so a 19.71 GB model on a 16 GB card was drawn as
+  a 15.98 GB block at "100% used", with no free space and no room for the
+  2.38 GB that dwm, Steam and friends really held. When they disagree the map
+  switches to the measured block, labels it with the model name, and the
+  caption names the whole model next to the resident part. It needs no model,
+  so the tab is never blank.
 * **Model details live at the bottom of LLM Insights**, below a vertical
   splitter (`charts + memory map` above, `model_page` below, 2:2 stretch). The
   old `SegmentBar` and its legend are gone - the two capacity bars already show
@@ -729,7 +735,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 157 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 158 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -749,7 +755,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 157 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 158 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

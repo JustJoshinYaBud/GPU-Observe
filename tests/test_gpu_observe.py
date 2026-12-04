@@ -1342,3 +1342,24 @@ def test_the_map_never_sheds_a_block_past_the_card():
     assert t["ram_weights"] == 0
     assert abs(t["ram_kv"] - 0.006) < 1e-9
     assert abs(t["free_vram"]) < 1e-9
+
+
+def test_the_llm_map_only_stands_in_while_it_matches_the_card():
+    """Replay of a 19.71 GB model on a 16 GB card, fully loaded.
+
+    The LLM tiles size the model block from the file, so they drew it as
+    15.98 GB - the whole card, "100% used" - while the driver measured 12.52 GB
+    for the process and dwm/Steam/iCUE held another 2.39 GB. The tiles must not
+    stand in for the card's own numbers unless they add up to them.
+    """
+    G = gpu_observe.GIB
+    overshoot = {"weights_vram": 15.98 * G, "kv_vram": 0.0, "weights_cpu": 3.73 * G}
+    assert gpu_observe.llm_tiles_match_card(overshoot, 12.52 * G) is False
+
+    # a model that fits: tiles and driver agree, so keep the weight/KV split
+    fitting = {"weights_vram": 11.84 * G, "kv_vram": 0.68 * G}
+    assert gpu_observe.llm_tiles_match_card(fitting, 12.52 * G) is True
+
+    # no measurement to check against (or no tiles): behave predictably
+    assert gpu_observe.llm_tiles_match_card(fitting, 0) is True
+    assert gpu_observe.llm_tiles_match_card(None, 12.52 * G) is False
