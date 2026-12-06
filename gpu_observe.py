@@ -461,13 +461,15 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
 
     - ``vram_bytes`` is the process's resident block (Local Usage) and
       ``shared_bytes`` its host-backed block (Non Local Usage);
-    - the weights claim their file size first and the cache takes the room left,
-      capped at its reservation: occupancy moves with every prompt, allocation
-      does not, so a filling context cannot resize the model block. KV that is
-      in use but has no resident slice is host-backed (GPU-accessible RAM);
-    - whatever of the model did not fit is host-backed, named after the model,
-      and any host-backed bytes the plan cannot explain stay grey as the
-      process's own runtime (staging heaps, command buffers).
+    - the KV cache *in use* (``kv_used``, measured from ``/slots``) claims its
+      bytes first, resident then host, so the cache is always visible even when
+      the weights fill the card (a MoE file bigger than the VRAM). Only the
+      in-use portion is drawn - the reserved pool (``kv_pool``) is a fact in
+      the caption, not a bar slice, because untouched pages cost no VRAM. The
+      weights fill whatever the cache leaves, capped at their file size, and
+      whatever did not fit is host-backed, named after the model;
+    - any host-backed bytes the plan cannot explain stay grey as the process's
+      own runtime (staging heaps, command buffers).
 
     ``vram_other`` is what the rest of the desktop holds - it is measured as the
     card's own usage minus this process - and ``ram_other`` is the machine's RAM
@@ -490,16 +492,19 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     vision_gpu = min(vision_total, max(0.0, planned_gpu - draft_gpu))
     text_gpu = max(0.0, planned_gpu - draft_gpu - vision_gpu)
 
-    # The weights claim their file size first; the cache takes the room that is
-    # left, capped at its reservation. Neither figure reads kv_used: the
-    # *allocation* is what competes for VRAM, while occupancy rises with every
-    # prompt. Splitting by occupancy made the model block shrink from ~11.8 GB
-    # to ~8 GB as the context filled - a file on disk does not do that, and on a
-    # card this full the cache has no room of its own anyway.
-    weights_resident = min(planned_gpu, resident)
-    room = max(0.0, resident - weights_resident)
-    kv_vram = min(kv_pool or kv_used, room) if kv_in_vram else 0.0
-    runtime_vram = max(0.0, resident - weights_resident - kv_vram)
+    # KV-in-use is a measured fact (from /slots): the tokens the server is
+    # actually caching. It claims its bytes first, so the cache is always
+    # visible even when the weights fill the card - the MoE case, where the
+    # file is bigger than the VRAM and a "weights first" split left the cache
+    # with nothing to draw. Only the in-use portion is drawn: untouched pool
+    # pages cost no VRAM, so the reserved pool (kv_pool) stays a fact in the
+    # caption, not a bar slice. The weights fill whatever the cache leaves,
+    # capped at their file size (a file on disk does not grow).
+    kv_vram = min(kv_used, resident) if kv_in_vram else 0.0
+    kv_host = min(max(0.0, kv_used - kv_vram), host)
+
+    weights_resident = max(0.0, min(planned_gpu, resident - kv_vram))
+    runtime_vram = max(0.0, resident - kv_vram - weights_resident)
     scale = (weights_resident / planned_gpu) if planned_gpu else 0.0
     text_vram = text_gpu * scale
     vision_vram = vision_gpu * scale
@@ -510,17 +515,10 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     weights_host = max(0.0, weights_total - weights_resident - weights_cpu)
     # The model's own bytes in system RAM: the layers the loader planned onto
     # the CPU (including --n-cpu-moe's experts) plus whatever spilled. Capped at
-    # the measured host-backed block, because a plan can over-commit and the
-    # measurement is the fact.
-    model_ram = min(weights_cpu + weights_host, host)
-    # KV that is in use but has no resident slice is GPU-accessible system RAM:
-    # the cache grew past the card, it did not evict the weights to get there.
-    # Cap it at what the driver actually backs with RAM too: a KV estimate can
-    # over-report (slots sharing a prefix, a reserved pool), and a 265 MB shared
-    # block must never be drawn as 1.44 GB of KV in system RAM.
-    kv_host = min(max(0.0, kv_used - min(kv_used, kv_vram)),
-                  max(0.0, host - model_ram))
-    host_runtime = max(0.0, host - model_ram - kv_host)
+    # the measured host-backed block left after the cache, because a plan can
+    # over-commit and the measurement is the fact.
+    model_ram = min(weights_cpu + weights_host, max(0.0, host - kv_host))
+    host_runtime = max(0.0, host - kv_host - model_ram)
 
     used = max(0.0, float(vram_used or 0))
     boundary = float(vram_total) if vram_total else None
@@ -2633,13 +2631,14 @@ def map_gpu_payload(gpu: dict) -> dict:
         if key not in values and isinstance(sensor.get("value"), (int, float)):
             values[key] = float(sensor["value"])
 
-    def number(stype: str, *names: str):
+    def number(stype: str, *names: str, strict: bool = False):
         for candidate in names:
             if (stype, candidate) in values:
                 return values[(stype, candidate)]
-        for (kind, _name), value in values.items():
-            if kind == stype:
-                return value
+        if not strict:
+            for (kind, _name), value in values.items():
+                if kind == stype:
+                    return value
         return None
 
     fan_rpm = None
@@ -2679,7 +2678,11 @@ def map_gpu_payload(gpu: dict) -> dict:
         "mem_clock": number("Clock", "GPU Memory"),
         "fan_rpm": fan_rpm,
         "hot_spot": number("Temperature", "GPU Hot Spot"),
-        "mem_temp": number("Temperature", "GPU Memory Junction"),
+        # strict: a card without a memory sensor must show "--", never borrow
+        # the core temperature - the fallback below returns the *first* sensor
+        # of a type, which is the core on every AMD card.
+        "mem_temp": number("Temperature", "GPU Memory Junction", "GPU Memory",
+                           strict=True),
         "video_load": number("Load", "GPU Video Engine"),
         "bus_load": number("Load", "GPU Bus"),
         "compute_load": compute_load,
@@ -4289,8 +4292,10 @@ class MemoryMap(QWidget):
             if runtime_vram > 0:
                 vram_segments.append((runtime_vram, SEG_ACTIVATION,
                                       f"Runtime buffer {gb(runtime_vram)}", True))
+        # The KV-in-use total is a fact (from /slots); where it lives - VRAM vs
+        # RAM - is derived, so the slice carries an estimate marker.
         vram_segments += [
-            (kv, SEG_KV, f"KV cache {gb(kv)}", True),
+            (kv, SEG_KV, f"\u2248 KV cache {gb(kv)}", True),
             (tiles.get("vram_other", 0), other_colour,
              f"{other_text} {gb(tiles.get('vram_other', 0))}", runtime_other),
             (tiles["free_vram"], "#22252c", f"free {gb(tiles['free_vram'])}", False),
@@ -4313,7 +4318,7 @@ class MemoryMap(QWidget):
         ram_vision = tiles.get("ram_vision", 0.0)
         ram_text = tiles.get("ram_text", tiles["ram_weights"])
         ram_segments = [
-            (tiles["ram_kv"], kv_colour, f"{kv_text} {gb(tiles['ram_kv'])}", True),
+            (tiles["ram_kv"], kv_colour, f"\u2248 {kv_text} {gb(tiles['ram_kv'])}", True),
         ]
         if ram_vision > 0:
             ram_segments.append((ram_vision, SEG_VISION,
