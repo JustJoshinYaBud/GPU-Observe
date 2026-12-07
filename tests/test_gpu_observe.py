@@ -1810,3 +1810,39 @@ def test_weights_card_total_never_invents_bytes_on_a_full_card():
         weights_card_total=10.0 * G)
     assert big["text_vram"] <= 8.0 * G + 1e-9
     assert abs(big["vram_runtime"] - 2.0 * G) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Process-table sorting (VRAM Insights)
+# ---------------------------------------------------------------------------
+
+def test_proc_sort_key_sorts_numbers_as_numbers():
+    procs = [
+        {"pid": 100, "name": "Chrome.exe", "kind": "browser",
+         "vram_bytes": 2 * 2**30, "shared_bytes": 0, "gpu_pct": 5},
+        {"pid": 9, "name": "dwm.exe", "kind": "compositor",
+         "vram_bytes": 1 * 2**30, "shared_bytes": 0, "gpu_pct": 2},
+        {"pid": 50, "name": "game.exe", "kind": "app",
+         "vram_bytes": 6 * 2**30, "shared_bytes": 0, "gpu_pct": 80},
+    ]
+    # numeric columns sort by the number, not the display string
+    by_vram = sorted(procs, key=lambda p: gpu_observe.proc_sort_key(p, 3))
+    assert [p["name"] for p in by_vram] == ["dwm.exe", "Chrome.exe", "game.exe"]
+    # 10 GB must sort above 9 GB (the display string would put "10" below "9")
+    big = [{"vram_bytes": 10 * 2**30}, {"vram_bytes": 9 * 2**30}]
+    big.sort(key=lambda p: gpu_observe.proc_sort_key(p, 3), reverse=True)
+    assert big[0]["vram_bytes"] == 10 * 2**30
+
+
+def test_proc_sort_key_sorts_text_and_pid():
+    procs = [
+        {"pid": 100, "name": "Chrome.exe", "kind": "browser"},
+        {"pid": 9, "name": "dwm.exe", "kind": "compositor"},
+        {"pid": 50, "name": "game.exe", "kind": "app"},
+    ]
+    by_name = sorted(procs, key=lambda p: gpu_observe.proc_sort_key(p, 1))
+    assert [p["name"] for p in by_name] == ["Chrome.exe", "dwm.exe", "game.exe"]
+    by_kind = sorted(procs, key=lambda p: gpu_observe.proc_sort_key(p, 2))
+    assert [p["kind"] for p in by_kind] == ["app", "browser", "compositor"]
+    by_pid = sorted(procs, key=lambda p: gpu_observe.proc_sort_key(p, 0))
+    assert [p["pid"] for p in by_pid] == [9, 50, 100]

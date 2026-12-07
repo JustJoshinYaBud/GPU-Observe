@@ -2142,6 +2142,28 @@ def aggregate_pcie(items: list) -> dict:
     return {"rx_mbps": sum(rx) if rx else None, "tx_mbps": sum(tx) if tx else None}
 
 
+def proc_sort_key(proc: dict, col: int):
+    """Sort value for one process-table column (0=PID..5=GPU).
+
+    Numeric columns return the number, so 6 GB sorts above 10 GB - sorting the
+    displayed text ("6.00 GB" vs "10.20 GB") would put 10 first. Text columns
+    are case-folded.
+    """
+    if col == 0:
+        return proc.get("pid") or 0
+    if col == 1:
+        return (proc.get("name") or "").lower()
+    if col == 2:
+        return (proc.get("kind") or "").lower()
+    if col == 3:
+        return proc.get("vram_bytes") or 0
+    if col == 4:
+        return proc.get("shared_bytes") or 0
+    if col == 5:
+        return proc.get("gpu_pct") or 0
+    return ""
+
+
 def merge_processes(lists: list) -> list:
     """Add a process's VRAM across adapters; one row per pid."""
     merged: dict = {}
@@ -4517,8 +4539,15 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.proc_caption)
 
         self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(
-            ["PID", "Process", "Kind", "VRAM", "Shared", "GPU", "Models / contents"])
+        self._proc_headers = ["PID", "Process", "Kind", "VRAM", "Shared", "GPU",
+                              "Models / contents"]
+        # Sorting is manual: the table is live-updated in place, and Qt's
+        # built-in sorting re-sorts on every setText, which scrambles the
+        # row-index writes the updater relies on. We sort the data list and
+        # draw the arrow in the header label ourselves.
+        self._sort_col = 3            # VRAM - the old fixed default
+        self._sort_desc = True
+        self.table.setHorizontalHeaderLabels(self._proc_headers)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
@@ -4535,9 +4564,11 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(1, 220)
         head.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         head.setHighlightSections(False)
+        head.sectionClicked.connect(self._on_proc_header_clicked)
         self.table.itemSelectionChanged.connect(self._on_proc_selected)
         self.table.cellDoubleClicked.connect(self._on_proc_activated)
         lay.addWidget(self.table, 1)
+        self._update_sort_indicator()
 
         self.proc_detail = QLabel(
             "Click a row for its full breakdown · double-click an LLM row to open its model")
@@ -4913,7 +4944,6 @@ class MainWindow(QMainWindow):
         if self.view is not None:
             view_groups = [g for g in self.groups if g["id"] == self.view] or self.groups
         combined = merge_cards([card for group in view_groups for card in group["cards"]])
-        everywhere = merge_cards(adapters)      # LLM + model are server-wide
 
         snap, sensors, pcie = combined["snap"], combined["sensors"], combined["pcie"]
         self._view_snap, self._view_sensors = snap, sensors
@@ -4931,9 +4961,9 @@ class MainWindow(QMainWindow):
         self._apply_brand()
         self._update_cards(snap, sensors, pcie)
         self._update_charts(view_groups, system)
-        self._compute_memory_map(snap, everywhere["snap"])
-        self._update_model(everywhere["snap"])
-        self._update_llm_insights(everywhere["snap"])
+        self._compute_memory_map(snap)
+        self._update_model(snap)
+        self._update_llm_insights(snap)
         self._update_processes(snap)
         self._update_info_caption(snap, sensors, pcie, system)
 
@@ -5142,11 +5172,13 @@ class MainWindow(QMainWindow):
                            for p in (entry["snap"].get("processes") or []))
         used_total = 0.0
         capacity = 0.0
+        card_capacity = 0.0      # the largest single card, for the chart axis
         for entry in entries:
             entry_used, entry_total = self._memory_totals(entry["snap"],
                                                          entry["sensors"])
             used_total += float(entry_used or 0)
             capacity += float(entry_total or 0)
+            card_capacity = max(card_capacity, float(entry_total or 0))
         # a spill needs a sizeable host-backed block *and* a card with no room
         self._mem_spill = spill_state(
             shared_total,
@@ -5237,7 +5269,11 @@ class MainWindow(QMainWindow):
                 memory_values[entry["label"]] = (used / GIB) if used else None
             memory_values[SHARED_SERIES] = (shared_total / GIB) if shared_total else None
             self.chart_mem.push_values(memory_values)   # one call: all series aligned
-            self.chart_mem.fixed_max = max(1.0, max(capacity, shared_total) / GIB)
+            # Each series is one card, so the axis is that card's capacity - not
+            # the sum. Summing it left both cards' lines at half height on a
+            # fully loaded pair. The shared series (summed across cards) still
+            # gets room if it exceeds one card.
+            self.chart_mem.fixed_max = max(1.0, max(card_capacity, shared_total) / GIB)
             self.chart_mem.set_warning("⚠ Warning: VRAM capacity exceeded"
                                        if self._mem_spill else "")
 
@@ -5367,16 +5403,16 @@ class MainWindow(QMainWindow):
                 "server": server,
                 "model": model}
 
-    def _compute_memory_map(self, snap: dict, everywhere: dict) -> None:
+    def _compute_memory_map(self, snap: dict) -> None:
         """Build both tabs' maps once per payload, from the same builders.
 
         Every total is a measurement: the subject's resident block (Local
         Usage), its host-backed block (Non Local Usage), the card's own usage,
         the machine's RAM. A model's file size and loader flags only decide what
         the resident bytes are *called* - which slice is weights, which is the
-        KV cache - never how much of the card they take. The VRAM tab's subject
-        is the frame it describes (the selected card); the LLM tab's is the
-        model, which is server-wide, so with one card the two are the same map.
+        KV cache - never how much of the card they take. Both tabs draw the map
+        for the selected view: a single card shows that card's share of the
+        model, and All GPUs shows the merged frame.
         """
         if snap.get("processes"):
             self._ever_processes = True
@@ -5388,13 +5424,15 @@ class MainWindow(QMainWindow):
             sensors = self._view_sensors or {}
             self._vram_map_tiles, self._vram_map_caption = self._pending_map(
                 sensors.get("mem_used"), sensors.get("mem_total"), snap.get("gpu"))
-        llm_procs = [p for p in (everywhere.get("processes") or []) if p.get("llm")]
+        # The LLM tab draws the model on the selected view's frame, exactly like
+        # the VRAM tab: picking a card shows its share, All GPUs shows the merge.
+        llm_procs = [p for p in (snap.get("processes") or []) if p.get("llm")]
         if llm_procs:
             proc = max(llm_procs, key=lambda p: (p.get("vram_bytes") or 0)
                        + (p.get("shared_bytes") or 0))
             inputs = self._llm_model_inputs(proc)
             if inputs["layers"] and (inputs["weights_bytes"] or inputs["kv_pool"]):
-                self._llm_map_tiles, self._llm_map_caption = self._model_map(proc, everywhere)
+                self._llm_map_tiles, self._llm_map_caption = self._model_map(proc, snap)
                 return
         self._llm_map_tiles, self._llm_map_caption = None, ""
 
@@ -5553,9 +5591,37 @@ class MainWindow(QMainWindow):
         """Project the shared computation: one map, drawn the same on both tabs."""
         self.vram_map.set_map(self._vram_map_tiles, self._vram_map_caption)
 
+    # -- process-table sorting ---------------------------------------------
+    def _on_proc_header_clicked(self, col: int) -> None:
+        """Sort the process table by ``col``; re-clicking a column flips it."""
+        if col == self._sort_col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col = col
+            # numeric columns open biggest-first; text columns A-Z
+            self._sort_desc = col in (0, 3, 4, 5)
+        self._update_sort_indicator()
+        self._table_pids = None          # force a rebuild on the next update
+        if getattr(self, "_view_snap", None) is not None:
+            self._update_processes(self._view_snap)
+
+    def _update_sort_indicator(self) -> None:
+        """Show the sort column + direction in the header label."""
+        arrow = " ▼" if self._sort_desc else " ▲"
+        for i, base in enumerate(self._proc_headers):
+            item = self.table.horizontalHeaderItem(i)
+            if item is not None:
+                item.setText(base + (arrow if i == self._sort_col else ""))
+
+    def _proc_sort_key(self, proc: dict):
+        """The value the table sorts by for the current sort column."""
+        if self._sort_col == 6:
+            return self._proc_detail(proc).lower()
+        return proc_sort_key(proc, self._sort_col)
+
     def _update_processes(self, snap: dict) -> None:
         procs = list(snap.get("processes") or [])
-        procs.sort(key=lambda p: (p.get("vram_bytes") or 0), reverse=True)
+        procs.sort(key=self._proc_sort_key, reverse=self._sort_desc)
         self._update_vram_map()
         used, total = self._memory_totals(snap, self._view_sensors)
 

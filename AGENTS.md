@@ -441,13 +441,17 @@ DATA {"time":ms,
   that does not fit is dropped, not clamped, so a stale position cannot strand
   the window off-screen. The same ini that carries `interval`.
 * The card strip is hidden on the Info tab (it would duplicate the charts).
-* LLM Insights and the VRAM-Insights model section are **server-wide** (merged
-  across adapters) and **vendor-neutral**: they come from the server's command line (psutil), the GGUF
-  header on disk, the WDDM per-process counters and the server's own `/slots`
-  (llama.cpp family) or `/metrics` (vLLM) over
-  HTTP. No vendor tool or driver library is involved, so an AMD card running a
-  ROCm/Vulkan/CUDA llama-server fills them in identically; only the Info tab's
+* LLM Insights is **vendor-neutral** - it comes from the server's command line
+  (psutil), the GGUF header on disk, the WDDM per-process counters and the
+  server's own `/slots` (llama.cpp family) or `/metrics` (vLLM) over HTTP. No
+  vendor tool or driver library is involved, so an AMD card running a
+  ROCm/Vulkan/CUDA llama-server fills it in identically; only the Info tab's
   device sensors (LHM → ADL/IGCL/NVAPI) are vendor-dependent.
+* **Both memory maps follow the selected view.** The LLM Insights map and the
+  VRAM-Insights model section use the same frame as the rest of the UI: pick one
+  card and the bars show that card's share of the model; pick *All GPUs* and
+  they show the merged frame. (The server gauges above the LLM map - KV %, tok/s,
+  slots - stay server-wide facts, because there is one server.)
 
 ## Gotchas (ranked by how likely they are to bite)
 
