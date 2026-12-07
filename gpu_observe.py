@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import csv
 import json
 import os
 import psutil
@@ -38,6 +37,15 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+
+import modules  # vendor profiles: modules/{nvidia,amd,intel}.py + registry
+# The vendor-agnostic primitives the samplers share live in the framework; the
+# monolith imports them back so they are defined exactly once.
+from modules.base import (DISCRETE_VRAM, INTEGRATED_VRAM, IS_WINDOWS, MIB,
+                          NO_WINDOW, norm_name)
+# The vendor CLI reference tools (NvidiaSmi/AmdSmi/IntelIgpu) live in the vendor
+# modules; the worker drives them through the registry (modules.samplers()) and
+# never names one. See modules/{nvidia,amd,intel}.py for the classes themselves.
 
 try:
     from PyQt6.QtCore import (Qt, QByteArray, QPointF, QRectF, QSettings, QSize,
@@ -109,9 +117,6 @@ def build_stamp() -> str:
 
 
 UPDATE_API = "https://api.github.com/repos/{repo}/releases/latest"
-
-IS_WINDOWS = sys.platform == "win32"
-NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 
 # ---------------------------------------------------------------------------
@@ -349,8 +354,9 @@ def install_crash_handler() -> None:
     threading.excepthook = thread_hook
 
 
+# GIB/KIB are display-only (the charts); MIB - the unit the vendor CLIs report
+# memory in - lives in modules/base.py, shared with the samplers.
 GIB = float(1 << 30)
-MIB = float(1 << 20)
 KIB = float(1 << 10)
 
 # How much system-backed GPU memory counts as a spill. WDDM keeps a surprising
@@ -449,7 +455,8 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
                          main_label="Model", draft_label="Draft model",
                          main_legend=None, vision_legend=None, draft_legend=None,
                          spill_label="KV cache", spill_legend="KV cache",
-                         other_kind="apps") -> dict:
+                         other_kind="apps",
+                         weights_card_total=None) -> dict:
     """Tile the model's memory from what the card measures, not what was planned.
 
     ``memory_map_tiles`` models the loader's plan: a model file, a ``-ngl``
@@ -469,7 +476,14 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
       weights fill whatever the cache leaves, capped at their file size, and
       whatever did not fit is host-backed, named after the model;
     - any host-backed bytes the plan cannot explain stay grey as the process's
-      own runtime (staging heaps, command buffers).
+      own runtime (staging heaps, command buffers);
+    - ``weights_card_total`` is the resident bytes of the whole server, summed
+      over every adapter. One process's VRAM spans every card it is on, so the
+      model file is the *server's* total: each card's map distributes it by the
+      share of that total this process's resident block holds, and only claims
+      its file share as "weights" - the rest of its resident bytes are the
+      process's own runtime. Without it (the combined view, one adapter) the
+      block stays at the file size.
 
     ``vram_other`` is what the rest of the desktop holds - it is measured as the
     card's own usage minus this process - and ``ram_other`` is the machine's RAM
@@ -505,6 +519,22 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
 
     weights_resident = max(0.0, min(planned_gpu, resident - kv_vram))
     runtime_vram = max(0.0, resident - kv_vram - weights_resident)
+    # One process's VRAM spans every card the model is on, so the file is the
+    # server's total, not one card's. When the caller passes the server-wide
+    # resident total, this card's model block is its measured share of the file
+    # (by the share of that total the resident block holds); the rest of the
+    # resident bytes are the process's own runtime, not more model.
+    card_total = max(0.0, float(weights_card_total or 0.0))
+    if card_total > 0.0:
+        # Each card's model block is capped at its share of the server's
+        # resident total (resident / card_total, the loader's GPU-side weights
+        # plan scaled by that share). The share is measured from the driver's
+        # per-process Local Usage, so the split follows the real placement;
+        # the cap is a ceiling - a card whose block IS the model keeps it all.
+        share = min(1.0, resident / card_total)
+        weights_resident = max(0.0, min(weights_resident,
+                                         planned_gpu * share))
+        runtime_vram = max(0.0, resident - kv_vram - weights_resident)
     scale = (weights_resident / planned_gpu) if planned_gpu else 0.0
     text_vram = text_gpu * scale
     vision_vram = vision_gpu * scale
@@ -573,11 +603,6 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
 # Sample interval until the user picks one. 0.1 s is the floor (the helper's own
 # minimum); anything faster only makes the process counters lag behind the UI.
 DEFAULT_INTERVAL = 0.25
-
-SMI_QUERY = "name,driver_version,memory.total,memory.used," \
-                  "utilization.gpu,utilization.memory,temperature.gpu," \
-                  "power.draw,power.limit,clocks.sm,clocks.mem,fan.speed," \
-                  "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current"
 
 
 def gb(value, digits: int = 2) -> str:
@@ -861,27 +886,6 @@ def windows_driver_version(adapter_name: str) -> str:
     return match_driver_version(adapter_name, entries)
 
 
-def find_nvidia_smi() -> str:
-    """Locate nvidia-smi, working around WOW64's System32 -> SysWOW64 redirection."""
-    candidates = []
-    if IS_WINDOWS:
-        system_root = os.environ.get("SystemRoot", r"C:\Windows")
-        program_files = os.environ.get("ProgramW6432") or os.environ.get(
-            "ProgramFiles", r"C:\Program Files"
-        )
-        candidates += [
-            os.path.join(system_root, "Sysnative", "nvidia-smi.exe"),
-            os.path.join(system_root, "System32", "nvidia-smi.exe"),
-            os.path.join(program_files, "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"),
-        ]
-    if found := shutil.which("nvidia-smi"):
-        candidates.insert(0, found)
-    for candidate in candidates:
-        if candidate and os.path.exists(candidate):
-            return candidate
-    return "nvidia-smi"
-
-
 def app_dir() -> str:
     """Folder the app runs from (frozen build or source checkout)."""
     if getattr(sys, "frozen", False):
@@ -900,32 +904,27 @@ def icon_path() -> str | None:
     return None
 
 
-def norm_name(text: str) -> str:
-    """Loose model-name key, so helper and DXGI names still compare equal."""
-    low = (text or "").lower()
-    for junk in ("(r)", "(tm)", "nvidia", "geforce", "amd", "radeon", "intel",
-                 "graphics", "laptop gpu", "series"):
-        low = low.replace(junk, " ")
-    return re.sub(r"[^a-z0-9]+", "", low)
-
-
 def adapter_vendor(vendor_id: int) -> str:
-    return {4318: "nvidia", 4098: "amd", 5140: "amd", 32902: "intel"}.get(vendor_id, "")
+    """PCI vendor id -> brand key, from the vendor registry (modules/)."""
+    profile = modules.profile_for_vendor_id(int(vendor_id))
+    return profile.key if profile else ""
 
 
-# Card-maker colours, lightened just enough to read on the #131418 panels
-# (the raw brand reds/blues sit below 4.5:1 contrast there).
-BRAND_COLORS = {"nvidia": "#76b900", "amd": "#f05252", "intel": "#2f8fe0"}
+# Card-maker colours come from the vendor modules (modules/nvidia.py etc.),
+# lightened just enough to read on the #131418 panels (the raw brand
+# reds/blues sit below 4.5:1 contrast there).
+BRAND_COLORS = modules.colors()
 BRAND_NEUTRAL = "#cbd5e1"        # "MIXED" / unknown
 
 
 def brand_of(name: str) -> str:
-    low = (name or "").lower()
-    if "amd" in low or "radeon" in low:
-        return "amd"
-    if "intel" in low or "arc" in low:
-        return "intel"
-    return "nvidia"
+    """Which maker an adapter name belongs to; unknown names read as nvidia.
+
+    The keyword tables live in the vendor modules, so a new brand is a new
+    module - this function never changes.
+    """
+    profile = modules.profile_for_name(name or "")
+    return profile.key if profile else "nvidia"
 
 
 def brand_color(name: str) -> str:
@@ -2027,36 +2026,16 @@ def list_adapters() -> list:
     return []
 
 
-INTEGRATED_VRAM = 1 << 30        # a "card" below this is sharing system RAM
-DISCRETE_VRAM = 3 << 29          # 1.5 GiB of dedicated VRAM
-
-
 def gpu_kind(name: str, vram: int = 0) -> str:
     """Is this adapter a discrete card or an integrated one?
 
     Identity beats VRAM size: an AMD APU reports a BIOS carve-out as "dedicated"
     memory, so a size-only test puts an APU next to a Radeon RX and thinks the
-    machine has two real cards. NVIDIA has no iGPUs; Intel's Arc splits into
-    discrete (A770/B580) and integrated ("Arc(TM) Graphics" on Core Ultra);
-    every other AMD Radeon without RX/Pro/Instinct is an APU part.
+    machine has two real cards. The per-brand rules live in the vendor modules
+    (modules/{nvidia,amd,intel}.py); the registry dispatches by name and falls
+    back to the VRAM-size rule for a name no vendor claims.
     """
-    low = (name or "").lower()
-    if any(tag in low for tag in ("nvidia", "geforce", "quadro", "tesla")):
-        return "discrete"
-    if "microsoft basic" in low or "remote display" in low:
-        return "integrated"
-    if "intel" in low:
-        if "xe max" in low:                       # DG1, a real (if odd) card
-            return "discrete"
-        if "arc" in low:
-            return "discrete" if re.search(r"\b[ab]\d{3}\b", low) else "integrated"
-        return "integrated"                       # UHD / HD / Iris
-    if any(tag in low for tag in ("amd", "radeon", "ati")):
-        if (re.search(r"\brx\s?\d", low) or "radeon pro" in low
-                or "firepro" in low or "radeon vii" in low or "instinct" in low):
-            return "discrete"
-        return "integrated"                       # "Radeon(TM) Graphics", 780M, Vega
-    return "discrete" if vram >= DISCRETE_VRAM else "integrated"
+    return modules.kind(name, vram)
 
 
 def _group_vram(group: dict) -> int:
@@ -2188,7 +2167,13 @@ def merge_processes(lists: list) -> list:
 
 
 def merge_snapshots(items: list) -> dict:
-    """Merge per-adapter snapshots: VRAM sums, one process row per pid."""
+    """Merge per-adapter snapshots: VRAM sums, one process row per pid.
+
+    ``llm_resident_total`` is the summed resident block of the top LLM process
+    across every adapter - the model file's real footprint on the cards. The
+    per-card map uses it so each card's model block is its measured share of
+    the file, not the whole file (the process's VRAM spans all the cards).
+    """
     snaps = [item for item in items if item]
     if not snaps:
         return {}
@@ -2200,6 +2185,15 @@ def merge_snapshots(items: list) -> dict:
             base[key] = sum(values)
     if len(snaps) > 1:
         base["memory_note"] = f"summed over {len(snaps)} GPUs"
+    totals: dict = {}
+    for snap in snaps:
+        for proc in snap.get("processes") or []:
+            if proc.get("llm"):
+                totals[proc.get("pid")] = totals.get(proc.get("pid"), 0) + \
+                    (proc.get("vram_bytes") or 0)
+    if totals:
+        pid = max(totals, key=totals.get)
+        base["llm_resident_total"] = totals[pid]
     return base
 
 
@@ -2212,273 +2206,6 @@ def merge_cards(cards: list) -> dict:
         "snap": merge_snapshots([card.get("snap") for card in items]),
         "error": next((card.get("error") for card in items if card.get("error")), None),
     }
-
-
-class NvidiaSmi:
-    """Tiny, cached wrapper around `nvidia-smi --query-gpu` (64-bit vendor tool)."""
-
-    def __init__(self) -> None:
-        self.available = True
-        self.error: str | None = None
-        self._misses = 0
-        self.exe = find_nvidia_smi()
-
-    def inventory(self) -> list:
-        """All NVIDIA GPUs with their smi index and PCI bus id (one call)."""
-        if not self.available:
-            return []
-        try:
-            out = subprocess.run(
-                [self.exe, "--query-gpu=index,name,pci.bus_id",
-                 "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW)
-            if out.returncode != 0:
-                return []
-        except Exception:
-            return []
-        rows = []
-        for line in out.stdout.strip().splitlines():
-            parts = [part.strip() for part in line.split(",")]
-            if len(parts) >= 3 and parts[0].isdigit():
-                rows.append({"index": int(parts[0]), "name": parts[1], "bus": parts[2]})
-        return rows
-
-    @staticmethod
-    def index_for(adapter: dict, inventory: list):
-        """Match a DXGI adapter to the nvidia-smi index that describes it."""
-        pci = adapter.get("pci")
-        if pci and inventory:
-            device, function = pci[1] & 0xFFFF, pci[2] & 0xFFFF
-            for row in inventory:
-                parts = row["bus"].split(":")
-                if len(parts) != 2:
-                    continue
-                try:
-                    dev, fn = (int(value, 16) for value in parts[1].split("."))
-                except ValueError:
-                    continue
-                if (dev, fn) == (device, function):
-                    return row["index"]
-        wanted = norm_name(adapter.get("name"))
-        for row in inventory:
-            if norm_name(row["name"]) == wanted:
-                return row["index"]
-        return None
-
-    def query(self, index: int = 0) -> dict:
-        if os.environ.get("GPUTASKMAN_GUI_NO_NVIDIA") == "1":
-            return {}  # exercise the AMD/Intel fallback path on an NVIDIA box
-        if not self.available:
-            self._misses += 1
-            if self._misses < 30:
-                return {}
-            self.available, self._misses = True, 0
-        try:
-            out = subprocess.run(
-                [self.exe, f"--query-gpu={SMI_QUERY}",
-                 "--format=csv,noheader,nounits", "-i", str(index)],
-                capture_output=True, text=True, timeout=6,
-                creationflags=NO_WINDOW,
-            )
-            if out.returncode != 0 or not out.stdout.strip():
-                raise RuntimeError((out.stderr or out.stdout or "no output").strip()[:200])
-        except Exception as exc:
-            self.available, self.error = False, f"{type(exc).__name__}: {exc}"
-            return {}
-
-        self.error = None
-        row = next(csv.reader([out.stdout.strip().splitlines()[0]]))
-        row += [""] * (14 - len(row))
-        mem_total = _num(row[2])
-        return {
-            "name": row[0].strip(),
-            "driver": row[1].strip(),
-            "mem_total": int(mem_total * MIB) if mem_total else None,
-            "mem_used": (lambda v: int(v * MIB) if v is not None else None)(_num(row[3])),
-            "gpu_util": _num(row[4]),
-            "mem_util": _num(row[5]),
-            "temp": _num(row[6]),
-            "power": _num(row[7]),
-            "power_limit": _num(row[8]),
-            "sm_clock": _num(row[9]),
-            "mem_clock": _num(row[10]),
-            "fan": _num(row[11]),
-            "pcie_gen": _num(row[12]) if len(row) > 12 else None,
-            "pcie_gen_max": _num(row[13]) if len(row) > 13 else None,
-            "pcie_width": _num(row[14]) if len(row) > 14 else None,
-            "sensor_source": "nvidia-smi",
-        }
-
-
-def _smi_number(value):
-    """A number from amd-smi's JSON, which mixes ints, strings and dicts."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        return _num(value)
-    if isinstance(value, dict):
-        for key in ("clk", "value", "current", "average"):
-            if key in value:
-                found = _smi_number(value[key])
-                if found is not None:
-                    return found
-        for inner in value.values():
-            found = _smi_number(inner)
-            if found is not None:
-                return found
-        return None
-    if isinstance(value, (list, tuple)):
-        for inner in value:
-            found = _smi_number(inner)
-            if found is not None:
-                return found
-    return None
-
-
-def parse_amd_smi(payload, index: int = 0) -> dict:
-    """Values from ``amd-smi metric --json``, tolerating ROCm's schema drift.
-
-    Only units we are sure of are mapped (percent, watts, degrees C, MHz). The
-    memory section is ignored on purpose: ADL/DXGI already supply it and its
-    units have moved between ROCm releases.
-    """
-    if isinstance(payload, dict):
-        rows = payload.get("gpu_data") or payload.get("gpus") or payload.get("data") or []
-    elif isinstance(payload, list):
-        rows = payload
-    else:
-        return {}
-    if isinstance(rows, dict):
-        rows = [rows]
-    rows = [row for row in rows if isinstance(row, dict)]
-    if not rows:
-        return {}
-    row = next((item for item in rows if _smi_number(item.get("gpu")) == index), rows[0])
-
-    def section(name: str) -> dict:
-        value = row.get(name)
-        return value if isinstance(value, dict) else {}
-
-    usage, power = section("usage"), section("power")
-    temp, clock, fan = section("temperature"), section("clock"), section("fan")
-    out: dict = {}
-
-    def put(key: str, value) -> None:
-        number = _smi_number(value)
-        if number is not None:
-            out[key] = number
-
-    put("gpu_util", usage.get("gfx_activity", usage.get("gfx")))
-    put("mem_util", usage.get("mem_activity", usage.get("umc_activity")))
-    put("power", power.get("socket_power", power.get("average_socket_power")))
-    put("temp", temp.get("edge"))
-    put("hot_spot", temp.get("hotspot", temp.get("junction")))
-    put("sm_clock", clock.get("gfx_0", clock.get("gfx")))
-    put("fan", fan.get("fan_speed", fan.get("speed")))
-    return out
-
-
-class AmdSmi:
-    """Optional AMD SMI (ROCm) sampler - only where the user installed ROCm.
-
-    AMD has no `nvidia-smi`. On Windows the driver library (ADL) already feeds
-    the helper, and `amd-smi` exists only alongside a ROCm install; when it does
-    it can fill values ADL does not hand us (edge temperature, socket power),
-    so it is a gap-filler, never the primary source. Same idea as gputaskman's
-    optional AMD SMI fallback.
-    """
-
-    INTERVAL = 5.0
-    TIMEOUT = 2.0
-
-    def __init__(self) -> None:
-        self.exe = shutil.which("amd-smi")
-        self.available = bool(self.exe)
-        self.error: str | None = None
-        self._cache: dict = {}
-        self._misses = 0
-
-    def query(self, index: int = 0) -> dict:
-        if not self.available:
-            return {}
-        cached = self._cache.get(index)
-        now = time.monotonic()
-        if cached is not None and now - cached[0] < self.INTERVAL:
-            return cached[1]
-        try:
-            out = subprocess.run([self.exe, "metric", "--json"], capture_output=True,
-                                 text=True, timeout=self.TIMEOUT,
-                                 creationflags=NO_WINDOW)
-            if out.returncode != 0:
-                raise RuntimeError((out.stderr or out.stdout or "no output").strip()[:200])
-            payload = json.loads(out.stdout or "{}")
-        except Exception as exc:
-            self.error = f"{type(exc).__name__}: {exc}"
-            self._misses += 1
-            if self._misses >= 3:      # a broken install must not be retried forever
-                self.available = False
-                log_event(f"amd-smi disabled: {self.error}")
-            return cached[1] if cached is not None else {}
-        self.error = None
-        self._misses = 0
-        values = parse_amd_smi(payload, index)
-        self._cache[index] = (now, values)
-        return values
-
-
-class PcieDmon(QThread):
-    """Streams real PCIe RX/TX throughput (MB/s) from `nvidia-smi dmon -s t`.
-
-    `nvidia-smi --query-gpu` exposes no byte counters, so a single long-lived
-    dmon process is used; it emits one line per second and we keep the newest.
-    """
-
-    def __init__(self, index: int = 0, exe: str | None = None, parent=None) -> None:
-        super().__init__(parent)
-        self.index = index
-        self.exe = exe or find_nvidia_smi()
-        self.latest: dict = {"rx_mbps": None, "tx_mbps": None}
-        self._stop = threading.Event()
-
-    def stop(self) -> None:
-        self._stop.set()
-
-    def run(self) -> None:
-        if os.environ.get("GPUTASKMAN_GUI_NO_NVIDIA") == "1":
-            return
-        try:
-            proc = subprocess.Popen(
-                [self.exe, "dmon", "-s", "t", "-d", "1", "-i", str(self.index)],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL, text=True, bufsize=1,
-                creationflags=NO_WINDOW,
-            )
-        except Exception:
-            return
-
-        try:
-            for line in proc.stdout:
-                if self._stop.is_set():
-                    break
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                try:
-                    self.latest["rx_mbps"] = float(parts[1])
-                    self.latest["tx_mbps"] = float(parts[2])
-                except ValueError:
-                    continue
-        finally:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                pass
 
 
 def helper_exe() -> str | None:
@@ -2641,16 +2368,30 @@ def map_gpu_payload(gpu: dict) -> dict:
                     return value
         return None
 
+    # The vendor profile supplies this card's sensor-name table; the generic
+    # list (modules.GENERIC_SENSORS) is the fallback for unknown vendors and
+    # for fields a profile leaves out. This is what keeps the per-brand quirks
+    # (NVIDIA "GPU Memory Junction" vs AMD "GPU Memory") in modules/ instead of
+    # here.
+    profile = modules.profile_for_name(
+        f"{gpu.get('prefix') or ''} {gpu.get('name') or ''}")
+
+    def names(field: str):
+        return modules.sensor_names(field, profile)
+
+    def strict_for(field: str) -> bool:
+        return True if profile is None else profile.is_strict(field)
+
     fan_rpm = None
     for (kind, name), value in values.items():
         if kind == "Fan" and "GPU" in name:
             fan_rpm = value
             break
 
-    mem_used = number("SmallData", "GPU Memory Used")
-    mem_total = number("SmallData", "GPU Memory Total")
-    pcie_rx = number("Throughput", "GPU PCIe Rx")
-    pcie_tx = number("Throughput", "GPU PCIe Tx")
+    mem_used = number("SmallData", *names("mem_used"))
+    mem_total = number("SmallData", *names("mem_total"))
+    pcie_rx = number("Throughput", *names("pcie_rx"))
+    pcie_tx = number("Throughput", *names("pcie_tx"))
 
     # Windows' GPU Engine counters expose per-engine D3D loads - the same ones
     # Task Manager's per-engine graph shows. CUDA kernels land on "Cuda" on
@@ -2670,24 +2411,25 @@ def map_gpu_payload(gpu: dict) -> dict:
         "name": gpu.get("name") or "GPU",
         "prefix": gpu.get("prefix") or "",
         "driver": "",
-        "gpu_util": number("Load", "GPU Core", "D3D 3D"),
-        "mem_util": number("Load", "GPU Memory Controller", "GPU Memory"),
-        "temp": number("Temperature", "GPU Core", "GPU Hot Spot"),
-        "power": number("Power", "GPU Package", "GPU Power", "GPU Core"),
-        "sm_clock": number("Clock", "GPU Core", "GPU GFX"),
-        "mem_clock": number("Clock", "GPU Memory"),
+        "gpu_util": number("Load", *names("gpu_util")),
+        "mem_util": number("Load", *names("mem_util")),
+        "temp": number("Temperature", *names("temp")),
+        "power": number("Power", *names("power")),
+        "sm_clock": number("Clock", *names("sm_clock")),
+        "mem_clock": number("Clock", *names("mem_clock")),
         "fan_rpm": fan_rpm,
-        "hot_spot": number("Temperature", "GPU Hot Spot"),
+        "hot_spot": number("Temperature", *names("hot_spot")),
         # strict: a card without a memory sensor must show "--", never borrow
         # the core temperature - the fallback below returns the *first* sensor
-        # of a type, which is the core on every AMD card.
-        "mem_temp": number("Temperature", "GPU Memory Junction", "GPU Memory",
-                           strict=True),
-        "video_load": number("Load", "GPU Video Engine"),
-        "bus_load": number("Load", "GPU Bus"),
+        # of a type, which is the core on every AMD card. Whether a field is
+        # strict is the vendor profile's call (strict_fields).
+        "mem_temp": number("Temperature", *names("mem_temp"),
+                           strict=strict_for("mem_temp")),
+        "video_load": number("Load", *names("video_load")),
+        "bus_load": number("Load", *names("bus_load")),
         "compute_load": compute_load,
         "copy_load": clamp_percent(engines.get("Copy")),
-        "voltage": number("Voltage", "GPU Core Voltage"),
+        "voltage": number("Voltage", *names("voltage")),
         "mem_used": int(mem_used * MIB) if mem_used is not None else None,
         "mem_total": int(mem_total * MIB) if mem_total is not None else None,
         "pcie_rx_mbps": (pcie_rx / 1024.0) if pcie_rx is not None else None,
@@ -2697,15 +2439,13 @@ def map_gpu_payload(gpu: dict) -> dict:
 
 
 def helper_source_name(gpu: dict) -> str:
-    """Vendor API the helper reads this card through (NVAPI / ADL / IGCL)."""
+    """Vendor API the helper reads this card through (NVAPI / ADL / IGCL).
+
+    The label comes from the vendor profile (modules/), so a new brand module
+    brings its own source label with it.
+    """
     text = f"{gpu.get('prefix') or ''} {gpu.get('name') or ''}".lower()
-    if "nvidia" in text:
-        return "NVAPI"
-    if "amd" in text or "ati" in text or "radeon" in text:
-        return "ADL"
-    if "intel" in text:
-        return "IGCL"
-    return "vendor driver"
+    return modules.source_label(text)
 
 
 def map_host_payload(payload: dict) -> list:
@@ -3012,97 +2752,6 @@ class SensorHost(QThread):
             self._stop.wait(8.0)
 
 
-class IntelIgpu:
-    """Reads Intel integrated GPU metrics from xe/i915 sysfs (Linux only)."""
-
-    def __init__(self) -> None:
-        self.available = not IS_WINDOWS
-        self._misses = 0
-
-    def query(self, index: int = 0) -> dict:
-        if not self.available:
-            return {}
-        try:
-            import glob
-            tile_dirs = glob.glob("/sys/devices/pci*/*/device/tile*/gt*")
-            if not tile_dirs:
-                return {}
-
-            best_gt = None
-            max_clock = 0
-            for d in sorted(tile_dirs, reverse=True):
-                gt_path = os.path.join(d, "gt")
-                if not os.path.isdir(gt_path):
-                    continue
-                clock_file = os.path.join(gt_path, "clk")
-                idle_file = os.path.join(gt_path, "gtidle", "idle_residency_ms")
-                if os.path.exists(clock_file) and os.path.exists(idle_file):
-                    with open(clock_file) as f:
-                        clk_mhz = int(f.read().strip())
-                    best_gt = gt_path
-                    max_clock = clk_mhz
-                    break
-
-            if not best_gt:
-                return {}
-
-            idle_file = os.path.join(best_gt, "gtidle", "idle_residency_ms")
-            with open(idle_file) as f:
-                idle_ms = int(f.read().strip())
-
-            time.sleep(0.05)
-            with open(idle_file) as f:
-                idle_ms_2 = int(f.read().strip())
-            dt_wall = 0.05
-            util_pct = max(0.0, min(100.0, (1.0 - (idle_ms_2 - idle_ms) / dt_wall) * 100))
-
-            vram_used: int | None = None
-            try:
-                import psutil
-                pids = [p.pid for p in psutil.process_iter() if "vllm" in p.name().lower()]
-                for pid in pids[:1]:
-                    fdinfo_path = f"/proc/{pid}/fdinfo"
-                    vram_total = None
-                    with open(f"{fdinfo_path}/mem") as mf:
-                        for line in mf:
-                            if "DRM" in line and "resident-vram0" in line:
-                                match = re.search(r'resident-vram0:\s*(\d+)', line)
-                                if match:
-                                    vram_total = int(match.group(1))
-                    if vram_total is not None:
-                        break
-            except Exception:
-                pass
-
-            return {
-                "name": f"Intel Iris Xe (GT{best_gt.split('/')[-2]})" if best_gt else "Intel iGPU",
-                "driver": "xe/i915 kernel driver",
-                "mem_total": None,
-                "mem_used": vram_used,
-                "gpu_util": util_pct,
-                "temp": None,
-                "power": None,
-                "sm_clock": max_clock,
-                "mem_clock": None,
-                "fan": None,
-                "sensor_source": "Intel sysfs",
-            }
-
-        except Exception:
-            self.available = False
-            return {}
-
-
-def _num(text) -> float | None:
-    text = (text or "").strip()
-    if not text or text.upper().startswith("N/A") or text == "[Not Supported]":
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        return None
-
-
 class SystemSampler:
     """CPU / RAM / swap via psutil."""
 
@@ -3164,8 +2813,7 @@ class MonitorWorker(QThread):
         self._driver_cache: dict = {}
         self._tooling_logged = False
         self._memory_source_logged = False
-        self._smi_cache = {}
-        self._inventory = []
+        self._sampler_cache: dict = {}
         self._inventory_ts = 0.0
 
     # -- lifecycle ---------------------------------------------------------
@@ -3192,27 +2840,23 @@ class MonitorWorker(QThread):
             self.helper = None
 
     # -- sampling helpers --------------------------------------------------
-    def _smi_sensors(self, smi, adapter: dict, now: float) -> dict:
-        index = adapter.get("smi_index")
-        if index is None:
+    def _sampler_query(self, sampler, adapter: dict, now: float) -> dict:
+        """Cached vendor-CLI read for one adapter (the sampler picks its index).
+
+        A sampler may be rate-limited or time out; reuse the last good sample
+        instead of blanking driver/source labels for a single tick.
+        """
+        if sampler is None:
             return {}
-        cached = self._smi_cache.get(index)
+        key = (id(sampler), adapter.get("index"))
+        cached = self._sampler_cache.get(key)
         if cached is not None and now - cached[0] < self.SMI_INTERVAL:
             return cached[1]
-        values = smi.query(index)
+        values = sampler.query_for(adapter)
         if values:
-            self._smi_cache[index] = (now, values)
+            self._sampler_cache[key] = (now, values)
             return values
-        # nvidia-smi can be rate-limited or time out; reuse the last good
-        # sample instead of blanking driver/source labels for a single tick
         return cached[1] if cached is not None else {}
-
-    @staticmethod
-    def _amd_sensors(amd, adapter: dict) -> dict:
-        """amd-smi is optional and AMD-only; LHM/ADL wins wherever both answer."""
-        if adapter.get("vendor") != "amd":
-            return {}
-        return amd.query(int(adapter.get("index") or 0))
 
     @staticmethod
     def _merge_sensors(smi_values: dict, helper_gpu: dict,
@@ -3365,15 +3009,15 @@ class MonitorWorker(QThread):
             "memory_note": None,
         }
 
-    def _ensure_dmon(self, dmons: dict, adapter: dict, inventory: list) -> None:
-        if "smi_index" not in adapter:
-            adapter["smi_index"] = NvidiaSmi.index_for(adapter, inventory)
-        index = adapter.get("smi_index")
-        if index is None or adapter["index"] in dmons:
-            return
-        dmon = PcieDmon(index)
-        dmon.start()
-        dmons[adapter["index"]] = dmon
+    def _ensure_pcie(self, pcies: dict, sampler, adapter: dict):
+        """Start (once) the adapter's PCIe byte stream, if its sampler has one."""
+        if sampler is None or adapter["index"] in pcies:
+            return pcies.get(adapter["index"])
+        handle = sampler.start_pcie(adapter)
+        if handle is not None:
+            handle.start()
+            pcies[adapter["index"]] = handle
+        return handle
 
     def _log_vendor_tools(self) -> None:
         """Once per session on AMD/Intel: note which vendor CLIs exist.
@@ -3387,7 +3031,7 @@ class MonitorWorker(QThread):
         self._tooling_logged = True
         if not any(adapter.get("vendor") in ("amd", "intel") for adapter in self.adapters):
             return
-        names = ("amd-smi", "rocm-smi", "hipInfo", "xpu-smi", "intel_gpu_top")
+        names = modules.cli_tools()
         found = ", ".join(f"{name}={'yes' if shutil.which(name) else 'no'}"
                           for name in names)
         log_event(f"vendor tools: {found}")
@@ -3416,11 +3060,14 @@ class MonitorWorker(QThread):
 
     # -- main loop ---------------------------------------------------------
     def run(self) -> None:
-        smi = NvidiaSmi()
-        amd = AmdSmi()
+        # one sampler per vendor that ships one (NvidiaSmi/AmdSmi/IntelIgpu),
+        # pulled from the registry so this loop never names a brand
+        samplers = {key: cls(log=log_event)
+                    for key, cls in modules.samplers().items()}
         host = SystemSampler()
         probe = None
-        dmons = {}
+        pcies = {}
+        inventories = {}
 
         try:
             self.status.emit("Live")
@@ -3442,16 +3089,20 @@ class MonitorWorker(QThread):
                 self._adopt_adapters()
                 self._log_vendor_tools()
                 self._log_memory_source()
-                if now - self._inventory_ts >= self.INVENTORY_INTERVAL or not self._inventory:
-                    fresh = smi.inventory()
-                    if fresh:            # keep the last good list on a failed call
-                        self._inventory = fresh
+                if now - self._inventory_ts >= self.INVENTORY_INTERVAL or not inventories:
+                    for key, sampler in samplers.items():
+                        fresh = sampler.inventory()
+                        if fresh:        # keep the last good list on a failed call
+                            inventories[key] = fresh
                     self._inventory_ts = now
                     # re-map here, before this tick samples: popping the index
                     # for one tick used to flash the driver/source labels
                     for adapter in self.adapters:
-                        adapter["smi_index"] = NvidiaSmi.index_for(
-                            adapter, self._inventory)
+                        vendor = adapter.get("vendor") or ""
+                        sampler = samplers.get(vendor)
+                        if sampler is not None:
+                            adapter["smi_index"] = sampler.index_for(
+                                adapter, inventories.get(vendor, []))
 
                 helper_gpus = list(self.helper.gpus) if self.helper is not None else []
                 proc_rows = getattr(self.helper, "proc_rows", {}) if self.helper else {}
@@ -3462,13 +3113,11 @@ class MonitorWorker(QThread):
                 for adapter in self.adapters or [{"index": 0, "name": "GPU", "vendor": "",
                                                   "luid": "", "vram": 0, "pci": None}]:
                     helper_gpu = match_helper_gpu(adapter, helper_gpus, taken)
-                    smi_values = self._smi_sensors(smi, adapter, now)
-                    tool = "nvidia-smi"
-                    if not smi_values:
-                        smi_values = self._amd_sensors(amd, adapter)
-                        tool = "amd-smi"
-                    self._ensure_dmon(dmons, adapter, self._inventory)
-                    dmon = dmons.get(adapter["index"])
+                    vendor = adapter.get("vendor") or ""
+                    sampler = samplers.get(vendor)
+                    smi_values = self._sampler_query(sampler, adapter, now)
+                    tool = sampler.tool_name if sampler is not None else "vendor sensors"
+                    pcie = self._ensure_pcie(pcies, sampler, adapter)
                     sensors = self._merge_sensors(smi_values, helper_gpu, tool)
                     luid = (adapter.get("luid") or "").lower()
                     snap = self._snap_for(adapter, proc_rows.get(luid, []) if luid else [],
@@ -3478,10 +3127,10 @@ class MonitorWorker(QThread):
                         "index": adapter["index"],
                         "name": (helper_gpu.get("name") or smi_values.get("name")
                                  or adapter.get("name") or "GPU"),
-                        "vendor": adapter.get("vendor") or "",
+                        "vendor": vendor,
                         "pci": adapter.get("pci"),
                         "sensors": sensors,
-                        "pcie": dict(dmon.latest) if dmon is not None else {},
+                        "pcie": dict(pcie.latest) if pcie is not None else {},
                         "snap": snap,
                         "error": None,
                     })
@@ -3519,9 +3168,9 @@ class MonitorWorker(QThread):
             except Exception:
                 pass
         finally:
-            for dmon in dmons.values():
-                dmon.stop()
-                dmon.wait(1500)
+            for pcie in pcies.values():
+                pcie.stop()
+                pcie.wait(1500)
             if probe is not None:
                 probe.stop()
                 probe.wait(1500)
@@ -4624,6 +4273,8 @@ class MainWindow(QMainWindow):
         self._ever_processes = False
         self._llm_map_tiles: dict | None = None
         self._llm_map_caption = ""
+        # the summed resident block of the top LLM server across every adapter
+        self._llm_resident_total = 0.0
 
         self.setWindowTitle("GPU Observe")
         self._place_window()
@@ -5266,6 +4917,7 @@ class MainWindow(QMainWindow):
 
         snap, sensors, pcie = combined["snap"], combined["sensors"], combined["pcie"]
         self._view_snap, self._view_sensors = snap, sensors
+        self._llm_resident_total = self._server_llm_resident(adapters)
 
         self._update_header(snap, sensors)
         if self.view is None and len(self.groups) > 1:
@@ -5766,6 +5418,22 @@ class MainWindow(QMainWindow):
                       else "  ·  no process holds VRAM right now"))
         return tiles, caption
 
+    def _server_llm_resident(self, adapters: list) -> float:
+        """The summed resident block of the top LLM server across every adapter.
+
+        One process's VRAM spans every card the model is on, so a single card's
+        map would otherwise claim the whole file as "weights" and hide the
+        server's real footprint. This is that server-wide total: each card's
+        model block becomes its measured share of it.
+        """
+        totals: dict = {}
+        for adapter in adapters:
+            for proc in (adapter.get("snap") or {}).get("processes") or []:
+                if proc.get("llm"):
+                    totals[proc.get("pid")] = totals.get(proc.get("pid"), 0) + \
+                        (proc.get("vram_bytes") or 0)
+        return float(max(totals.values())) if totals else 0.0
+
     def _top_holder_map(self, snap: dict) -> tuple[dict | None, str]:
         """Tiles for whatever holds the most GPU memory in this frame."""
         procs = [p for p in (snap.get("processes") or [])
@@ -5799,6 +5467,7 @@ class MainWindow(QMainWindow):
             kv_pool=inputs["kv_pool"] or 0,
             vram_bytes=proc.get("vram_bytes") or 0,
             shared_bytes=proc.get("shared_bytes") or 0,
+            weights_card_total=self._llm_resident_total or None,
             vram_used=snap.get("vram_used") or 0,
             vram_total=snap.get("vram_total"),
             ram_used=(self.last_payload.get("system") or {}).get("ram_used") or 0,
@@ -6398,8 +6067,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def print_once(gpu_index: int = 0, out_path: str | None = None) -> int:
-    """Headless sanity check: one helper sample plus nvidia-smi, no GUI."""
-    smi = NvidiaSmi()
+    """Headless sanity check: one helper sample plus the vendor CLI, no GUI."""
+    nvidia = modules.sampler_for("nvidia")
+    smi = nvidia() if nvidia is not None else None
     host = SystemSampler()
     collector = SensorHost(DEFAULT_INTERVAL)
     collector.start()
@@ -6436,7 +6106,7 @@ def print_once(gpu_index: int = 0, out_path: str | None = None) -> int:
         "adapters": collector.adapters_payload,
         "adapter_memory": collector.adapter_memory,
         "processes": collector.proc_rows,
-        "sensors": smi.query(gpu_index),
+        "sensors": smi.query(gpu_index) if smi is not None else {},
         "system": host.sample(),
         "llm_live": live,
     }

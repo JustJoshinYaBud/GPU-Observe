@@ -59,6 +59,11 @@ helper is a child process assigned to a Windows job with
    Lines not starting with `DATA ` are ignored (the library occasionally logs).
 2. **NvidiaSmi** supplies values LHM does not expose on NVIDIA (power limit,
    PCIe link speed, driver version). **PcieDmon** streams PCIe byte counters.
+   These vendor CLI classes - and each brand's identity table, sensor names and
+   discrete/integrated classifier - live in the **`modules/`** package
+   (`modules/{nvidia,amd,intel}.py`, contract in `modules/base.py`). The
+   front interface pulls them from the `modules` registry and never hard-codes
+   a brand; adding a vendor is one new module.
 3. **MonitorWorker** runs on its own thread at the user's interval. It:
    - merges the helper's GPUs with the vendor data per adapter,
    - walks the per-process GPU counters into process rows (dedicated/shared

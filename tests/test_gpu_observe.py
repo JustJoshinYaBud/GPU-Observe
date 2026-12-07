@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 import gpu_observe
+import modules
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1182,31 +1183,31 @@ def test_parse_amd_smi_reads_the_common_sections():
         "clock": {"gfx_0": {"clk": 2100, "min": 500, "max": 2600}},
         "fan": {"fan_speed": 48},
     }]}
-    assert gpu_observe.parse_amd_smi(payload, 0) == {
+    assert modules.amd.parse_amd_smi(payload, 0) == {
         "gpu_util": 37.0, "mem_util": 12.0, "power": 92.5,
         "temp": 61.0, "hot_spot": 74.0, "sm_clock": 2100.0, "fan": 48.0}
 
 
 def test_parse_amd_smi_tolerates_schema_drift():
-    assert gpu_observe.parse_amd_smi({}, 0) == {}
-    assert gpu_observe.parse_amd_smi({"gpu_data": []}, 0) == {}
-    assert gpu_observe.parse_amd_smi("nope", 0) == {}
-    assert gpu_observe.parse_amd_smi({"gpu_data": [{"gpu": 0}]}, 0) == {}
+    assert modules.amd.parse_amd_smi({}, 0) == {}
+    assert modules.amd.parse_amd_smi({"gpu_data": []}, 0) == {}
+    assert modules.amd.parse_amd_smi("nope", 0) == {}
+    assert modules.amd.parse_amd_smi({"gpu_data": [{"gpu": 0}]}, 0) == {}
     # older layouts: a list root, "gfx" instead of "gfx_activity"
-    assert (gpu_observe.parse_amd_smi([{"gpu": 0, "usage": {"gfx": 5}}], 0)
+    assert (modules.amd.parse_amd_smi([{"gpu": 0, "usage": {"gfx": 5}}], 0)
             == {"gpu_util": 5.0})
 
 
 def test_parse_amd_smi_picks_the_requested_gpu():
     payload = {"gpu_data": [{"gpu": 0, "usage": {"gfx_activity": 10}},
                             {"gpu": 1, "usage": {"gfx_activity": 90}}]}
-    assert gpu_observe.parse_amd_smi(payload, 1)["gpu_util"] == 90.0
+    assert modules.amd.parse_amd_smi(payload, 1)["gpu_util"] == 90.0
     # an unknown index falls back to the first row rather than nothing
-    assert gpu_observe.parse_amd_smi(payload, 7)["gpu_util"] == 10.0
+    assert modules.amd.parse_amd_smi(payload, 7)["gpu_util"] == 10.0
 
 
 def test_amd_smi_is_inert_without_rocm():
-    tool = gpu_observe.AmdSmi()
+    tool = modules.amd.AmdSmi()
     if not tool.exe:                 # the usual case: no ROCm installed
         assert tool.available is False
         assert tool.query(0) == {}
@@ -1745,3 +1746,67 @@ def test_measured_model_tiles_leave_room_for_a_model_that_fits():
     assert abs(t["ram_runtime"] - 0.8 * G) < 1.0
     assert abs(t["vram_other"] - 0.5 * G) < 1.0
     assert abs(t["free_vram"] - 2.5 * G) < 1.0
+
+
+def test_weights_card_total_shares_the_file_by_measured_residency():
+    """A process's VRAM spans every card, so the file is the server's total.
+
+    Without the server-wide total, each card's map claimed the whole file as
+    "weights" (a 16.52 GB file drawn as 13.84 + 12.57 = 26.4 GB of weights
+    across two 16 GB cards). With it, each card's model block is its measured
+    share of the file and the rest of its resident bytes are runtime.
+    """
+    G = gpu_observe.GIB
+    # the live shape: the server holds 27.49 GB resident across both cards,
+    # the file is 16.52 GB, one card holds 14.38 GB of the resident total
+    server_total = 27.49 * G
+    card = gpu_observe.measured_model_tiles(
+        weights_total=16.52 * G, kv_used=0.54 * G, kv_pool=33.0 * G,
+        vram_bytes=14.38 * G, shared_bytes=0.0,
+        vram_used=14.38 * G, vram_total=16.0 * G,
+        ram_used=20.0 * G, ram_total=64.0 * G,
+        weights_card_total=server_total)
+    share = 14.38 / 27.49                       # this card's measured share
+    assert abs(card["text_vram"] - 16.52 * G * share) < 0.5 * G
+    assert abs(card["kv_vram"] - 0.54 * G) < 1e-9   # the cache keeps its bytes
+    # the rest of the resident block is runtime, not more model
+    assert abs(card["weights_vram"] + card["vram_runtime"]
+               - (14.38 - 0.54) * G) < 1.0
+    assert card["weights_vram"] + card["vram_runtime"] <= 14.38 * G + 1e-9
+    # and the file is no longer claimed twice: each card names at most its own
+    # share, so together they stay under the file plus one card's worth - the
+    # old bug drew 13.84 + 12.57 = 26.4 GB of "weights" for a 16.52 GB file
+    other = gpu_observe.measured_model_tiles(
+        weights_total=16.52 * G, kv_used=0.54 * G, kv_pool=33.0 * G,
+        vram_bytes=13.11 * G, shared_bytes=0.0,
+        vram_used=13.11 * G, vram_total=16.0 * G,
+        ram_used=20.0 * G, ram_total=64.0 * G,
+        weights_card_total=server_total)
+    assert card["text_vram"] <= 16.52 * G * share + 1e-9
+    assert other["text_vram"] <= 16.52 * G * (13.11 / 27.49) + 1e-9
+    assert card["text_vram"] + other["text_vram"] <= 16.52 * G + 16.52 * G
+
+
+def test_weights_card_total_never_invents_bytes_on_a_full_card():
+    """The cap is a ceiling: a card whose resident block IS the model keeps it."""
+    G = gpu_observe.GIB
+    # one card holds the whole server; the share is 1.0, and the in-use KV
+    # still claims its bytes first, so the weights are capped at the room left
+    t = gpu_observe.measured_model_tiles(
+        weights_total=8.0 * G, kv_used=1.0 * G, kv_pool=4.0 * G,
+        vram_bytes=8.0 * G, shared_bytes=0.0,
+        vram_used=8.0 * G, vram_total=8.0 * G,
+        ram_used=20.0 * G, ram_total=32.0 * G,
+        weights_card_total=8.0 * G)
+    assert abs(t["kv_vram"] - 1.0 * G) < 1e-9
+    assert abs(t["text_vram"] - 7.0 * G) < 1e-9    # 8 GB resident - 1 GB KV
+    assert t["vram_runtime"] == 0.0
+    # and an oversized resident block cannot grow the model past the file
+    big = gpu_observe.measured_model_tiles(
+        weights_total=8.0 * G, kv_used=0.0, kv_pool=4.0 * G,
+        vram_bytes=10.0 * G, shared_bytes=0.0,
+        vram_used=10.0 * G, vram_total=10.0 * G,
+        ram_used=20.0 * G, ram_total=32.0 * G,
+        weights_card_total=10.0 * G)
+    assert big["text_vram"] <= 8.0 * G + 1e-9
+    assert abs(big["vram_runtime"] - 2.0 * G) < 1e-9

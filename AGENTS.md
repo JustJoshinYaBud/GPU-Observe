@@ -200,7 +200,8 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
 
 | Path | What it is |
 |---|---|
-| `gpu_observe.py` | the entire app |
+| `gpu_observe.py` | the entire app (the front interface; no brand is hard-coded here) |
+| `modules/` | the **vendor framework** the front interface pulls brands from: `base.py` (the `VendorProfile`/`VendorSampler` contract + the shared primitives `MIB`/`NO_WINDOW`/`norm_name`/`generic_kind`), `nvidia.py`/`amd.py`/`intel.py` (each brand's identity table, sensor names, `kind()` classifier and CLI sampler: `NvidiaSmi`/`PcieDmon`, `AmdSmi`/`parse_amd_smi`, `IntelIgpu`), `__init__.py` (the `REGISTRY` + `kind()`/`sampler_for()`/`samplers()` lookups). Drop in a new `qualcomm.py` and it joins with no other change |
 | `helper/sensor_host.cs` | the collector (C# **5** — see gotchas) |
 | `helper/sensor-host.exe` | compiled collector (`/platform:x64`) |
 | `helper/*.dll` | LibreHardwareMonitorLib + deps, unmodified (MPL-2.0) |
@@ -216,7 +217,7 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
 | `tools/publish.ps1` | adds `origin`, pushes `main` + tags, prints the Actions/releases URLs |
 | `tools/preflight.py` | the pre-push / pre-release gate (`--ci`, `--release`, `--artifacts`) |
 | `.githooks/pre-push` + `tools/install-hooks.ps1` | run the gate on every `git push` (sets `core.hooksPath`) |
-| `tests/test_gpu_observe.py`, `tests/test_preflight.py`, `tests/test_version.py` | pure-logic tests, the gate's own tests, build-stamp tests |
+| `tests/test_gpu_observe.py`, `tests/test_preflight.py`, `tests/test_version.py`, `tests/test_modules.py` | pure-logic tests, the gate's own tests, build-stamp tests, the vendor-module framework |
 | `assets/gpu-observe.svg` | icon source (editable vector) |
 | `assets/gpu-observe.ico` | multi-size icon (16–256 px) used by PyInstaller, Inno Setup and source runs |
 | `ARCHITECTURE.md` | newcomer's tour: threads, payload, tabs, build/release/update flow |
@@ -598,7 +599,11 @@ the app tick); this is a collector gap, not a UI/render bug.
   two real cards. `default_view(groups)` opens on the discrete card with the most
   dedicated VRAM, falling back to the VRAM spread only when nothing identifies as
   discrete. `_view_chosen` applies it once; SLI grouping by normalised model name
-  is unchanged.
+  is unchanged. **The per-brand rules live in the vendor modules** (each
+  `modules/{nvidia,amd,intel}.py` owns a `kind()`); `gpu_observe.gpu_kind` is now
+  a thin wrapper over `modules.kind()`, which the registry dispatches by name and
+  falls back to `modules.base.generic_kind` (the VRAM-size rule) for a name no
+  vendor claims. Add a vendor's classifier in its own module, not the monolith.
 * **The version is `major.minor.patch`, and the patch is the build.**
   `APP_VERSION` is the release line (`1.1`) and moves only for a minor/major
   release - the only time CHANGELOG.md gains a section (`## [1.1]`), which
@@ -654,7 +659,10 @@ the app tick); this is a collector gap, not a UI/render bug.
   edge and hotspot temperature, socket power, GFX clock, fan - never overriding
   LHM, with a 5 s cache, a 2 s timeout and self-disable after 3 failures; the
   source label then reads `amd-smi + ADL`. `parse_amd_smi()` is deliberately
-  lenient about ROCm's schema drift and ignores memory (unit changes). The
+  lenient about ROCm's schema drift and ignores memory (unit changes).
+  **Both now live in `modules/amd.py`** (the AMD vendor module), behind the
+  `VendorSampler` contract in `modules/base.py`; the worker drives them through
+  `modules.samplers()` and never names them. The
   worker also logs `vendor tools: amd-smi=… rocm-smi=… hipInfo=… xpu-smi=…`
   once per session on AMD/Intel hardware. The only NVIDIA-only values
   are power limit, PCIe link (gen/width) and the dmon-fed PCIe byte chart - and
