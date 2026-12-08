@@ -6,16 +6,12 @@ for people using the app, not how it is built.
 ## [Unreleased]
 
 ### Fixed
-- **Chart headers name the card again.** In the All-GPUs view, narrow chart
-  headers used to drop the series names entirely and show bare values, so you
-  could not tell which card a line belonged to. Names are now truncated to fit
-  (with an ellipsis) instead of vanishing.
+- Chart headers in the All-GPUs view now name the card instead of showing bare
+  values when the chart is narrow.
 
 ### Changed
-- Internal: the pure logic moved out of `gpu_observe.py` into `modules/gguf.py`
-  (GGUF parsing), `modules/servers.py` (server discovery) and
-  `modules/memorymap.py` (the memory map's one split rule). No behaviour change;
-  the 226-test suite passes unchanged.
+- Internal refactor: GGUF parsing, server discovery and the memory map moved
+  into `modules/`. No behaviour change.
 
 ## [1.1] - 2026-12-01
 
