@@ -18,6 +18,8 @@ import pytest
 
 import gpu_observe
 import modules
+import modules.gguf as gguf_mod
+import modules.servers as servers_mod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -157,7 +159,7 @@ def test_helper_source_name():
 # ---------------------------------------------------------------------------
 
 def test_read_gguf_metadata(tmp_path):
-    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(_base_entries())))
+    model = gguf_mod.read_gguf(_write(tmp_path, _gguf(_base_entries())))
     assert model["arch"] == "llama"
     assert model["name"] == "Test Model"
     assert model["layers"] == 4
@@ -173,7 +175,7 @@ def test_read_gguf_params_and_quant(tmp_path):
         ("blk.0.attn_k.weight", [256, 64], 12),   # Q4_K
         ("output_norm.weight", [256], 1),          # F16
     ]
-    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(_base_entries(), tensors)))
+    model = gguf_mod.read_gguf(_write(tmp_path, _gguf(_base_entries(), tensors)))
     assert model["params"] == 256 * 64 + 256 * 64 + 256
     assert model["quant"] == "Q4_K"
 
@@ -184,12 +186,12 @@ def test_read_gguf_vision_tensors(tmp_path):
         ("v.blk.0.attn_q.weight", [256, 64], 12),     # Q4_K, vision tower
         ("mm.0.weight", [256], 1),                    # F16, projector
     ]
-    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(_base_entries(), tensors)))
+    model = gguf_mod.read_gguf(_write(tmp_path, _gguf(_base_entries(), tensors)))
     assert model["tensor_bytes"] == 9216 + 9216 + 512
     assert model["vision_bytes"] == 9216 + 512
     assert model["text_bytes"] == 9216
-    assert gpu_observe._is_vision_tensor("model.vision_tower.conv1.weight")
-    assert not gpu_observe._is_vision_tensor("blk.3.attn_q.weight")
+    assert gguf_mod._is_vision_tensor("model.vision_tower.conv1.weight")
+    assert not gguf_mod._is_vision_tensor("blk.3.attn_q.weight")
 
 
 def test_read_gguf_large_token_array(tmp_path):
@@ -200,27 +202,27 @@ def test_read_gguf_large_token_array(tmp_path):
     entries.insert(2, _kv_arr_str("tokenizer.ggml.tokens", tokens))
     entries.append(_kv_u32("llama.attention.key_length", 32))
 
-    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(entries)))
+    model = gguf_mod.read_gguf(_write(tmp_path, _gguf(entries)))
     assert model["arch"] == "llama"
     assert model["key_length"] == 32
 
 
 def test_read_gguf_missing_file():
-    assert gpu_observe.read_gguf("does-not-exist.gguf") == {}
+    assert gguf_mod.read_gguf("does-not-exist.gguf") == {}
 
 
 def test_read_gguf_not_gguf(tmp_path):
-    assert gpu_observe.read_gguf(_write(tmp_path, b"NOPE" + b"\x00" * 32)) == {}
+    assert gguf_mod.read_gguf(_write(tmp_path, b"NOPE" + b"\x00" * 32)) == {}
 
 
 def test_read_gguf_is_cached(tmp_path):
     path = _write(tmp_path, _gguf(_base_entries()))
-    first = gpu_observe.read_gguf(path)
-    second = gpu_observe.read_gguf(path)
+    first = gguf_mod.read_gguf(path)
+    second = gguf_mod.read_gguf(path)
     assert first == second
     # mutating the returned dict must not poison the cache
     second["arch"] = "mutated"
-    assert gpu_observe.read_gguf(path)["arch"] == "llama"
+    assert gguf_mod.read_gguf(path)["arch"] == "llama"
 
 
 # ---------------------------------------------------------------------------
@@ -233,25 +235,25 @@ def _model(layers=33, kv_heads=4, embedding=4096, heads=16, key_len=256, value_l
 
 
 def test_kv_element_bytes():
-    assert gpu_observe._kv_element_bytes(None) == 2.0
-    assert gpu_observe._kv_element_bytes("f16") == 2.0
-    assert gpu_observe._kv_element_bytes("q8_0") == 34 / 32
-    assert gpu_observe._kv_element_bytes("q4_0") == 18 / 32
+    assert gguf_mod._kv_element_bytes(None) == 2.0
+    assert gguf_mod._kv_element_bytes("f16") == 2.0
+    assert gguf_mod._kv_element_bytes("q8_0") == 34 / 32
+    assert gguf_mod._kv_element_bytes("q4_0") == 18 / 32
 
 
 def test_estimate_kv_fp16():
     # K+V, one element each: 33 layers * 4 heads * 2 * 256 * 2 bytes
-    assert gpu_observe.estimate_kv_bytes_per_token(_model(), {}) == 33 * 4 * 512 * 2
+    assert gguf_mod.estimate_kv_bytes_per_token(_model(), {}) == 33 * 4 * 512 * 2
 
 
 def test_estimate_kv_q8():
     flags = {"ctk": "q8_0", "ctv": "q8_0"}
     expected = 33 * 4 * 512 * (34 / 32)
-    assert gpu_observe.estimate_kv_bytes_per_token(_model(), flags) == pytest.approx(expected)
+    assert gguf_mod.estimate_kv_bytes_per_token(_model(), flags) == pytest.approx(expected)
 
 
 def test_estimate_kv_needs_geometry():
-    assert gpu_observe.estimate_kv_bytes_per_token({}, {}) is None
+    assert gguf_mod.estimate_kv_bytes_per_token({}, {}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -534,20 +536,20 @@ def test_memory_map_tiles_keep_cpu_vision_separate():
 
 
 def test_parse_server_flags_mmproj():
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["-m", "model.gguf", "--mmproj", "mmproj.gguf",
          "--no-mmproj-offload"])
     assert flags["model_path"] == "model.gguf"
     assert flags["mmproj_path"] == "mmproj.gguf"
     assert flags["no_mmproj_offload"] is True
-    assert gpu_observe.parse_server_flags(["--no-mmproj"])["mmproj_disabled"] is True
+    assert servers_mod.parse_server_flags(["--no-mmproj"])["mmproj_disabled"] is True
 
 
 def test_parse_server_flags_mmproj_device_none():
     # LM Studio spells "vision encoder stays on the CPU" as
     # `--mmproj-device none`; it must set the same flag as
     # --no-mmproj-offload so the map moves the vision slice to the RAM row.
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["--model", "model.gguf", "--mmproj", "mmproj.gguf",
          "--mmproj-device", "none"])
     assert flags["mmproj_path"] == "mmproj.gguf"
@@ -555,14 +557,14 @@ def test_parse_server_flags_mmproj_device_none():
     assert flags["no_mmproj_offload"] is True
     assert gpu_observe._mmproj_flag_name(flags) == "--mmproj-device none"
     # a real device list is not "none": the encoder is offloaded
-    flags = gpu_observe.parse_server_flags(["--mmproj-device", "CUDA0"])
+    flags = servers_mod.parse_server_flags(["--mmproj-device", "CUDA0"])
     assert flags.get("no_mmproj_offload") is None
     assert gpu_observe._mmproj_flag_name(flags) == "--mmproj-device CUDA0"
     assert gpu_observe._mmproj_flag_name({}) == "--no-mmproj-offload"
 
 
 def test_parse_server_flags_positional_model_skips_mmproj():
-    flags = gpu_observe.parse_server_flags(["--mmproj", "mmproj.gguf", "model.gguf"])
+    flags = servers_mod.parse_server_flags(["--mmproj", "mmproj.gguf", "model.gguf"])
     assert flags["model_path"] == "model.gguf"
     assert flags["mmproj_path"] == "mmproj.gguf"
 
@@ -655,7 +657,7 @@ def test_memory_map_tiles_measured_shared_can_move_kv_to_host():
 
 
 def test_parse_server_flags_draft_model():
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["--spec-draft-model", "draft.gguf", "-m", "target.gguf"])
     assert flags["model_path"] == "target.gguf"
     assert flags["draft_path"] == "draft.gguf"
@@ -679,22 +681,22 @@ def test_memory_map_tiles_draft_survives_the_boundary_clamp():
 
 
 def test_parse_server_flags_kv_and_moe():
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["--no-kv-offload", "--n-cpu-moe", "12", "--load-mode", "none",
          "--spec-type", "draft-mtp"])
     assert flags["kv_offload"] is False
     assert flags["n_cpu_moe"] == 12
     assert flags["load_mode"] == "none"
     assert flags["spec_type"] == "draft-mtp"
-    assert gpu_observe.parse_server_flags(["--kv-offload"])["kv_offload"] is True
-    assert gpu_observe.parse_server_flags(["-nkvo"])["kv_offload"] is False
-    assert gpu_observe.parse_server_flags(["-kvo"])["kv_offload"] is True
+    assert servers_mod.parse_server_flags(["--kv-offload"])["kv_offload"] is True
+    assert servers_mod.parse_server_flags(["-nkvo"])["kv_offload"] is False
+    assert servers_mod.parse_server_flags(["-kvo"])["kv_offload"] is True
 
 
 def test_parse_server_flags_cpu_placement_flags():
     # Every llama.cpp flag that moves weights to the CPU must be recognised,
     # or the map's layer split / notes lie about them.
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["--device", "none", "--cpu-moe", "--n-cpu-ffn", "8",
          "--override-tensor", "exps=CPU"])
     assert flags["device"] == "none" and flags["device_none"] is True
@@ -702,11 +704,11 @@ def test_parse_server_flags_cpu_placement_flags():
     assert flags["n_cpu_ffn"] == 8
     assert flags["override_tensor"] == "exps=CPU"
     # short forms
-    short = gpu_observe.parse_server_flags(["-dev", "none", "-cmoe", "-ncffn", "4"])
+    short = servers_mod.parse_server_flags(["-dev", "none", "-cmoe", "-ncffn", "4"])
     assert short["device_none"] is True and short["cpu_moe"] is True
     assert short["n_cpu_ffn"] == 4
     # a real device list is not "none": offload still happens
-    flags = gpu_observe.parse_server_flags(["--device", "ROCm0,ROCm1"])
+    flags = servers_mod.parse_server_flags(["--device", "ROCm0,ROCm1"])
     assert flags["device"] == "ROCm0,ROCm1"
     assert flags.get("device_none") is None
 
@@ -1070,11 +1072,11 @@ def _kv_arr_i32(key: str, values: list[int]) -> bytes:
 
 
 def test_scalar_int_normalises_arrays():
-    assert gpu_observe._scalar_int([4, 8, 2]) == 8
-    assert gpu_observe._scalar_int([]) == 0
-    assert gpu_observe._scalar_int(None) == 0
-    assert gpu_observe._scalar_int("12") == 12
-    assert gpu_observe._scalar_int(True) == 1
+    assert gguf_mod._scalar_int([4, 8, 2]) == 8
+    assert gguf_mod._scalar_int([]) == 0
+    assert gguf_mod._scalar_int(None) == 0
+    assert gguf_mod._scalar_int("12") == 12
+    assert gguf_mod._scalar_int(True) == 1
 
 
 def test_read_gguf_per_layer_head_count(tmp_path):
@@ -1086,15 +1088,15 @@ def test_read_gguf_per_layer_head_count(tmp_path):
         _kv_arr_i32("inkling2_loop.attention.head_count", [16, 24, 24]),
         _kv_arr_i32("inkling2_loop.attention.head_count_kv", [8, 8, 8]),
     ]
-    model = gpu_observe.read_gguf(_write(tmp_path, _gguf(entries)))
+    model = gguf_mod.read_gguf(_write(tmp_path, _gguf(entries)))
     assert model["heads"] == 24
     assert model["kv_heads"] == 8
-    assert gpu_observe.estimate_kv_bytes_per_token(model, {}) > 0
+    assert gguf_mod.estimate_kv_bytes_per_token(model, {}) > 0
 
 
 def test_kv_estimate_survives_list_fields():
     model = {"layers": 24, "heads": [16, 24], "kv_heads": [8], "embedding": 2304}
-    assert gpu_observe.estimate_kv_bytes_per_token(model, {}) > 0
+    assert gguf_mod.estimate_kv_bytes_per_token(model, {}) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1298,7 +1300,7 @@ def test_every_version_string_matches_app_version():
 # ---------------------------------------------------------------------------
 
 def test_parse_server_flags_llama_cpp():
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["llama-server.exe", "-m", r"C:\models\qwen.gguf", "-ngl", "999",
          "-c", "8192", "--port", "1234", "--host", "0.0.0.0"])
     assert flags["model_path"] == r"C:\models\qwen.gguf"
@@ -1309,7 +1311,7 @@ def test_parse_server_flags_llama_cpp():
 
 
 def test_parse_server_flags_koboldcpp_positional_model():
-    flags = gpu_observe.parse_server_flags(
+    flags = servers_mod.parse_server_flags(
         ["koboldcpp.exe", r"C:\models\llama.gguf", "--contextsize", "4096",
          "--gpulayers", "20", "--port", "5001"])
     assert flags["model_path"] == r"C:\models\llama.gguf"
@@ -1319,14 +1321,14 @@ def test_parse_server_flags_koboldcpp_positional_model():
 
 
 def test_parse_server_flags_tgi_and_vllm():
-    tgi = gpu_observe.parse_server_flags(
+    tgi = servers_mod.parse_server_flags(
         ["text-generation-launcher", "--model-id", "meta-llama/Llama-3-8B",
          "--max-total-tokens", "6000", "--port", "8080"])
     assert tgi["model_path"] == "meta-llama/Llama-3-8B"
     assert tgi["ctx"] == 6000
     assert tgi["port"] == 8080
 
-    vllm = gpu_observe.parse_server_flags(
+    vllm = servers_mod.parse_server_flags(
         ["python", "-m", "vllm.entrypoints.openai.api_server",
          "--model", "meta-llama/Llama-3-8B", "--max-model-len", "8192"])
     assert vllm["model_path"] == "meta-llama/Llama-3-8B"
@@ -1341,7 +1343,7 @@ def test_ports_from_connections_keeps_only_listeners():
                    conn("ESTABLISHED", addr("127.0.0.1", 5000)),
                    conn("LISTEN", addr("0.0.0.0", 8080)),
                    conn("LISTEN", None)]
-    assert gpu_observe.ports_from_connections(connections) == [1234, 8080]
+    assert servers_mod.ports_from_connections(connections) == [1234, 8080]
 
 
 VLLM_METRICS = """# HELP vllm:kv_cache_usage_perc KV-cache usage.

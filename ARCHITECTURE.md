@@ -1,6 +1,10 @@
 # Architecture
 
-GPU Observe is a single-file PyQt6 window on top of a tiny C# sensor helper.
+GPU Observe is a PyQt6 window on top of a tiny C# sensor helper. The front
+interface is one file (`gpu_observe.py`); the pure, testable logic - vendor
+identity, GGUF parsing, server discovery, the memory-map split - lives in the
+`modules/` package and is imported back, so the monolith never hard-codes a
+brand or re-derives a rule.
 This document is the map: what runs where, how data reaches the screen, and how
 a release is built, installed and updated. Day-to-day rules for changing the
 code live in [AGENTS.md](AGENTS.md); this file is the newcomer's tour.
@@ -38,7 +42,13 @@ helper is a child process assigned to a Windows job with
 
 | Path | Role |
 |---|---|
-| `gpu_observe.py` | The whole application: collector threads, widgets, updater, CLI |
+| `gpu_observe.py` | The front interface: collector threads, widgets, updater, CLI (~5.3k lines). Pure logic with a natural seam now lives in `modules/` and is imported back; the monolith re-exports the names so `gpu_observe.<name>` still works |
+| `modules/base.py` | The vendor-profile/sampler contract + shared primitives (`MIB`, `norm_name`, `generic_kind`) |
+| `modules/{nvidia,amd,intel}.py` | Per-brand identity tables, sensor names, `kind()` classifiers, CLI samplers |
+| `modules/gguf.py` | GGUF file parsing: header walk, tensor table, quant/vision/MoE-expert shares, KV geometry. Reports facts about a model file; never placement policy |
+| `modules/servers.py` | Model-server discovery: one command-line parser for the whole llama.cpp family + KoboldCpp/TGI/vLLM, listening ports, `/slots` + Prometheus parsing |
+| `modules/memorymap.py` | The two capacity bars: the one split rule (`measured_model_tiles`, `memory_map_tiles`, `owner_map_tiles`), `llm_segments`, `offload_split`, `normalize_process_vram`, `spill_state`, the SEG colour palette |
+| `modules/placement.py` | llama.cpp's load report parser (`model/KV/compute buffer size`, `offloaded N/M layers`) + the GGUF layer plan |
 | `helper/sensor_host.cs` | C# 5 collector; prints one `DATA {…}` JSON line per sample |
 | `helper/sensor-host.exe` | Compiled collector (`/platform:x64`) |
 | `helper/*.dll` | LibreHardwareMonitorLib and dependencies (MPL-2.0, unmodified) |
@@ -46,6 +56,7 @@ helper is a child process assigned to a Windows job with
 | `tools/build-app.bat` | PyInstaller one-file build → `dist\GPU-Observe.exe` |
 | `install/install.ps1` | Per-user installer: latest release, shortcuts, uninstall entry |
 | `tests/test_gpu_observe.py` | Pure-function test suite (no GPU, no Qt window needed) |
+| `tests/test_placement_invariants.py` | Sweeps the input space against the six placement invariants |
 | `.github/workflows/build.yml` | CI: pyflakes + tests, build, verify x64, publish on `v*` tags |
 | `docs/` | Screenshots used by the README |
 | `AGENTS.md` | Working rules and gotchas for agents/contributors |
@@ -72,10 +83,11 @@ helper is a child process assigned to a Windows job with
      (`Local Usage`, falling back to `Dedicated Usage` on pre-1903 Windows) and
      `normalize_process_vram()` drops or fits any row the adapter's own usage
      contradicts, so the rows can never add up to more than the card,
-   - reads the model GGUF header, the optional `--mmproj` projector, the
-     `--spec-draft-model` draft and the KV-offload flag (`--no-kv-offload`), so
-     the row carries text-weight, vision-encoder, draft and host-side KV
-     placement separately,
+   - reads the model GGUF header (`modules/gguf.py`), the optional `--mmproj`
+     projector, the `--spec-draft-model` draft and the KV-offload flag
+     (`--no-kv-offload`) - the command-line parsing itself is one parser for
+     the whole server family in `modules/servers.py` - so the row carries
+     text-weight, vision-encoder, draft and host-side KV placement separately,
    - asks **LlmProbe** for live server gauges over HTTP (`/slots`, else vLLM's
      `/metrics`),
    - emits **one payload** – see the contract in [AGENTS.md](AGENTS.md).
@@ -99,8 +111,9 @@ Three tabs, all driven by the same payload:
 
 ### Memory map maths
 
-Two tiling functions produce the bars. `memory_map_tiles()` (pure,
-unit-tested) models the *loader's plan* - a model file, an `-ngl` split, a KV
+All of this lives in **`modules/memorymap.py`** (pure, unit-tested; the
+tests import it through `gpu_observe.<name>` re-exports). Two tiling
+functions produce the bars. `memory_map_tiles()` models the *loader's plan* - a model file, an `-ngl` split, a KV
 pool - and fills the card even when the driver could not honour the plan.
 
 Where the split *comes from*: `modules/placement.py` parses llama.cpp's own
@@ -110,7 +123,7 @@ exact per-card weights and cache. When no log exists - the current LM Studio
 backend writes none - `plan_from_gguf()` computes the same allocation from the
 tensor table's per-layer bytes, which is the arithmetic the loader itself runs.
 
-`measured_model_tiles()` (pure, unit-tested) is what the UI actually draws,
+`measured_model_tiles()` is what the UI actually draws,
 and its split policy is stated once, in one place, as **the** rule: the cache
 in use is resident at its size and the weights take the rest; a cache at least
 as large as the whole card shares it in proportion. `tests/test_placement_invariants.py`
@@ -150,9 +163,9 @@ The two bars are scaled to their own capacities:
   mark the spill. `--no-kv-offload` passes `kv_in_vram=False`, so the used KV
   stays on this row even when the card has room.
 
-With no model loaded, `owner_map_tiles()` (pure, unit-tested) builds the same
+With no model loaded, `owner_map_tiles()` builds the same
 two bars by **owner**: each process holding at least `PROCESS_SLICE_FLOOR`
-(1 GiB) becomes a named slice, the long tail is one grey "Other apps" block,
+(500 MB) becomes a named slice, the long tail is one grey "Other apps" block,
 and the largest holder is always named so an idle desktop does not dissolve
 into "Other apps". Its SYSTEM RAM row's GPU-sourced slice is the measured
 **Shared GPU memory** - the WDDM shared counter summed across the card's

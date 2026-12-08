@@ -5,6 +5,18 @@ for people using the app, not how it is built.
 
 ## [Unreleased]
 
+### Fixed
+- **Chart headers name the card again.** In the All-GPUs view, narrow chart
+  headers used to drop the series names entirely and show bare values, so you
+  could not tell which card a line belonged to. Names are now truncated to fit
+  (with an ellipsis) instead of vanishing.
+
+### Changed
+- Internal: the pure logic moved out of `gpu_observe.py` into `modules/gguf.py`
+  (GGUF parsing), `modules/servers.py` (server discovery) and
+  `modules/memorymap.py` (the memory map's one split rule). No behaviour change;
+  the 226-test suite passes unchanged.
+
 ## [1.1] - 2026-12-01
 
 > **Hotfix 1.1.30.** The update window now shows real progress, the VRAM

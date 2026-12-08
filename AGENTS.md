@@ -5,10 +5,14 @@ If something here contradicts the code, the code wins — then fix this file.
 
 ## TL;DR
 
-A single-file PyQt6 GPU monitor (`gpu_observe.py`, ~6.8k lines, v1.1) plus a
-tiny C# helper (`helper/sensor_host.cs`) that does all the measuring. The helper
-prints one JSON line per sample on stdout; Python reads it and feeds the UI.
-No Python dependencies beyond **PyQt6** and **psutil**, no kernel driver.
+A PyQt6 GPU monitor (`gpu_observe.py`, the front interface, ~5.3k lines,
+v1.1) plus a tiny C# helper (`helper/sensor_host.cs`) that does all the
+measuring. The helper prints one JSON line per sample on stdout; Python reads
+it and feeds the UI. The pure, testable logic lives in the `modules/` package
+(vendor identity, GGUF parsing, server discovery, the memory-map split) and is
+imported back into the monolith, which re-exports the names so
+`gpu_observe.<name>` keeps working. No Python dependencies beyond **PyQt6**
+and **psutil**, no kernel driver.
 Everything is 64-bit: Qt 6 has no 32-bit Windows builds and the helper's
 LibreHardwareMonitor assembly is PE32+.
 
@@ -244,8 +248,11 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
 
 | Path | What it is |
 |---|---|
-| `gpu_observe.py` | the entire app (the front interface; no brand is hard-coded here) |
+| `gpu_observe.py` | the front interface (collector threads, widgets, updater, CLI; no brand is hard-coded here). Pure logic lives in `modules/` and is imported back; an `__all__` re-export keeps `gpu_observe.<name>` working for the tests |
 | `modules/` | the **vendor framework** the front interface pulls brands from: `base.py` (the `VendorProfile`/`VendorSampler` contract + the shared primitives `MIB`/`NO_WINDOW`/`norm_name`/`generic_kind`), `nvidia.py`/`amd.py`/`intel.py` (each brand's identity table, sensor names, `kind()` classifier and CLI sampler: `NvidiaSmi`/`PcieDmon`, `AmdSmi`/`parse_amd_smi`, `IntelIgpu`), `__init__.py` (the `REGISTRY` + `kind()`/`sampler_for()`/`samplers()` lookups). Drop in a new `qualcomm.py` and it joins with no other change |
+| `modules/gguf.py` | **what is in a model file.** The GGUF header walk, tensor table, quant detection (by element count), vision-tensor and MoE-expert shares, `layer_bytes`, KV geometry (`estimate_kv_bytes_per_token`), `expert_cpu_bytes`. Facts about the file only - never placement policy. The MoE/vision predicates live here rather than in a separate module: they are name filters over the same tensor pass |
+| `modules/servers.py` | **finding the server.** One command-line parser for the whole family (`parse_server_flags`: llama.cpp/LM Studio, KoboldCpp's positional model, TGI, vLLM; every weight-moving flag), `LLM_EXE_HINTS`, `llm_process_info`, `listening_ports`, `prometheus_values`/`metrics_sample` (vLLM), `kv_usage_percent` (the `/slots` pool is repeated per slot). No Qt, no GPU |
+| `modules/memorymap.py` | **the two capacity bars.** The one split rule (`measured_model_tiles`), the loader-plan tiler (`memory_map_tiles`), the per-owner map (`owner_map_tiles`), `llm_segments`, `offload_split`, `kv_placement`, `normalize_process_vram`, `spill_state`, `pending_tiles`, the SEG/OWNER colour palette, `gb`/`GIB`. Guarded by `tests/test_placement_invariants.py` - see *Placement: the rules* below |
 | `modules/placement.py` | **where the model actually lives.** Parses llama.cpp's own load report (`Vulkan0 model buffer size = … MiB`, `KV buffer size = …`, `compute buffer size = …`, `offloaded N/M layers`) into per-device buffers, and falls back to the loader's arithmetic on the GGUF tensor table (`layer_bytes`). Pure parsers + `find_load_report()`; no vendor code |
 | `helper/sensor_host.cs` | the collector (C# **5** — see gotchas) |
 | `helper/sensor-host.exe` | compiled collector (`/platform:x64`) |
@@ -277,7 +284,9 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
 llama-server log        ──load report: model/KV/compute buffer size──▶  modules/placement.py
 (gpu_observe.llm)                                                    │ per-device split
                                                                      ▼
-                                                          measured_model_tiles(weights_gpu=…)
+  server cmdline ──▶ modules/servers.py ──▶ modules/gguf.py ──▶  modules/memorymap.py
+  (flags, ports)     (llm_process_info)    (header, quant,       (the one split rule,
+                                            vision/expert bytes)     two capacity bars)
 
 helper/sensor-host.exe  ──stdout: "DATA {json}" every interval──▶  SensorHost (QThread)
       │ sensors (LibreHardwareMonitorLib: NVAPI/ADL/IGCL)               │ .gpus, .proc_rows,
@@ -515,7 +524,8 @@ through all three input paths.
 
 ### 1. There is exactly one split rule
 
-`measured_model_tiles()` owns it. In one sentence: **the KV cache in use is
+`measured_model_tiles()` - in **`modules/memorymap.py`** since the module
+extraction - owns it. In one sentence: **the KV cache in use is
 resident at its in-use size and the weights take the rest; if the cache alone
 is at least the whole card, neither can be "first", so the two share the card
 in proportion.**
