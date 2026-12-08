@@ -99,8 +99,44 @@ Three tabs, all driven by the same payload:
 
 ### Memory map maths
 
-`memory_map_tiles()` (pure, unit-tested) produces two bars scaled to their own
-capacities:
+Two tiling functions produce the bars. `memory_map_tiles()` (pure,
+unit-tested) models the *loader's plan* - a model file, an `-ngl` split, a KV
+pool - and fills the card even when the driver could not honour the plan.
+
+Where the split *comes from*: `modules/placement.py` parses llama.cpp's own
+load report (`model buffer size`, `KV buffer size`, `compute buffer size`,
+`offloaded N/M layers`, per backend device) out of the server log, giving
+exact per-card weights and cache. When no log exists - the current LM Studio
+backend writes none - `plan_from_gguf()` computes the same allocation from the
+tensor table's per-layer bytes, which is the arithmetic the loader itself runs.
+
+`measured_model_tiles()` (pure, unit-tested) is what the UI actually draws,
+and its split policy is stated once, in one place, as **the** rule: the cache
+in use is resident at its size and the weights take the rest; a cache at least
+as large as the whole card shares it in proportion. `tests/test_placement_invariants.py`
+sweeps weights x cache x resident x shared across all three input paths and
+asserts that neither slice can ever vanish - see *Placement: the rules* in
+[AGENTS.md](AGENTS.md) before changing it.
+
+It keeps the plan only for *names and shares* (which resident byte is weights,
+which is the KV cache) but takes every total from the measurements - the
+process's WDDM **Local Usage** for what is resident, **Non Local Usage** for
+what is host-backed, the card's own usage, the machine's RAM. It takes a
+`vision_cpu` argument so a CPU-resident vision encoder (`--mmproj-device none`)
+cannot be silently put back on the GPU side by the aggregate `weights_cpu`.
+It takes `weights_gpu` / `kv_gpu` when the load report has them (or the layer
+plan when it does not), so the card is filled in the loader's own allocation
+order instead of by a priority rule: weights first, then the cache, then
+compute. With only a plan and both bigger than the card, the two share it
+proportionally - claiming either first hides the other, which is the bug that
+drew 15.64 GB of weights as 100% KV cache.
+
+The placement flags (`--device none`, `--cpu-moe`, `--n-cpu-ffn`,
+`--override-tensor`, `-nkvo`, both vision spellings) only decide what the
+resident bytes are *called* and which notes are shown - the totals never
+depended on them.
+
+The two bars are scaled to their own capacities:
 
 - **VRAM row** – the model (blue) + Vision (green) + the draft model
   (magenta) + the KV cache (red) + other apps (grey) + free. The fill uses the
@@ -151,7 +187,11 @@ frames) if you change it.
 `build-app.bat` refuses a 32-bit interpreter: Qt 6 has no 32-bit Windows builds
 and LibreHardwareMonitorLib is a PE32+ assembly. The EXE embeds the helper, Qt,
 Python and the licence texts; it writes `gpu-observe.ini` and
-`gpu-observe.log` next to itself on first run.
+`gpu-observe.log` next to itself on first run. It also bundles `assets/`
+(`--add-data "assets;assets"`) - without it `icon_path()` finds no ICO in a
+frozen build, `setWindowIcon` is never called, and the **taskbar button** shows
+the default Windows icon (the desktop/Start-Menu icons still work, because
+those come from the EXE's embedded `--icon` resource, a separate mechanism).
 
 ### The gate
 

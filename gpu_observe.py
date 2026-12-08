@@ -43,6 +43,9 @@ import modules  # vendor profiles: modules/{nvidia,amd,intel}.py + registry
 # monolith imports them back so they are defined exactly once.
 from modules.base import (DISCRETE_VRAM, INTEGRATED_VRAM, IS_WINDOWS, MIB,
                           NO_WINDOW, norm_name)
+# llama.cpp's own per-device buffer report: weights vs KV vs compute on each
+# card, read from the server log instead of inferred from -ngl.
+from modules import placement as placement_mod
 # The vendor CLI reference tools (NvidiaSmi/AmdSmi/IntelIgpu) live in the vendor
 # modules; the worker drives them through the registry (modules.samplers()) and
 # never names one. See modules/{nvidia,amd,intel}.py for the classes themselves.
@@ -457,7 +460,9 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
                          main_legend=None, vision_legend=None, draft_legend=None,
                          spill_label="KV cache", spill_legend="KV cache",
                          other_kind="apps",
-                         weights_card_total=None) -> dict:
+                         weights_card_total=None,
+                         weights_gpu=None, kv_gpu=None,
+                         compute_gpu=None) -> dict:
     """Tile the model's memory from what the card measures, not what was planned.
 
     ``memory_map_tiles`` models the loader's plan: a model file, a ``-ngl``
@@ -522,10 +527,35 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     # pages cost no VRAM, so the reserved pool (kv_pool) stays a fact in the
     # caption, not a bar slice. The weights fill whatever the cache leaves,
     # capped at their file size (a file on disk does not grow).
-    kv_vram = min(kv_used, resident) if kv_in_vram else 0.0
+    # === THE ONE RULE. Do not add a second one. ==========================
+    # The cache in use is a measurement, so it is resident at that size and the
+    # weights take the rest. The single exception is a cache that alone is at
+    # least the whole card: then neither allocation can be "first", because a
+    # cache bigger than the card is not a claim on the card, so the two share
+    # it in proportion. That is the entire policy - every past bug here came
+    # from adding an ordering on top of it ("weights first" hid the cache,
+    # "cache first" hid the weights). See tests/test_placement_invariants.py:
+    # both slices must stay visible whenever the plan has both.
+    if weights_gpu is None and kv_gpu is None:
+        weight_plan = planned_gpu
+        cache_plan = kv_used if kv_in_vram else 0.0
+    else:
+        # llama.cpp published this card's buffers at load (modules/placement),
+        # so the plans are exact rather than derived from -ngl.
+        weight_plan = max(0.0, float(weights_gpu or 0.0))
+        cache_plan = max(0.0, float(kv_gpu or 0.0)) if kv_in_vram else 0.0
+    if cache_plan > 0.0 and cache_plan >= resident:
+        planned = weight_plan + cache_plan
+        share = (resident / planned) if planned > 0.0 else 0.0
+        weights_resident = weight_plan * share
+        kv_vram = cache_plan * share
+    else:
+        kv_vram = min(cache_plan, resident)
+        weights_resident = min(weight_plan, max(0.0, resident - kv_vram))
     kv_host = min(max(0.0, kv_used - kv_vram), host)
-
-    weights_resident = max(0.0, min(planned_gpu, resident - kv_vram))
+    # Whatever is left is the process's own runtime (compute / graph buffers /
+    # staging). ``compute_gpu`` from the report is named in the notes, not
+    # double-counted here.
     runtime_vram = max(0.0, resident - kv_vram - weights_resident)
     # One process's VRAM spans every card the model is on, so the file is the
     # server's total, not one card's. When the caller passes the server-wide
@@ -533,7 +563,7 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     # (by the share of that total the resident block holds); the rest of the
     # resident bytes are the process's own runtime, not more model.
     card_total = max(0.0, float(weights_card_total or 0.0))
-    if card_total > 0.0:
+    if card_total > 0.0 and weights_gpu is None:
         # Each card's model block is capped at its share of the server's
         # resident total (resident / card_total, the loader's GPU-side weights
         # plan scaled by that share). The share is measured from the driver's
@@ -543,7 +573,8 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
         weights_resident = max(0.0, min(weights_resident,
                                          planned_gpu * share))
         runtime_vram = max(0.0, resident - kv_vram - weights_resident)
-    scale = (weights_resident / planned_gpu) if planned_gpu else 0.0
+    scale = (min(1.0, weights_resident / planned_gpu)
+             if planned_gpu else 0.0)
     text_vram = text_gpu * scale
     vision_vram = vision_gpu * scale
     draft_vram = draft_gpu * scale
@@ -1152,14 +1183,24 @@ def read_gguf(path: str) -> dict:
     vision_bytes = 0
     expert_bytes = 0
     moe_layers = set()
+    # Bytes per transformer layer, keyed by block number. llama.cpp offloads a
+    # prefix of the layers, so this is what turns "-ngl N" into the exact byte
+    # count that lands on a card (modules/placement.plan_from_gguf).
+    layer_bytes: dict = {}
+    outside_layers = 0
     for name, dims, kind in tensors:
         tensor_size = _tensor_bytes(dims, kind)
         tensor_bytes += tensor_size
+        block = (name.split("blk.")[-1].split(".")[0]
+                 if name.startswith("blk.") else "")
+        if block.isdigit():
+            layer_bytes[int(block)] = layer_bytes.get(int(block), 0) + tensor_size
+        else:
+            outside_layers += tensor_size     # token_embd, output, norms
         if _is_vision_tensor(name):
             vision_bytes += tensor_size
         if _is_expert_tensor(name):
             expert_bytes += tensor_size
-            block = name.split("blk.")[-1].split(".")[0] if "blk." in name else ""
             if block.isdigit():
                 moe_layers.add(int(block))
     elements: dict = {}
@@ -1186,6 +1227,8 @@ def read_gguf(path: str) -> dict:
         "vision_bytes": vision_bytes,
         "expert_bytes": expert_bytes,
         "moe_layers": len(moe_layers),
+        "layer_bytes": layer_bytes,
+        "outside_layers": outside_layers,
         "text_bytes": max(0, tensor_bytes - vision_bytes),
         "version": version,
     }
@@ -5427,7 +5470,18 @@ class MainWindow(QMainWindow):
             model.get("moe_layers"),
             max(0.0, text_bytes + vision_bytes - weights_cpu_ngl))
         weights_cpu = weights_cpu_ngl + extra_cpu
+        # llama.cpp prints its own per-device buffer report at load; read it so
+        # the map names the real split instead of approximating it from -ngl.
+        report = placement_mod.find_load_report(
+            str(model.get("path") or ""), proc.get("pid"))
+        # No report in this machine's log (the current LM Studio backend writes
+        # none): fall back to the loader's arithmetic on the tensor table.
+        plan = None if report else placement_mod.plan_from_gguf(
+            model, split["gpu"] if split.get("known") else layers,
+            int(n_moe or 0))
         return {"model_name": str(model.get("name") or ""),
+                "report": report,
+                "plan": plan,
                 "model_size": float(model.get("size_bytes") or 0),
                 "text_bytes": text_bytes,
                 "vision_bytes": vision_bytes,
@@ -5453,6 +5507,26 @@ class MainWindow(QMainWindow):
                 "flags": flags,
                 "server": server,
                 "model": model}
+
+    def _view_card_index(self) -> int | None:
+        """The llama.cpp device index for the selected view (None = all cards).
+
+        llama.cpp numbers its backends (Vulkan0/1, CUDA0/1, ROCm0/1); the view
+        picks one adapter, so a single-card view asks the report for that
+        index. The combined view and an SLI/NVLink group ask for the sum -
+        one card's bar would otherwise claim another card's buffers.
+        """
+        if self.view is None or len(self.groups) <= 1:
+            return None
+        for group in self.groups:
+            if group.get("id") != self.view:
+                continue
+            cards = group.get("cards") or []
+            if len(cards) == 1:
+                index = cards[0].get("index")
+                return index if isinstance(index, int) else None
+            return None
+        return None
 
     def _compute_memory_map(self, snap: dict) -> None:
         """Build both tabs' maps once per payload, from the same builders.
@@ -5546,6 +5620,24 @@ class MainWindow(QMainWindow):
         in an anonymous "shared" block.
         """
         inputs = self._llm_model_inputs(proc)
+        # The load report is the loader's own account of this card: use it when
+        # we have it, so neither slice of the bar is a guess.
+        buffers = placement_mod.gpu_buffers(inputs.get("report"),
+                                             self._view_card_index())
+        kv_on_card = (min(inputs["kv_used"] or 0.0, buffers["kv"])
+                      if buffers.get("kv") is not None else None)
+        weights_on_card = buffers.get("model")
+        if weights_on_card is None and inputs.get("plan"):
+            # Exact allocation from the tensor table; the measured per-card
+            # resident block still distributes it when the model spans cards.
+            plan = inputs["plan"]
+            share = 1.0
+            total_resident = self._llm_resident_total or 0
+            if total_resident and len(self.groups) > 1:
+                share = min(1.0, (proc.get("vram_bytes") or 0) / total_resident)
+            weights_on_card = plan["gpu"] * share
+            if kv_on_card is None and inputs["kv_offload"]:
+                kv_on_card = inputs["kv_used"] or 0.0
         tiles = measured_model_tiles(
             weights_total=inputs["weights_bytes"],
             vision_total=inputs["vision_bytes"],
@@ -5558,6 +5650,9 @@ class MainWindow(QMainWindow):
             vram_bytes=proc.get("vram_bytes") or 0,
             shared_bytes=proc.get("shared_bytes") or 0,
             weights_card_total=self._llm_resident_total or None,
+            weights_gpu=weights_on_card,
+            kv_gpu=kv_on_card,
+            compute_gpu=buffers.get("compute"),
             vram_used=snap.get("vram_used") or 0,
             vram_total=snap.get("vram_total"),
             ram_used=(self.last_payload.get("system") or {}).get("ram_used") or 0,
@@ -6128,6 +6223,15 @@ class MainWindow(QMainWindow):
         if flags.get("override_tensor"):
             notes.append(f"tensor overrides: {flags['override_tensor']} "
                          "(--override-tensor)")
+        evidence = placement_mod.describe(inputs.get("report"),
+                                          self._view_card_index())
+        if evidence:
+            notes.append("llama.cpp load report: " + evidence)
+        elif inputs.get("plan"):
+            plan = inputs["plan"]
+            notes.append(f"GGUF layer plan: {plan['layers_gpu']}/"
+                         f"{plan['layers_total']} layers, "
+                         f"{gb(plan['gpu'])} of weights on the card")
         if split["known"] and split["cpu"] and text_bytes and layers:
             spilled = (text_bytes / layers) * split["cpu"]
             if split.get("estimated"):

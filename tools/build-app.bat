@@ -73,6 +73,7 @@ if not exist "helper\sensor-host.exe" (
     --version-file ".build\version_info.txt" ^
     --icon "assets\gpu-observe.ico" ^
     --add-data "helper;helper" ^
+    --add-data "assets;assets" ^
     --add-data "licenses;licenses" ^
     --add-data "LICENSE;." ^
     --add-data "CREDITS.md;." ^

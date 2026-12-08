@@ -30,7 +30,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 180, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 226, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -57,7 +57,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   180 tests. Green, or stop and read the named files.
+   226 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -69,6 +69,13 @@ checklist to hand to whoever tests a build.
 5. Edit, then **stop and report** - the user decides when to commit and when to
    build (rules above; `build.bat` refuses a dirty tree).
 
+**If the change touches LLM placement** (the memory map, the weights/KV split,
+`measured_model_tiles`, `modules/placement.py`): read
+[Placement: the rules](#placement-the-rules-read-before-touching-the-memory-map)
+first. That section is a contract, not advice - it is the only area here that
+has repeatedly regressed, and it is guarded by
+`tests/test_placement_invariants.py`.
+
 Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 `--shot` grabs the window in-process and never steals focus. Close the
 interactive app first: the single-instance mutex refuses `--shot` while it runs.
@@ -77,21 +84,55 @@ Current release: **v1.1.30** (one versioned EXE). In-app updates from 1.1.29+
 work normally; 1.1.28 and older need one manual start after the known DLL error
 (see the auto-update notes below).
 
-## Where things stand (2026-12-04)
+## Where things stand (2026-12-07)
 
 * **Published:** `v1.1.30` (tag `c38edd5`, built 1.1.30) is the latest GitHub
   release; it attaches exactly one EXE, `GPU-Observe-1.1.30.exe`, plus
   `install.ps1` and `LICENSE`, and its notes open with the **Hotfix 1.1.30**
   blockquote. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
   alias.
-* **Local only (not pushed):** `c369a25` (cold-start docs) and this AGENTS
-  record are local; `main` is ahead of `origin/main`. Pushing is still opt-in:
-  the hook refuses anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Version:** release line `1.1`, local build **`1.1.31` (build 31)** from
-  `c369a25`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.31-Setup.exe` both report 1.1.31. `.build-number` is
-  31, so the next local build is 32. The app code is unchanged since 1.1.30
-  (docs only); **v1.1.30 remains the latest published release**. `CHANGELOG.md` `## [Unreleased]` is empty;
+* **Local only (not pushed):** `main` is well ahead of `origin/main` - the
+  1.1.31-1.1.35 local builds plus the vendor-module framework
+  (`011f056`), the sortable process table / per-card maps (`9a09735`) and the
+  placement-flag commit (`82de065`). Pushing is still opt-in: the hook refuses
+  anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
+* **Local build 1.1.35 (build 35)** from `82de065`: `dist\GPU-Observe.exe`
+  and `dist\GPU-Observe-1.1.35-Setup.exe` both report 1.1.35; preflight
+  `--artifacts` green (197 tests). Verified live against Qwen4-35B-A3B Q4_K
+  (MoE, `--mmproj-device none`): the green Vision slice sits on the SYSTEM RAM
+  row, not VRAM, in all three views. `.build-number` is 35.
+* **Placement-flag audit (done, `82de065`):** every llama.cpp flag that moves
+  weights off the card is now parsed - `--device none` (no offload at all),
+  `--cpu-moe`/`-cmoe`, `--n-cpu-ffn`/`-ncffn`, `--override-tensor`/`-ot`,
+  `-nkvo`/`-kvo`, and both vision spellings (`--no-mmproj-offload`,
+  `--mmproj-device none`/`-mmdev`). The *totals* were never flag-dependent
+  (measured Local/Non Local Usage); the flags only name the resident bytes and
+  drive the notes. Deliberately NOT parsed: `-mg`/`--main-gpu`,
+  `--split-mode`, `--numa`, `--rpc`, `--moe-cache-mib` (they pick *which* GPU,
+  not CPU-vs-GPU; per-adapter measurement keeps totals right) and
+  `LLAMA_ARG_*` env vars (invisible from a command line).
+* **Placement module + the one rule (`modules/placement.py`,
+  `tests/test_placement.py`, `tests/test_placement_invariants.py`):** the
+  weights/KV split is *read* from llama.cpp's load report (`model buffer size` /
+  `KV buffer size` / `compute buffer size` per device, `offloaded N/M layers`)
+  and, where the backend logs none (current LM Studio), computed from the GGUF
+  tensor table's per-layer bytes. The split itself is now one rule with no
+  priority, swept over the input space so a slice can never vanish again - see
+  *Placement: the rules*. 226 tests. Fixes the 15.64 GB MoE that drew as 100%
+  KV cache with zero weights on an 8 GB card; `context.md` has the live numbers.
+* **Taskbar icon fix:** `tools/build-app.bat` gains
+  `--add-data "assets;assets"`. The desktop/Start-Menu icons always worked
+  (PyInstaller `--icon` embeds the EXE resource), but the *taskbar button*
+  icon comes from the running window's icon, set by
+  `app.setWindowIcon(QIcon(icon_path()))` - and `icon_path()` found nothing in
+  a frozen build because `assets/` was never bundled, so it returned `None`.
+  The ICO itself is fine (9 frames, 16-256 px). Needs a rebuild to take effect;
+  commit the build-script change first (build.bat refuses a dirty tree).
+* **Version:** release line `1.1`, local build **`1.1.35` (build 35)** from
+  `82de065`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.35-Setup.exe` both report 1.1.35. `.build-number` is
+  35, so the next local build is 36. **v1.1.30 remains the latest published
+  release**; builds 31-35 are local only. `CHANGELOG.md` `## [Unreleased]` is empty;
   the 1.1-line notes (including the **Hotfix 1.1.30** blockquote) live in
   `## [1.1]`, which is the release body a `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
@@ -202,6 +243,7 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
 |---|---|
 | `gpu_observe.py` | the entire app (the front interface; no brand is hard-coded here) |
 | `modules/` | the **vendor framework** the front interface pulls brands from: `base.py` (the `VendorProfile`/`VendorSampler` contract + the shared primitives `MIB`/`NO_WINDOW`/`norm_name`/`generic_kind`), `nvidia.py`/`amd.py`/`intel.py` (each brand's identity table, sensor names, `kind()` classifier and CLI sampler: `NvidiaSmi`/`PcieDmon`, `AmdSmi`/`parse_amd_smi`, `IntelIgpu`), `__init__.py` (the `REGISTRY` + `kind()`/`sampler_for()`/`samplers()` lookups). Drop in a new `qualcomm.py` and it joins with no other change |
+| `modules/placement.py` | **where the model actually lives.** Parses llama.cpp's own load report (`Vulkan0 model buffer size = … MiB`, `KV buffer size = …`, `compute buffer size = …`, `offloaded N/M layers`) into per-device buffers, and falls back to the loader's arithmetic on the GGUF tensor table (`layer_bytes`). Pure parsers + `find_load_report()`; no vendor code |
 | `helper/sensor_host.cs` | the collector (C# **5** — see gotchas) |
 | `helper/sensor-host.exe` | compiled collector (`/platform:x64`) |
 | `helper/*.dll` | LibreHardwareMonitorLib + deps, unmodified (MPL-2.0) |
@@ -229,6 +271,11 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
 ## Architecture
 
 ```
+llama-server log        ──load report: model/KV/compute buffer size──▶  modules/placement.py
+(gpu_observe.llm)                                                    │ per-device split
+                                                                     ▼
+                                                          measured_model_tiles(weights_gpu=…)
+
 helper/sensor-host.exe  ──stdout: "DATA {json}" every interval──▶  SensorHost (QThread)
       │ sensors (LibreHardwareMonitorLib: NVAPI/ADL/IGCL)               │ .gpus, .proc_rows,
       │ adapters (DXGI COM), VRAM (DXGI)                               │ .adapter_memory,
@@ -385,11 +432,12 @@ DATA {"time":ms,
   same slices, same caption. Every total is a measurement (`measured_model_tiles`:
   the subject's Local Usage for what is resident, Non Local Usage for what is
   host-backed, the card's own usage, the machine's RAM); the loader's plan only
-  decides what the resident bytes are *called*. The weights claim their file
-  size first and the cache takes the room left, capped at its reservation -
-  split by *allocation*, never by occupancy: splitting by occupancy made the
-  model block shrink from ~11.8 GB to ~8 GB while the context filled, which no
-  file on disk does. Whatever did not fit is drawn blue and named after the
+  decides what the resident bytes are *called*. The split follows **the one
+  rule** in *Placement: the rules*: the in-use cache is resident at its size and
+  the weights take the rest; a cache at least as large as the whole card shares
+  it in proportion. Never by occupancy: splitting by occupancy made the model
+  block shrink from ~11.8 GB to ~8 GB while the context filled, which no file
+  on disk does. Whatever did not fit is drawn blue and named after the
   model on the SYSTEM RAM row, KV in use with no resident slice is red there,
   and host-backed bytes the plan cannot explain stay grey as the process's
   runtime. The old
@@ -452,6 +500,78 @@ DATA {"time":ms,
   card and the bars show that card's share of the model; pick *All GPUs* and
   they show the merged frame. (The server gauges above the LLM map - KV %, tok/s,
   slots - stay server-wide facts, because there is one server.)
+
+## Placement: the rules (read before touching the memory map)
+
+This is the one area that has regressed repeatedly. Each regression was the
+same mistake wearing a different hat: **giving one allocation priority over the
+other**, which made a slice vanish on some input and the bar lie. The rules
+below are not style advice - they are enforced by
+`tests/test_placement_invariants.py`, which sweeps the whole input space
+through all three input paths.
+
+### 1. There is exactly one split rule
+
+`measured_model_tiles()` owns it. In one sentence: **the KV cache in use is
+resident at its in-use size and the weights take the rest; if the cache alone
+is at least the whole card, neither can be "first", so the two share the card
+in proportion.**
+
+That is the entire policy. Do not add:
+
+* "weights claim first" - hides the cache (a 35B-A3B on a 16 GB card drew a
+  KV-less map);
+* "cache claims first" - hides the weights (`kv_vram = min(kv_used, resident)`
+  drew a **15.64 GB MoE on an 8 GB card as 100% KV cache, zero model**);
+* any `if model_name == ...`, `if is_moe`, or brand-specific branch.
+
+If a case does not fit the rule, the input is wrong (see 2), not the rule.
+
+### 2. Evidence ladder - in this order, never skipping a step
+
+| # | Source | What it is | Label in the UI |
+|---|---|---|---|
+| 1 | `modules/placement.find_load_report()` | llama.cpp's own per-device `model/KV/compute buffer size` + `offloaded N/M layers`, from the server log | `llama.cpp load report: …` |
+| 2 | `modules/placement.plan_from_gguf()` | the loader's arithmetic on the GGUF per-layer byte sums (`-ngl`, `--n-cpu-moe`) | `GGUF layer plan: …` |
+| 3 | `offload_split()` on the flags | last resort, no GGUF - **must still satisfy the invariants** | `≈` on the slice |
+
+`kv_used` comes from `/slots` (tokens x KV/token) and is a **server-wide**
+number: it spans VRAM **and** system RAM. Never treat it as a GPU-only figure -
+that is precisely what `min(kv_used, resident)` did.
+
+### 3. Invariants (in `tests/test_placement_invariants.py`)
+
+1. no slice is negative, and `weights + kv + runtime <= resident`;
+2. the card row sums to the card's total;
+3. **`weights_vram > 0` whenever the model has weights and the card is not
+   empty** - a running model is never drawn as absent;
+4. **`kv_vram > 0` whenever the cache is in use, offload is on, and the card is
+   not empty** - the cache is never drawn as absent either;
+5. `kv_vram <= kv_used`; `weights_vram <= weights_total`;
+6. with `--no-kv-offload`, `kv_vram == 0` and the cache is on the RAM row.
+
+All three input paths are swept against all six, over a grid of
+weights x cache x resident x shared sizes. 226 tests total.
+
+### 4. Change protocol (this is the anti-whack-a-mole part)
+
+* **Write the failing case into the sweep first**, then change the code. Never
+  edit the rule to make one screenshot look right.
+* If a change makes an invariant test fail, the change is wrong - do not relax
+  the invariant.
+* A test that asserts one allocation gets priority ("the cache keeps its size
+  even when it does not fit") is itself the bug. Replace it with an invariant,
+  never with another priority.
+* `preflight` runs the suite; a green build with a red invariant is impossible.
+
+### 5. Stop rule (for the agent reading this)
+
+If you have made **two** changes to the split for the same report and it is
+still wrong, stop editing. Re-read this section, run
+`py -3.13 -m pytest tests/test_placement_invariants.py -q`, and print the actual
+inputs (`weights_total`, `kv_used`, `resident`, `shared`, and whichever of the
+report/plan is present) before touching the rule again. Repeatedly adjusting a
+priority rule is the failure mode, not the fix.
 
 ## Gotchas (ranked by how likely they are to bite)
 
@@ -742,6 +862,7 @@ the app tick); this is a collector gap, not a UI/render bug.
   model details panel uses it for its `weights on CPU` / `KV in system RAM`
   notes, but the old stacked bar is gone: the two capacity rows are the picture,
   and a second bar only duplicated them.
+* **The weights/cache split is read, not inferred.** Windows gives per-process totals (Local / Non Local Usage) and nothing about which allocation sits where, so the map used to derive the split from `-ngl` + the file size - and mis-derived it badly on big models (a 15.64 GB MoE on an 8 GB card drew as 100% KV cache with zero weights, because `kv_vram = min(kv_used, resident)` handed the cache the whole card when `kv_used` exceeded it). llama.cpp publishes the real split at load: per device `model buffer size`, `KV buffer size`, `compute buffer size` and `offloaded N/M layers`. `modules/placement.py` reads it (LM Studio `~/.lmstudio/server-logs`, llama-swap logs, or any extra path); `measured_model_tiles(weights_gpu=…, kv_gpu=…)` uses it. Current LM Studio backends write **no** buffer lines to their log, so `plan_from_gguf()` supplies the same numbers from the tensor table's per-layer byte sums (exact for the allocation, not an estimate). **The split itself is one rule with no priority** - see *Placement: the rules*; `tests/test_placement_invariants.py` holds it. `kv_used` is a server-wide number (GPU+RAM); never treat it as a GPU-only figure.
 * **Vision is measured, not guessed.** A multimodal model is text weights plus
   the multimodal projector. llama.cpp passes the projector as a separate
   `--mmproj` GGUF, so its file size is the vision share; when a conversion
@@ -939,7 +1060,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 180 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 226 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -959,7 +1080,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 180 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 226 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)
