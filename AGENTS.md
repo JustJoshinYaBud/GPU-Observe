@@ -92,15 +92,18 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
   blockquote. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
   alias.
 * **Local only (not pushed):** `main` is well ahead of `origin/main` - the
-  1.1.31-1.1.35 local builds plus the vendor-module framework
+  1.1.31-1.1.36 local builds plus the vendor-module framework
   (`011f056`), the sortable process table / per-card maps (`9a09735`) and the
   placement-flag commit (`82de065`). Pushing is still opt-in: the hook refuses
   anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Local build 1.1.35 (build 35)** from `82de065`: `dist\GPU-Observe.exe`
-  and `dist\GPU-Observe-1.1.35-Setup.exe` both report 1.1.35; preflight
-  `--artifacts` green (197 tests). Verified live against Qwen4-35B-A3B Q4_K
-  (MoE, `--mmproj-device none`): the green Vision slice sits on the SYSTEM RAM
-  row, not VRAM, in all three views. `.build-number` is 35.
+* **Local build 1.1.36 (build 36)** from `6c6ff73`: `dist\GPU-Observe.exe`
+  and `dist\GPU-Observe-1.1.36-Setup.exe` both report 1.1.36; preflight
+  `--artifacts` green (226 tests, 60 checks). Verified live against
+  Qwen4-35B-A3B Q4_K (MoE, `--mmproj-device none`): the map reads
+  `7.29 GB model + 5.92 GB ≈ KV cache` on the 6900 XT against 13.24 GB used -
+  the KV figure matches the caption's `5.92 GB of 9.97 GB in use` exactly - and
+  `assets/` is in the PyInstaller TOC, so the taskbar icon loads. `.build-number`
+  is 36, so the next local build is 37.
 * **Placement-flag audit (done, `82de065`):** every llama.cpp flag that moves
   weights off the card is now parsed - `--device none` (no offload at all),
   `--cpu-moe`/`-cmoe`, `--n-cpu-ffn`/`-ncffn`, `--override-tensor`/`-ot`,
@@ -126,13 +129,13 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
   icon comes from the running window's icon, set by
   `app.setWindowIcon(QIcon(icon_path()))` - and `icon_path()` found nothing in
   a frozen build because `assets/` was never bundled, so it returned `None`.
-  The ICO itself is fine (9 frames, 16-256 px). Needs a rebuild to take effect;
-  commit the build-script change first (build.bat refuses a dirty tree).
-* **Version:** release line `1.1`, local build **`1.1.35` (build 35)** from
-  `82de065`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.35-Setup.exe` both report 1.1.35. `.build-number` is
-  35, so the next local build is 36. **v1.1.30 remains the latest published
-  release**; builds 31-35 are local only. `CHANGELOG.md` `## [Unreleased]` is empty;
+  The ICO itself is fine (9 frames, 16-256 px). Shipped in build 36: the
+  PyInstaller TOC now lists `assets/gpu-observe.ico`.
+* **Version:** release line `1.1`, local build **`1.1.36` (build 36)** from
+  `6c6ff73`; `dist\GPU-Observe.exe` and
+  `dist\GPU-Observe-1.1.36-Setup.exe` both report 1.1.36. `.build-number` is
+  36, so the next local build is 37. **v1.1.30 remains the latest published
+  release**; builds 31-36 are local only. `CHANGELOG.md` `## [Unreleased]` is empty;
   the 1.1-line notes (including the **Hotfix 1.1.30** blockquote) live in
   `## [1.1]`, which is the release body a `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
