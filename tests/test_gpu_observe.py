@@ -430,6 +430,15 @@ def test_offload_split_estimate_needs_a_ready_server():
     assert split["known"] is False
 
 
+def test_offload_split_device_none_means_no_offload():
+    # `--device none` makes llama.cpp ignore -ngl: the whole stack runs on the
+    # CPU, the same trap as --mmproj-device none.
+    split = gpu_observe.offload_split(
+        {"n_gpu_layers": "999999", "device_none": True}, 41)
+    assert split == {"total": 41, "gpu": 0, "cpu": 41,
+                     "known": True, "estimated": False}
+
+
 def test_kv_usage_counts_the_pool_once_with_parallel_slots():
     """Every /slots entry reports the whole unified n_ctx, not its own slice."""
     slots = [
@@ -532,6 +541,24 @@ def test_parse_server_flags_mmproj():
     assert flags["mmproj_path"] == "mmproj.gguf"
     assert flags["no_mmproj_offload"] is True
     assert gpu_observe.parse_server_flags(["--no-mmproj"])["mmproj_disabled"] is True
+
+
+def test_parse_server_flags_mmproj_device_none():
+    # LM Studio spells "vision encoder stays on the CPU" as
+    # `--mmproj-device none`; it must set the same flag as
+    # --no-mmproj-offload so the map moves the vision slice to the RAM row.
+    flags = gpu_observe.parse_server_flags(
+        ["--model", "model.gguf", "--mmproj", "mmproj.gguf",
+         "--mmproj-device", "none"])
+    assert flags["mmproj_path"] == "mmproj.gguf"
+    assert flags["mmproj_device"] == "none"
+    assert flags["no_mmproj_offload"] is True
+    assert gpu_observe._mmproj_flag_name(flags) == "--mmproj-device none"
+    # a real device list is not "none": the encoder is offloaded
+    flags = gpu_observe.parse_server_flags(["--mmproj-device", "CUDA0"])
+    assert flags.get("no_mmproj_offload") is None
+    assert gpu_observe._mmproj_flag_name(flags) == "--mmproj-device CUDA0"
+    assert gpu_observe._mmproj_flag_name({}) == "--no-mmproj-offload"
 
 
 def test_parse_server_flags_positional_model_skips_mmproj():
@@ -660,6 +687,28 @@ def test_parse_server_flags_kv_and_moe():
     assert flags["load_mode"] == "none"
     assert flags["spec_type"] == "draft-mtp"
     assert gpu_observe.parse_server_flags(["--kv-offload"])["kv_offload"] is True
+    assert gpu_observe.parse_server_flags(["-nkvo"])["kv_offload"] is False
+    assert gpu_observe.parse_server_flags(["-kvo"])["kv_offload"] is True
+
+
+def test_parse_server_flags_cpu_placement_flags():
+    # Every llama.cpp flag that moves weights to the CPU must be recognised,
+    # or the map's layer split / notes lie about them.
+    flags = gpu_observe.parse_server_flags(
+        ["--device", "none", "--cpu-moe", "--n-cpu-ffn", "8",
+         "--override-tensor", "exps=CPU"])
+    assert flags["device"] == "none" and flags["device_none"] is True
+    assert flags["cpu_moe"] is True
+    assert flags["n_cpu_ffn"] == 8
+    assert flags["override_tensor"] == "exps=CPU"
+    # short forms
+    short = gpu_observe.parse_server_flags(["-dev", "none", "-cmoe", "-ncffn", "4"])
+    assert short["device_none"] is True and short["cpu_moe"] is True
+    assert short["n_cpu_ffn"] == 4
+    # a real device list is not "none": offload still happens
+    flags = gpu_observe.parse_server_flags(["--device", "ROCm0,ROCm1"])
+    assert flags["device"] == "ROCm0,ROCm1"
+    assert flags.get("device_none") is None
 
 
 def test_memory_map_tiles_without_a_known_capacity():

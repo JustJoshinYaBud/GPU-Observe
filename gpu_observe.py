@@ -448,7 +448,8 @@ def normalize_process_vram(processes: list, adapter_used) -> tuple[list, bool]:
 
 
 def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0,
-                         weights_cpu=0.0, kv_used=0.0, kv_in_vram=True,
+                         weights_cpu=0.0, vision_cpu=0.0, kv_used=0.0,
+                         kv_in_vram=True,
                          kv_pool=0.0, vram_bytes=0.0, shared_bytes=0.0,
                          vram_used=0.0, vram_total=None,
                          ram_used=0.0, ram_total=None,
@@ -494,6 +495,12 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     vision_total = max(0.0, min(float(vision_total or 0), weights_total))
     draft_total = max(0.0, min(float(draft_total or 0), weights_total))
     weights_cpu = max(0.0, min(float(weights_cpu or 0), weights_total))
+    # The plan may say the vision encoder is CPU-resident (--no-mmproj-offload
+    # / --mmproj-device none). weights_cpu alone cannot carry that: it is an
+    # aggregate, and the split below re-derives draft/vision/text from it, which
+    # would put the whole encoder back on the GPU side. vision_cpu caps it.
+    vision_cpu = max(0.0, min(float(vision_cpu or 0),
+                               min(weights_cpu, vision_total)))
     kv_used = max(0.0, float(kv_used or 0))
     kv_pool = max(0.0, float(kv_pool or 0))
     resident = max(0.0, float(vram_bytes or 0))
@@ -503,7 +510,8 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     # the smallest and the most latency-sensitive, then Vision, then text.
     planned_gpu = max(0.0, weights_total - weights_cpu)
     draft_gpu = min(draft_total, planned_gpu)
-    vision_gpu = min(vision_total, max(0.0, planned_gpu - draft_gpu))
+    vision_gpu = min(max(0.0, vision_total - vision_cpu),
+                     max(0.0, planned_gpu - draft_gpu))
     text_gpu = max(0.0, planned_gpu - draft_gpu - vision_gpu)
 
     # KV-in-use is a measured fact (from /slots): the tokens the server is
@@ -549,6 +557,10 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
     # over-commit and the measurement is the fact.
     model_ram = min(weights_cpu + weights_host, max(0.0, host - kv_host))
     host_runtime = max(0.0, host - kv_host - model_ram)
+    # Name the vision encoder's own CPU-resident bytes on the RAM row (green),
+    # the same way memory_map_tiles does - the total is unchanged, only the
+    # colour and the label.
+    ram_vision = min(vision_cpu, model_ram)
 
     used = max(0.0, float(vram_used or 0))
     boundary = float(vram_total) if vram_total else None
@@ -582,7 +594,7 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
             "kv_host": kv_host,
             "weights_cpu": weights_cpu,
             "text_cpu": weights_cpu,
-            "vision_cpu": 0.0,
+            "vision_cpu": vision_cpu,
             "kv_reserved": max(0.0, float(kv_pool or 0) - kv_used),
             "free_vram": free,
             "boundary": boundary,
@@ -590,8 +602,8 @@ def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0
             "content": weights_resident + kv_vram + weights_host + kv_host,
             "ram_kv": kv_host,
             "ram_weights": model_ram,
-            "ram_text": model_ram,
-            "ram_vision": 0.0,
+            "ram_text": max(0.0, model_ram - ram_vision),
+            "ram_vision": ram_vision,
             "ram_draft": 0.0,
             "ram_runtime": host_runtime,
             "ram_other": ram_other,
@@ -1247,6 +1259,11 @@ def offload_split(flags: dict, layers: int, *, weights_bytes=None,
     make this claim every layer lives on the CPU.
     """
     total = int(layers or 0)
+    if isinstance(flags, dict) and flags.get("device_none"):
+        # --device none means "do not offload": llama.cpp ignores -ngl and the
+        # whole stack runs on the CPU - the same trap as --mmproj-device none.
+        return {"total": total, "gpu": 0, "cpu": total,
+                "known": True, "estimated": False}
     raw = flags.get("n_gpu_layers", flags.get("ngl")) if isinstance(flags, dict) else None
     requested = None
     if raw is not None:
@@ -1731,8 +1748,9 @@ def parse_server_flags(cmd: list[str]) -> dict:
     Returns only the keys that were present: ``model_path``, ``mmproj_path``,
     ``draft_path``, ``host``, ``port``, ``ctx``, ``n_gpu_layers``, ``n_batch``,
     ``flash_attn``, ``tensor_split``, ``ctk``, ``ctv``, ``kv_offload``,
-    ``n_cpu_moe``, ``load_mode``, ``spec_type``, ``no_mmproj_offload``,
-    ``mmproj_disabled``.
+    ``n_cpu_moe``, ``cpu_moe``, ``n_cpu_ffn``, ``device``, ``device_none``,
+    ``override_tensor``, ``load_mode``, ``spec_type``, ``no_mmproj_offload``,
+    ``mmproj_device``, ``mmproj_disabled``.
     """
     out: dict = {}
     for index, arg in enumerate(cmd):
@@ -1767,14 +1785,29 @@ def parse_server_flags(cmd: list[str]) -> dict:
             out["ctk"] = following
         elif low in ("--cache-type-v", "-ctv") and following:
             out["ctv"] = following
-        elif low == "--kv-offload":
+        elif low in ("--kv-offload", "-kvo"):
             out["kv_offload"] = True
-        elif low == "--no-kv-offload":
+        elif low in ("--no-kv-offload", "-nkvo"):
             out["kv_offload"] = False
         elif low == "--n-cpu-moe" and following:
             value = _int_or_none(following)
             if value is not None:
                 out["n_cpu_moe"] = value
+        elif low in ("--cpu-moe", "-cmoe"):
+            # all MoE experts on the CPU - the boolean form of --n-cpu-moe
+            out["cpu_moe"] = True
+        elif low in ("--n-cpu-ffn", "-ncffn") and following:
+            value = _int_or_none(following)
+            if value is not None:
+                out["n_cpu_ffn"] = value
+        elif low in ("--device", "-dev") and following:
+            # `--device none` = don't offload at all (llama.cpp ignores -ngl);
+            # a device list only picks which cards, it is not a CPU split.
+            out["device"] = following
+            if following.strip().lower() == "none":
+                out["device_none"] = True
+        elif low in ("--override-tensor", "-ot") and following:
+            out["override_tensor"] = following
         elif low == "--load-mode" and following:
             out["load_mode"] = following
         elif low == "--spec-type" and following:
@@ -1785,6 +1818,12 @@ def parse_server_flags(cmd: list[str]) -> dict:
             out["draft_path"] = following
         elif low == "--no-mmproj-offload":
             out["no_mmproj_offload"] = True
+        elif low == "--mmproj-device" and following:
+            # LM Studio's spelling: `--mmproj-device none` keeps the vision
+            # encoder on the CPU, the same as llama.cpp's --no-mmproj-offload.
+            out["mmproj_device"] = following
+            if following.strip().lower() == "none":
+                out["no_mmproj_offload"] = True
         elif low == "--no-mmproj":
             out["mmproj_disabled"] = True
 
@@ -1800,6 +1839,14 @@ def parse_server_flags(cmd: list[str]) -> dict:
                 out["model_path"] = arg
                 break
     return out
+
+
+def _mmproj_flag_name(flags) -> str:
+    """The flag spelling that kept the vision encoder on the CPU."""
+    flags = flags or {}
+    if flags.get("mmproj_device"):
+        return f"--mmproj-device {flags['mmproj_device']}"
+    return "--no-mmproj-offload"
 
 
 def ports_from_connections(connections) -> list[int]:
@@ -5372,8 +5419,11 @@ class MainWindow(QMainWindow):
         # -ngl's split. The GGUF tensor table says exactly how many bytes that
         # moves (expert bytes per MoE layer), which is what turns a vague
         # "layers" setting into a byte-accurate CPU share for a 35B MoE.
+        n_moe = flags.get("n_cpu_moe")
+        if flags.get("cpu_moe") and not n_moe:
+            n_moe = model.get("moe_layers")     # -cmoe: every MoE layer
         extra_cpu = expert_cpu_bytes(
-            flags.get("n_cpu_moe"), model.get("expert_bytes"),
+            n_moe, model.get("expert_bytes"),
             model.get("moe_layers"),
             max(0.0, text_bytes + vision_bytes - weights_cpu_ngl))
         weights_cpu = weights_cpu_ngl + extra_cpu
@@ -5398,6 +5448,7 @@ class MainWindow(QMainWindow):
                 "split": split,
                 "weights_cpu": weights_cpu,
                 "weights_cpu_ngl": weights_cpu_ngl,
+                "vision_cpu": vision_cpu,
                 "expert_cpu": extra_cpu,
                 "flags": flags,
                 "server": server,
@@ -5500,6 +5551,7 @@ class MainWindow(QMainWindow):
             vision_total=inputs["vision_bytes"],
             draft_total=inputs["draft_bytes"],
             weights_cpu=inputs["weights_cpu"],
+            vision_cpu=inputs["vision_cpu"],
             kv_used=inputs["kv_used"],
             kv_in_vram=inputs["kv_offload"],
             kv_pool=inputs["kv_pool"] or 0,
@@ -5910,7 +5962,8 @@ class MainWindow(QMainWindow):
                      else "inside the model")
             notes.append(f"vision encoder {gb(vision_bytes)} ({where})")
             if (llm.get("flags") or {}).get("no_mmproj_offload"):
-                notes.append("vision encoder on the CPU (--no-mmproj-offload)")
+                notes.append("vision encoder on the CPU "
+                            f"({_mmproj_flag_name(llm.get('flags'))})")
         cpu_weights = sum(s["bytes"] for s in segments
                           if s.get("kind") in ("weights_cpu", "weights_host",
                                                "vision_cpu"))
@@ -6065,7 +6118,16 @@ class MainWindow(QMainWindow):
                      else "inside the model")
             notes.append(f"vision encoder {gb(vision_bytes)} ({where})")
             if flags.get("no_mmproj_offload"):
-                notes.append("vision encoder runs on the CPU (--no-mmproj-offload)")
+                notes.append("vision encoder runs on the CPU "
+                            f"({_mmproj_flag_name(flags)})")
+        if flags.get("cpu_moe"):
+            notes.append("all MoE expert weights on the CPU (--cpu-moe)")
+        if flags.get("n_cpu_ffn"):
+            notes.append(f"dense FFN of the first {flags['n_cpu_ffn']} layers "
+                         "on the CPU (--n-cpu-ffn)")
+        if flags.get("override_tensor"):
+            notes.append(f"tensor overrides: {flags['override_tensor']} "
+                         "(--override-tensor)")
         if split["known"] and split["cpu"] and text_bytes and layers:
             spilled = (text_bytes / layers) * split["cpu"]
             if split.get("estimated"):

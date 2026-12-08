@@ -461,9 +461,12 @@ DATA {"time":ms,
    tensors in the main file instead; `read_gguf()` detects those by tensor name
    (`v.` / `mm.` / `vision_tower` / `multi_modal_projector` / …). Never infer
    vision from the architecture name, and never add a mmproj size to a main-file
-   vision size - they are alternatives. `--no-mmproj-offload` puts the
-   projector on the CPU (green on the SYSTEM RAM row); a text-only model stays
-   `--`.
+   vision size - they are alternatives. `--no-mmproj-offload` (llama.cpp) or
+   `--mmproj-device none` (LM Studio's spelling, `-mmdev`) puts the projector
+   on the CPU (green on the SYSTEM RAM row); a text-only model stays `--`.
+   `parse_server_flags()` maps both spellings to the same `no_mmproj_offload`
+   flag, and `measured_model_tiles()` takes a `vision_cpu` argument so the
+   aggregate `weights_cpu` cannot silently put the encoder back on the GPU side.
 2. **GGUF metadata is not always scalar.** `attention.head_count` (and friends)
    are legal *arrays* in some architectures - Inkling-2-Mini stores them per
    layer. Always run metadata through `_scalar_int()`; a raw list in the KV maths
@@ -745,9 +748,9 @@ the app tick); this is a collector gap, not a UI/render bug.
   bundles the vision tower in the main file, `read_gguf()` sums the tensors
   matching `v.` / `mm.` / `vision_tower` / `multi_modal_projector` and friends.
   `memory_map_tiles()` draws it as its own green slice (`SEG_VISION`) and the
-  model details add **Text weights** / **Vision**. `--no-mmproj-offload` moves
-  it to the SYSTEM RAM row; a text-only model shows `--`, never a fabricated
-  encoder.
+  model details add **Text weights** / **Vision**. `--no-mmproj-offload` or
+  LM Studio's `--mmproj-device none` moves it to the SYSTEM RAM row; a text-only
+  model shows `--`, never a fabricated encoder.
 * **A speculative draft model is a second allocation.** `--spec-draft-model`
   (plus `--draft-model` / `-md`) is parsed, its GGUF header is read, and the map
   draws it as its own magenta slice (`SEG_DRAFT`) next to the target; the model
@@ -765,6 +768,14 @@ the app tick); this is a collector gap, not a UI/render bug.
   command line for the whole family - llama.cpp (`-ngl`, `-c`, `-m`), KoboldCpp
   (`--gpulayers`, `--contextsize`, a *positional* `model.gguf`), TGI
   (`--model-id`, `--max-total-tokens`) and vLLM (`--model`, `--max-model-len`).
+  Every llama.cpp flag that moves weights off the card is recognised, because
+  the map's names and notes depend on them: `--device none` (no offload at all;
+  `offload_split()` returns every layer on the CPU), `--cpu-moe`/`-cmoe` (all
+  MoE experts on CPU), `--n-cpu-ffn`/`-ncffn`, `--override-tensor`/`-ot`,
+  `--no-kv-offload`/`-nkvo`, and `--no-mmproj-offload` / `--mmproj-device none`.
+  The *totals* never depended on these - they are measured (Local / Non Local
+  Usage); the flags only decide what the resident bytes are called and which
+  notes are shown.
   `listening_ports()` fills the row's `ports` from
   `psutil.Process(pid).net_connections()`, so a server that never passes
   `--port` (Ollama's runner) is still reachable, and `LlmProbe` walks bases x
