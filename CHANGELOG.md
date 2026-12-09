@@ -5,14 +5,6 @@ for people using the app, not how it is built.
 
 ## [Unreleased]
 
-### Fixed
-- Chart headers in the All-GPUs view now name the card instead of showing bare
-  values when the chart is narrow.
-
-### Changed
-- Internal refactor: GGUF parsing, server discovery and the memory map moved
-  into `modules/`. No behaviour change.
-
 ## [1.1] - 2026-12-01
 
 > **Hotfix 1.1.30.** The update window now shows real progress, the VRAM
@@ -88,8 +80,12 @@ for people using the app, not how it is built.
 - **The installer offers the desktop icon by default.** The Start Menu shortcut
   is always created; the "Create a desktop icon" box is now checked, and
   unticking it skips the desktop icon.
+- Internal housekeeping: GGUF parsing, server discovery and the memory map moved
+  into `modules/` (no behaviour change).
 
 ### Fixed
+- **Chart headers name the card in the All-GPUs view.** A narrow chart used to
+  drop the series names and show bare values; names are now shortened to fit.
 - **The installer no longer leaves temporary Setup copies behind.** The wizard
   now closes as soon as the files are in place and the app is launched, instead
   of keeping a `setup.tmp` / `SET*.tmp` process alive on a Finished page. It
