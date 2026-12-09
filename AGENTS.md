@@ -84,30 +84,49 @@ Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 `--shot` grabs the window in-process and never steals focus. Close the
 interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
-Current release: **v1.1.30** (one versioned EXE). In-app updates from 1.1.29+
-work normally; 1.1.28 and older need one manual start after the known DLL error
-(see the auto-update notes below).
+Current release: **v1.1.37** (one versioned EXE; tag at `01abb35`, CI green,
+release notes = "Build 1.1.37 of the 1.1 release line" + the `## [1.1]`
+CHANGELOG section). In-app updates from 1.1.29+ work normally; 1.1.28 and older
+need one manual start after the known DLL error (see the auto-update notes
+below).
 
-## Where things stand (2026-12-07)
+## Where things stand (2026-12-09)
 
-* **Published:** `v1.1.30` (tag `c38edd5`, built 1.1.30) is the latest GitHub
-  release; it attaches exactly one EXE, `GPU-Observe-1.1.30.exe`, plus
-  `install.ps1` and `LICENSE`, and its notes open with the **Hotfix 1.1.30**
-  blockquote. The v1.1.28 release still carries the temporary `GPU-Observe.exe`
-  alias.
-* **Local only (not pushed):** `main` is well ahead of `origin/main` - the
-  1.1.31-1.1.36 local builds plus the vendor-module framework
-  (`011f056`), the sortable process table / per-card maps (`9a09735`) and the
-  placement-flag commit (`82de065`). Pushing is still opt-in: the hook refuses
-  anything without `GPU_OBSERVE_PUSH_APPROVED=1`.
-* **Local build 1.1.36 (build 36)** from `6c6ff73`: `dist\GPU-Observe.exe`
-  and `dist\GPU-Observe-1.1.36-Setup.exe` both report 1.1.36; preflight
-  `--artifacts` green (226 tests, 60 checks). Verified live against
-  Qwen4-35B-A3B Q4_K (MoE, `--mmproj-device none`): the map reads
-  `7.29 GB model + 5.92 GB ≈ KV cache` on the 6900 XT against 13.24 GB used -
-  the KV figure matches the caption's `5.92 GB of 9.97 GB in use` exactly - and
-  `assets/` is in the PyInstaller TOC, so the taskbar icon loads. `.build-number`
-  is 36, so the next local build is 37.
+* **Published:** `v1.1.37` (tag `01abb35`, built 1.1.37, published 2026-12-09)
+  is the latest GitHub release; the CI run is green and it attaches exactly
+  `GPU-Observe-1.1.37.exe`, `install.ps1` and `LICENSE`. `main` == `origin/main`
+  - everything is pushed. Builds 31-36 were local-only test builds and are
+  superseded by 37.
+* **Module extraction (done, `76df0ab`):** GGUF parsing moved to
+  `modules/gguf.py`, server discovery to `modules/servers.py`, and the memory
+  map (the one split rule, the tilers, the SEG palette) to
+  `modules/memorymap.py`. `gpu_observe.py` went 6,723 -> 5,275 lines; it
+  imports the names back and re-exports them via `__all__` so
+  `gpu_observe.<name>` and the 226 tests keep working. The split rule itself
+  was moved verbatim - `tests/test_placement_invariants.py` passed untouched at
+  every step. Tests for the private helpers (`_scalar_int`, `_is_vision_tensor`,
+  `_kv_element_bytes`, `parse_server_flags`, `ports_from_connections`) now
+  import `modules.gguf` / `modules.servers` directly.
+* **Chart header fix (in 1.1.37):** in the All-GPUs view, narrow chart headers
+  used to drop the series names and show bare values. `HistoryChart._header_plan`
+  now squeezes first (`_squeeze_legend`/`_fit_name`: the card name is truncated
+  with an ellipsis to fit); values-only is the last resort for genuinely tiny
+  charts.
+* **Local build 1.1.37 (build 37)** from `76df0ab`: `dist\GPU-Observe.exe`
+  and `dist\GPU-Observe-1.1.37-Setup.exe` both report 1.1.37; preflight
+  `--artifacts` green (226 tests, 60 checks). Verified live with
+  Qwen4-35B-A3B (MoE, `--mmproj-device none`): both tabs render from the EXE,
+  the map reads `Qwen4-35B-A3B 12.76 GB + KV + free 2.76 GB` identically on both
+  tabs, the GGUF details panel is full (`/slots` live, Q4_K, 41 layers),
+  `assets/` is in the PyInstaller TOC, and no `sensor-host.exe` is left behind.
+  `.build-number` is 37, so the next local build is 38.
+* **Docs/screenshots (2026-12-09):** `docs/info-tab.png`,
+  `docs/vram-insights.png`, `docs/llm-insights.png` were retaken from the
+  1.1.37 EXE with the model under load; the three stale PNGs
+  (`memory-map-strip`, `memory-map-two-boxes`, `vram-alarm-example`) were
+  deleted (`a0e00ee`). AGENTS.md/ARCHITECTURE.md layout tables document the
+  three new modules; `CHANGELOG.md` `## [Unreleased]` is empty again and the
+  1.1.37 entries live in `## [1.1]`.
 * **Placement-flag audit (done, `82de065`):** every llama.cpp flag that moves
   weights off the card is now parsed - `--device none` (no offload at all),
   `--cpu-moe`/`-cmoe`, `--n-cpu-ffn`/`-ncffn`, `--override-tensor`/`-ot`,
@@ -135,13 +154,13 @@ work normally; 1.1.28 and older need one manual start after the known DLL error
   a frozen build because `assets/` was never bundled, so it returned `None`.
   The ICO itself is fine (9 frames, 16-256 px). Shipped in build 36: the
   PyInstaller TOC now lists `assets/gpu-observe.ico`.
-* **Version:** release line `1.1`, local build **`1.1.36` (build 36)** from
-  `6c6ff73`; `dist\GPU-Observe.exe` and
-  `dist\GPU-Observe-1.1.36-Setup.exe` both report 1.1.36. `.build-number` is
-  36, so the next local build is 37. **v1.1.30 remains the latest published
-  release**; builds 31-36 are local only. `CHANGELOG.md` `## [Unreleased]` is empty;
-  the 1.1-line notes (including the **Hotfix 1.1.30** blockquote) live in
-  `## [1.1]`, which is the release body a `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
+* **Version:** release line `1.1`, latest published **`v1.1.37`** (tag
+  `01abb35`); local build **`1.1.37` (build 37)** from `76df0ab` -
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.37-Setup.exe` both report
+  1.1.37. `.build-number` is 37, so the next local build is 38.
+  `CHANGELOG.md` `## [Unreleased]` is empty; the 1.1-line notes (including the
+  **Hotfix 1.1.30** blockquote) live in `## [1.1]`, which is the release body a
+  `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
   race with a running app - PyInstaller could not overwrite the locked
   `dist\GPU-Observe.exe`; `taskkill //IM GPU-Observe.exe` closes it cleanly.
   The number is consumed because `--next-build` runs before PyInstaller, so a
