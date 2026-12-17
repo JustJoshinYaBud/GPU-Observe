@@ -90,8 +90,16 @@ CHANGELOG section). In-app updates from 1.1.29+ work normally; 1.1.28 and older
 need one manual start after the known DLL error (see the auto-update notes
 below).
 
-## Where things stand (2026-12-09)
+**Staged, not pushed:** `v1.1.38` - tag created at the CHANGELOG commit, local
+EXE build 38, and the 1.1.38 fixes folded into the `## [1.1]` release notes.
 
+## Where things stand (2026-12-16)
+
+* **Staged (2026-12-16):** `v1.1.38` is tagged locally and **not pushed**;
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.38-Setup.exe` report 1.1.38
+  (build 38) and `preflight --release` is green. The three fixes: continuous
+  LLM timelines, per-layer KV geometry, and the one-card share. Next step is
+  the user's push.
 * **Published:** `v1.1.37` (tag `01abb35`, built 1.1.37, published 2026-12-09)
   is the latest GitHub release; the CI run is green and it attaches exactly
   `GPU-Observe-1.1.37.exe`, `install.ps1` and `LICENSE`. `main` == `origin/main`
@@ -119,7 +127,7 @@ below).
   the map reads `Qwen4-35B-A3B 12.76 GB + KV + free 2.76 GB` identically on both
   tabs, the GGUF details panel is full (`/slots` live, Q4_K, 41 layers),
   `assets/` is in the PyInstaller TOC, and no `sensor-host.exe` is left behind.
-  `.build-number` is 37, so the next local build is 38.
+  `.build-number` is 38 (the staged build), so the next local build is 39.
 * **Docs/screenshots (2026-12-09):** `docs/info-tab.png`,
   `docs/vram-insights.png`, `docs/llm-insights.png` were retaken from the
   1.1.37 EXE with the model under load; the three stale PNGs
@@ -155,9 +163,10 @@ below).
   The ICO itself is fine (9 frames, 16-256 px). Shipped in build 36: the
   PyInstaller TOC now lists `assets/gpu-observe.ico`.
 * **Version:** release line `1.1`, latest published **`v1.1.37`** (tag
-  `01abb35`); local build **`1.1.37` (build 37)** from `76df0ab` -
-  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.37-Setup.exe` both report
-  1.1.37. `.build-number` is 37, so the next local build is 38.
+  `01abb35`); the local build is now **`1.1.38` (build 38)** -
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.38-Setup.exe` both report
+  1.1.38, and the tag `v1.1.38` is staged locally (unpushed).
+  `.build-number` is 38, so the next local build is 39.
   `CHANGELOG.md` `## [Unreleased]` is empty; the 1.1-line notes (including the
   **Hotfix 1.1.30** blockquote) live in `## [1.1]`, which is the release body a
   `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
