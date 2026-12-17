@@ -34,7 +34,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 226, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 233, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -61,7 +61,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   226 tests. Green, or stop and read the named files.
+   233 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -269,7 +269,7 @@ below).
 |---|---|
 | `gpu_observe.py` | the front interface (collector threads, widgets, updater, CLI; no brand is hard-coded here). Pure logic lives in `modules/` and is imported back; an `__all__` re-export keeps `gpu_observe.<name>` working for the tests |
 | `modules/` | the **vendor framework** the front interface pulls brands from: `base.py` (the `VendorProfile`/`VendorSampler` contract + the shared primitives `MIB`/`NO_WINDOW`/`norm_name`/`generic_kind`), `nvidia.py`/`amd.py`/`intel.py` (each brand's identity table, sensor names, `kind()` classifier and CLI sampler: `NvidiaSmi`/`PcieDmon`, `AmdSmi`/`parse_amd_smi`, `IntelIgpu`), `__init__.py` (the `REGISTRY` + `kind()`/`sampler_for()`/`samplers()` lookups). Drop in a new `qualcomm.py` and it joins with no other change |
-| `modules/gguf.py` | **what is in a model file.** The GGUF header walk, tensor table, quant detection (by element count), vision-tensor and MoE-expert shares, `layer_bytes`, KV geometry (`estimate_kv_bytes_per_token`), `expert_cpu_bytes`. Facts about the file only - never placement policy. The MoE/vision predicates live here rather than in a separate module: they are name filters over the same tensor pass |
+| `modules/gguf.py` | **what is in a model file.** The GGUF header walk, tensor table, quant detection (by element count), vision-tensor and MoE-expert shares, `layer_bytes`, KV geometry (`estimate_kv_bytes_per_token` — per-layer: hybrid kv-head counts, sliding-window patterns, recurrent layers and compress ratios are read as arrays via `_layer_list`, not flattened to a max), `expert_cpu_bytes`. Facts about the file only - never placement policy. The MoE/vision predicates live here rather than in a separate module: they are name filters over the same tensor pass |
 | `modules/servers.py` | **finding the server.** One command-line parser for the whole family (`parse_server_flags`: llama.cpp/LM Studio, KoboldCpp's positional model, TGI, vLLM; every weight-moving flag), `LLM_EXE_HINTS`, `llm_process_info`, `listening_ports`, `prometheus_values`/`metrics_sample` (vLLM), `kv_usage_percent` (the `/slots` pool is repeated per slot). No Qt, no GPU |
 | `modules/memorymap.py` | **the two capacity bars.** The one split rule (`measured_model_tiles`), the loader-plan tiler (`memory_map_tiles`), the per-owner map (`owner_map_tiles`), `llm_segments`, `offload_split`, `kv_placement`, `normalize_process_vram`, `spill_state`, `pending_tiles`, the SEG/OWNER colour palette, `gb`/`GIB`. Guarded by `tests/test_placement_invariants.py` - see *Placement: the rules* below |
 | `modules/placement.py` | **where the model actually lives.** Parses llama.cpp's own load report (`Vulkan0 model buffer size = … MiB`, `KV buffer size = …`, `compute buffer size = …`, `offloaded N/M layers`) into per-device buffers, and falls back to the loader's arithmetic on the GGUF tensor table (`layer_bytes`). Pure parsers + `find_load_report()`; no vendor code |
@@ -583,7 +583,7 @@ that is precisely what `min(kv_used, resident)` did.
 6. with `--no-kv-offload`, `kv_vram == 0` and the cache is on the RAM row.
 
 All three input paths are swept against all six, over a grid of
-weights x cache x resident x shared sizes. 226 tests total.
+weights x cache x resident x shared sizes. 233 tests total.
 
 ### 4. Change protocol (this is the anti-whack-a-mole part)
 
@@ -1092,7 +1092,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 226 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 233 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -1112,7 +1112,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 226 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 233 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

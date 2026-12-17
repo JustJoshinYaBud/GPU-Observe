@@ -106,6 +106,25 @@ def _scalar_int(value, default: int = 0) -> int:
         return default
 
 
+def _layer_list(value) -> list:
+    """A GGUF metadata value as a flat per-layer list (scalars stay 1-element).
+
+    ``head_count_kv``, ``sliding_window_pattern``, ``recurrent_layers`` and
+    friends are legal *arrays* on hybrid architectures - gemma4 stores them per
+    layer, qwen4exp too. The KV estimate needs every layer's own geometry, so
+    these are kept intact; a plain scalar becomes a 1-element list.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [int(item) for item in value
+                if isinstance(item, (int, float, bool))]
+    try:
+        return [int(value)]
+    except (TypeError, ValueError):
+        return []
+
+
 def read_gguf(path: str) -> dict:
     """Read a GGUF header (metadata + tensor shapes, not the weights).
 
@@ -241,6 +260,23 @@ def read_gguf(path: str) -> dict:
         "kv_heads": kv_heads,
         "key_length": _scalar_int(meta.get(prefix + "attention.key_length")),
         "value_length": _scalar_int(meta.get(prefix + "attention.value_length")),
+        # Per-layer geometry, kept as lists: hybrid architectures mix
+        # full-attention / sliding-window / recurrent layers, and the KV
+        # estimate needs each layer's own numbers, not the max of an array.
+        "head_count_kv_per_layer": _layer_list(
+            meta.get(prefix + "attention.head_count_kv")),
+        "sliding_window": _layer_list(
+            meta.get(prefix + "attention.sliding_window")),
+        "sliding_window_pattern": _layer_list(
+            meta.get(prefix + "attention.sliding_window_pattern")),
+        "recurrent_layers": _layer_list(
+            meta.get(prefix + "attention.recurrent_layers")),
+        "compress_ratios": _layer_list(
+            meta.get(prefix + "attention.compress_ratios")),
+        "key_length_swa": _layer_list(
+            meta.get(prefix + "attention.key_length_swa")),
+        "value_length_swa": _layer_list(
+            meta.get(prefix + "attention.value_length_swa")),
         "params": params,
         "quant": GGML_TYPE_NAMES.get(main_kind, f"type{main_kind}"),
         "size_bytes": size,
@@ -273,9 +309,17 @@ def _kv_element_bytes(cache_type) -> float:
 
 
 def estimate_kv_bytes_per_token(model: dict, flags: dict) -> float | None:
-    """KV-cache bytes per token from GGUF geometry and the cache dtype flags."""
+    """KV-cache bytes per token from GGUF geometry and the cache dtype flags.
+
+    Sums each layer's own cache rather than one flat figure: hybrid
+    architectures mix full-attention, sliding-window and recurrent layers, and
+    a flat ``layers x max(heads)`` formula over-counted a big MoE by up to
+    23x (gemma4: 480 KiB/token claimed, ~20 real). Per-layer arrays are read
+    from ``read_gguf`` (head_count_kv, sliding_window_pattern,
+    recurrent_layers, compress_ratios, *_swa); a scalar metadata value still
+    applies to every layer, so plain models keep the old formula exactly.
+    """
     heads = _scalar_int(model.get("heads"))
-    kv_heads = _scalar_int(model.get("kv_heads")) or heads
     embedding = _scalar_int(model.get("embedding"))
     layers = _scalar_int(model.get("layers"))
     if not (heads and layers and embedding):
@@ -283,9 +327,48 @@ def estimate_kv_bytes_per_token(model: dict, flags: dict) -> float | None:
     head_dim = embedding // heads
     key_dim = _scalar_int(model.get("key_length")) or head_dim
     value_dim = _scalar_int(model.get("value_length")) or head_dim
-    return float(layers * kv_heads * (
-        key_dim * _kv_element_bytes(flags.get("ctk")) +
-        value_dim * _kv_element_bytes(flags.get("ctv"))))
+    ctk = _kv_element_bytes(flags.get("ctk"))
+    ctv = _kv_element_bytes(flags.get("ctv"))
+    kv_heads_arr = _layer_list(model.get("head_count_kv_per_layer")) \
+        or _layer_list(model.get("kv_heads"))
+    # A sliding window is one scalar per model (gemma4); the pattern says which
+    # layers honour it. A recurrent layer carries no attention cache at all.
+    window = _scalar_int(model.get("sliding_window"))
+    pattern = _layer_list(model.get("sliding_window_pattern"))
+    recurrent = _layer_list(model.get("recurrent_layers"))
+    compress = _layer_list(model.get("compress_ratios"))
+    key_swa = _scalar_int(model.get("key_length_swa"))
+    value_swa = _scalar_int(model.get("value_length_swa"))
+
+    def entry(arr, index: int):
+        """This layer's value: its own entry, or the scalar for all layers."""
+        if not arr:
+            return None
+        if len(arr) == 1:
+            return arr[0]
+        return arr[index % len(arr)] if index < len(arr) else arr[-1]
+
+    total = 0.0
+    for index in range(layers):
+        # A recurrent layer carries no attention cache at all (qwen4exp: 30 of
+        # 41 layers are linear-attention); charging them inflated the pool ~8x.
+        if entry(recurrent, index):
+            continue
+        heads_i = entry(kv_heads_arr, index)
+        if not heads_i:
+            heads_i = heads
+        # A windowed layer's cache stops growing past its window; the per-token
+        # figure is charged at the window size, the caller clamps the tokens.
+        windowed = bool(pattern) and bool(entry(pattern, index)) and window > 0
+        key_i = key_swa or key_dim if windowed else key_dim
+        value_i = value_swa or value_dim if windowed else value_dim
+        layer_bytes = heads_i * (key_i * ctk + value_i * ctv)
+        # A compress ratio divides the cache of the layers that carry one.
+        ratio = entry(compress, index)
+        if ratio and ratio > 1:
+            layer_bytes = layer_bytes / ratio
+        total += layer_bytes
+    return total
 
 
 def expert_cpu_bytes(n_cpu_moe, expert_bytes: float, moe_layers: int,

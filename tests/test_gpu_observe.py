@@ -256,6 +256,71 @@ def test_estimate_kv_needs_geometry():
     assert gguf_mod.estimate_kv_bytes_per_token({}, {}) is None
 
 
+def test_estimate_kv_hybrid_per_layer_gemma():
+    """gemma4-style: per-layer kv heads + a sliding window.
+
+    The old flat formula used the MAX kv-head count for every layer and
+    ignored the window: a 250k context claimed 480 KiB/token instead of the
+    real 220. The per-layer head counts line up with the pattern: the windowed
+    layers carry 8 heads (local dims 256+256, f16) and the global ones 2
+    heads (global dims 512+512, f16).
+    """
+    model = {
+        "layers": 30, "heads": 16, "embedding": 2816,
+        "head_count_kv_per_layer": [8, 8, 8, 8, 8, 2] * 5,
+        "key_length": 512, "value_length": 512,
+        "sliding_window": 1024,
+        "sliding_window_pattern": [1, 1, 1, 1, 1, 0] * 5,
+        "key_length_swa": 256, "value_length_swa": 256,
+    }
+    expected = 25 * 8 * 512 * 2 + 5 * 2 * 1024 * 2
+    assert gguf_mod.estimate_kv_bytes_per_token(model, {}) == pytest.approx(expected)
+
+
+def test_estimate_kv_recurrent_layers():
+    """qwen4-style: 30 of 41 layers are recurrent - no attention cache.
+
+    Only the 11 full-attention layers (2 kv heads, k=v=256, f16) hold a cache.
+    """
+    model = {
+        "layers": 41, "heads": 16, "embedding": 2048,
+        "kv_heads": 2, "key_length": 256, "value_length": 256,
+        "recurrent_layers": [1] * 30 + [0] * 11,
+    }
+    assert gguf_mod.estimate_kv_bytes_per_token(model, {}) == 11 * 2 * 512 * 2
+
+
+def test_estimate_kv_compress_ratio():
+    """A compress ratio divides that layer's cache."""
+    model = {
+        "layers": 2, "heads": 4, "embedding": 1024,
+        "kv_heads": 4, "key_length": 256, "value_length": 256,
+        "compress_ratios": [0, 4],
+    }
+    assert gguf_mod.estimate_kv_bytes_per_token(model, {}) == pytest.approx(
+        4 * 512 * 2 + 4 * 512 * 2 / 4)
+
+
+def test_read_gguf_keeps_per_layer_geometry(tmp_path):
+    """The per-layer arrays must survive read_gguf() intact."""
+    entries = [
+        _kv_str("general.architecture", "gemma4"),
+        _kv_u32("gemma4.block_count", 6),
+        _kv_u32("gemma4.embedding_length", 2816),
+        _kv_u32("gemma4.attention.head_count", 8),
+        _kv_arr_i32("gemma4.attention.head_count_kv", [8, 8, 8, 8, 8, 2]),
+        _kv_arr_i32("gemma4.attention.sliding_window_pattern", [1, 1, 1, 1, 1, 0]),
+        _kv_u32("gemma4.attention.key_length", 512),
+        _kv_u32("gemma4.attention.value_length", 512),
+    ]
+    model = gguf_mod.read_gguf(_write(tmp_path, _gguf(entries)))
+    assert model["head_count_kv_per_layer"] == [8, 8, 8, 8, 8, 2]
+    assert model["sliding_window_pattern"] == [1, 1, 1, 1, 1, 0]
+    assert model["kv_heads"] == 8            # the scalar fallback still works
+    assert model["sliding_window"] == []     # absent key -> empty list
+    assert model["recurrent_layers"] == []
+
+
 # ---------------------------------------------------------------------------
 # LLM segment colours (Model tab / LLM Insights)
 # ---------------------------------------------------------------------------
@@ -1687,6 +1752,26 @@ def test_missing_samples_survive_the_nudge():
     chart = gpu_observe.HistoryChart
     assert chart._separate([100.0, None, 140.0], [[100.0, None, 140.0]]) == \
         [102.0, None, 142.0]
+
+
+def test_a_missed_probe_holds_the_last_llm_sample():
+    """A /slots timeout used to push None into all three series, so the KV,
+    generation and prompt lines tore a gap and only resumed once the server
+    answered again. A miss holds the previous sample instead."""
+    previous = {"kv": 12.5, "gen": 0.0, "prompt": 41.0}
+    held = gpu_observe.llm_stream_samples(False, None, None, None, previous)
+    assert held == previous
+    assert held is not previous                 # never aliased to the cache
+
+
+def test_an_idle_live_server_records_zero_not_a_gap():
+    assert gpu_observe.llm_stream_samples(True, 12.5, None, None, None) == \
+        {"kv": 12.5, "gen": 0.0, "prompt": 0.0}
+
+
+def test_a_miss_with_no_history_stays_empty():
+    assert gpu_observe.llm_stream_samples(False, None, None, None, None) == \
+        {"kv": None, "gen": None, "prompt": None}
 
 
 def test_measured_model_tiles_follow_the_card_not_the_file():

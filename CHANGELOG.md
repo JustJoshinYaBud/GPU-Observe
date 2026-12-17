@@ -5,6 +5,20 @@ for people using the app, not how it is built.
 
 ## [Unreleased]
 
+### Fixed
+- **The LLM timelines stay continuous.** KV-cache pool usage, generation speed
+  and prompt processing no longer tear a gap in the graph whenever the server
+  missed a reading (a long prompt keeping the GPU busy, a model reload). The
+  last value is held until the next reading, and the lines fall to zero when
+  the server stops.
+- **KV figures are right on hybrid models.** The KV-cache estimate now sums
+  each layer's own cache geometry (per-layer KV-head counts, sliding-window and
+  recurrent layers, compress ratios) instead of one flat figure, which
+  over-counted some hybrid models by more than 20x.
+- **The one-card view keeps its share of the model.** Picking a single GPU now
+  scales both the weights and the KV cache by that card's measured share of the
+  server, so the server-wide KV figure can no longer claim the whole card.
+
 ## [1.1] - 2026-12-01
 
 > **Hotfix 1.1.30.** The update window now shows real progress, the VRAM

@@ -1993,6 +1993,25 @@ class AdaptiveGrid(QWidget):
         return QSize(self.MIN_WIDTH, self.MIN_HEIGHT)
 
 
+def llm_stream_samples(reachable: bool, kv_usage, gen, prompt,
+                       previous: dict | None) -> dict:
+    """One sample for the three LLM timeline charts (KV pool, gen, prompt).
+
+    A live probe pushes its own numbers - an idle rate is a real 0, not a hole.
+    A probe that missed (the server was busy answering a long prompt, or the
+    model was mid-reload) holds the previous sample: pushing None for all
+    three series tore a visible gap in every line each time /slots timed out,
+    and the line only came back once the server answered again.
+    """
+    if reachable:
+        return {"kv": kv_usage,
+                "gen": 0.0 if gen is None else float(gen),
+                "prompt": 0.0 if prompt is None else float(prompt)}
+    if previous is not None:
+        return dict(previous)
+    return {"kv": kv_usage, "gen": gen, "prompt": prompt}
+
+
 class HistoryChart(QWidget):
     """Hand-painted rolling line/area chart - flat style, no extra deps.
 
@@ -2980,6 +2999,8 @@ class MainWindow(QMainWindow):
         self._llm_map_caption = ""
         # the summed resident block of the top LLM server across every adapter
         self._llm_resident_total = 0.0
+        # last good sample for the three LLM timeline charts (held on a miss)
+        self._llm_stream: dict | None = None
 
         self.setWindowTitle("GPU Observe")
         self._place_window()
@@ -4220,17 +4241,21 @@ class MainWindow(QMainWindow):
         kv_on_card = (min(inputs["kv_used"] or 0.0, buffers["kv"])
                       if buffers.get("kv") is not None else None)
         weights_on_card = buffers.get("model")
+        # A single card's share of the model: the process's resident block over
+        # the server's summed resident block. Both the weights plan and the KV
+        # figure are server-wide, so both must be scaled by it - scaling only
+        # the weights made the one-card view under-report the model and let the
+        # (server-wide) KV claim the whole card.
+        share = 1.0
+        total_resident = self._llm_resident_total or 0
+        if total_resident and len(self.groups) > 1:
+            share = min(1.0, (proc.get("vram_bytes") or 0) / total_resident)
         if weights_on_card is None and inputs.get("plan"):
             # Exact allocation from the tensor table; the measured per-card
             # resident block still distributes it when the model spans cards.
-            plan = inputs["plan"]
-            share = 1.0
-            total_resident = self._llm_resident_total or 0
-            if total_resident and len(self.groups) > 1:
-                share = min(1.0, (proc.get("vram_bytes") or 0) / total_resident)
-            weights_on_card = plan["gpu"] * share
-            if kv_on_card is None and inputs["kv_offload"]:
-                kv_on_card = inputs["kv_used"] or 0.0
+            weights_on_card = inputs["plan"]["gpu"] * share
+        if kv_on_card is None and inputs["kv_offload"]:
+            kv_on_card = (inputs["kv_used"] or 0.0) * share
         tiles = measured_model_tiles(
             weights_total=inputs["weights_bytes"],
             vision_total=inputs["vision_bytes"],
@@ -4696,6 +4721,12 @@ class MainWindow(QMainWindow):
             self._llm_tiles = None
             self._llm_tiles_pid = None
             self._llm_tiles_caption = ""
+            # No server at all: an empty pool and zero throughput are the
+            # truth, so the timelines decay to 0 instead of freezing mid-air.
+            for chart in (self.kv_util_chart, self.gen_tok_chart,
+                          self.prompt_tok_chart):
+                chart.push(0.0)
+            self._llm_stream = None
             set_label_text(self.llm_notes, "")
             return
 
@@ -4773,11 +4804,16 @@ class MainWindow(QMainWindow):
             slot_sub += f"   ·   {running:g} running"
         self.llm_card_slots.set(f"{busy_txt} / {total_txt}", slot_sub)
 
-        # when the server is live but idle, record 0 so the timeline stays continuous
-        idle_zero = 0.0 if reachable else None
-        self.kv_util_chart.push(kv_usage)
-        self.gen_tok_chart.push(gen if gen is not None else idle_zero)
-        self.prompt_tok_chart.push(prompt if prompt is not None else idle_zero)
+        # When the server is live but idle, record 0 so the timeline stays
+        # continuous; when the probe missed a sample, hold the last one
+        # instead of pushing None (which broke all three lines).
+        sample = llm_stream_samples(reachable, kv_usage, gen, prompt,
+                                    self._llm_stream)
+        if reachable:
+            self._llm_stream = sample
+        self.kv_util_chart.push(sample["kv"])
+        self.gen_tok_chart.push(sample["gen"])
+        self.prompt_tok_chart.push(sample["prompt"])
 
         kv_offload = flags.get("kv_offload", True)
         tiles = None
