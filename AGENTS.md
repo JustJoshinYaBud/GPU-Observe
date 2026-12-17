@@ -84,27 +84,22 @@ Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 `--shot` grabs the window in-process and never steals focus. Close the
 interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
-Current release: **v1.1.37** (one versioned EXE; tag at `01abb35`, CI green,
-release notes = "Build 1.1.37 of the 1.1 release line" + the `## [1.1]`
+Current release: **v1.1.38** (one versioned EXE; tag at `38749d5`, CI green,
+release notes = "Build 1.1.38 of the 1.1 release line" + the `## [1.1]`
 CHANGELOG section). In-app updates from 1.1.29+ work normally; 1.1.28 and older
 need one manual start after the known DLL error (see the auto-update notes
 below).
 
-**Staged, not pushed:** `v1.1.38` - tag created at the CHANGELOG commit, local
-EXE build 38, and the 1.1.38 fixes folded into the `## [1.1]` release notes.
-
 ## Where things stand (2026-12-16)
 
-* **Staged (2026-12-16):** `v1.1.38` is tagged locally and **not pushed**;
-  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.38-Setup.exe` report 1.1.38
-  (build 38) and `preflight --release` is green. The three fixes: continuous
-  LLM timelines, per-layer KV geometry, and the one-card share. Next step is
-  the user's push.
-* **Published:** `v1.1.37` (tag `01abb35`, built 1.1.37, published 2026-12-09)
-  is the latest GitHub release; the CI run is green and it attaches exactly
-  `GPU-Observe-1.1.37.exe`, `install.ps1` and `LICENSE`. `main` == `origin/main`
-  - everything is pushed. Builds 31-36 were local-only test builds and are
-  superseded by 37.
+* **Published (2026-12-16):** `v1.1.38` (tag `38749d5`, built 1.1.38) is the
+  latest GitHub release; CI green, and it attaches `GPU-Observe-1.1.38.exe`
+  (39,429,218 bytes), `install.ps1` and `LICENSE`. `main` == `origin/main`.
+  The three fixes: continuous LLM timelines, per-layer KV geometry, and the
+  one-card share. Commits: `ae1fb35` (code) and `38749d5` (release notes).
+* **Previous release:** `v1.1.37` (tag `01abb35`, built 1.1.37, published
+  2026-12-09) attaches exactly `GPU-Observe-1.1.37.exe`, `install.ps1` and
+  `LICENSE`. Builds 31-36 were local-only test builds, superseded by 37.
 * **Module extraction (done, `76df0ab`):** GGUF parsing moved to
   `modules/gguf.py`, server discovery to `modules/servers.py`, and the memory
   map (the one split rule, the tilers, the SEG palette) to
@@ -162,10 +157,10 @@ EXE build 38, and the 1.1.38 fixes folded into the `## [1.1]` release notes.
   a frozen build because `assets/` was never bundled, so it returned `None`.
   The ICO itself is fine (9 frames, 16-256 px). Shipped in build 36: the
   PyInstaller TOC now lists `assets/gpu-observe.ico`.
-* **Version:** release line `1.1`, latest published **`v1.1.37`** (tag
-  `01abb35`); the local build is now **`1.1.38` (build 38)** -
+* **Version:** release line `1.1`, latest published **`v1.1.38`** (tag
+  `38749d5`); the local build is **`1.1.38` (build 38)** -
   `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.38-Setup.exe` both report
-  1.1.38, and the tag `v1.1.38` is staged locally (unpushed).
+  1.1.38.
   `.build-number` is 38, so the next local build is 39.
   `CHANGELOG.md` `## [Unreleased]` is empty; the 1.1-line notes (including the
   **Hotfix 1.1.30** blockquote) live in `## [1.1]`, which is the release body a
