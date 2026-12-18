@@ -63,8 +63,9 @@ from modules.memorymap import (GIB, OWNER_COLORS, PROCESS_SLICE_FLOOR,
                                SEGMENT_COLORS, SEG_ACTIVATION, SEG_CPU,
                                SEG_DRAFT, SEG_KV, SEG_KV_HOST, SEG_UNKNOWN,
                                SEG_VISION, SEG_WEIGHTS, SPILL_WARNING,
-                               VRAM_TRUST_RATIO, gb, kv_placement,
-                               llm_segments, measured_model_tiles,
+                               VRAM_TRUST_RATIO, frame_kv, frame_share, gb,
+                               kv_placement, llm_segments,
+                               measured_model_tiles,
                                memory_map_tiles, normalize_process_vram,
                                offload_split, owner_map_tiles, pending_tiles,
                                segment_color, spill_state)
@@ -72,8 +73,9 @@ from modules.memorymap import (GIB, OWNER_COLORS, PROCESS_SLICE_FLOOR,
 __all__ = ["GIB", "OWNER_COLORS", "PROCESS_SLICE_FLOOR", "SEGMENT_COLORS",
            "SEG_ACTIVATION", "SEG_CPU", "SEG_DRAFT", "SEG_KV", "SEG_KV_HOST",
            "SEG_UNKNOWN", "SEG_VISION", "SEG_WEIGHTS", "SPILL_WARNING",
-           "VRAM_TRUST_RATIO", "gb", "kv_placement", "llm_segments",
-           "measured_model_tiles", "memory_map_tiles",
+           "VRAM_TRUST_RATIO", "frame_kv", "frame_share", "gb",
+           "kv_placement", "llm_segments", "measured_model_tiles",
+           "memory_map_tiles",
            "normalize_process_vram", "offload_split", "owner_map_tiles",
            "pending_tiles", "segment_color", "spill_state"]
 # The vendor CLI reference tools (NvidiaSmi/AmdSmi/IntelIgpu) live in the vendor
@@ -4238,33 +4240,33 @@ class MainWindow(QMainWindow):
         # we have it, so neither slice of the bar is a guess.
         buffers = placement_mod.gpu_buffers(inputs.get("report"),
                                              self._view_card_index())
-        kv_on_card = (min(inputs["kv_used"] or 0.0, buffers["kv"])
-                      if buffers.get("kv") is not None else None)
+        # One process's VRAM spans every card the model is on, while /slots and
+        # the GGUF layer plan describe the whole server. Everything server-wide
+        # is scaled to this frame before it is drawn: the weights plan, the KV
+        # plan *and* the cache in use. Leaving the cache server-wide while the
+        # weights were scaled made `kv_host = kv_used - kv_vram` the *other*
+        # card's share, so a single-card view painted that card's whole host
+        # block as KV on the SYSTEM RAM row (the model and the mmproj were the
+        # bytes actually there, and the green Vision block disappeared).
+        share = frame_share(proc.get("vram_bytes") or 0,
+                            self._llm_resident_total or 0)
+        kv_used_card, kv_on_card = frame_kv(
+            inputs["kv_used"], proc.get("vram_bytes") or 0,
+            self._llm_resident_total or 0, buffers.get("kv"))
         weights_on_card = buffers.get("model")
-        # A single card's share of the model: the process's resident block over
-        # the server's summed resident block. Both the weights plan and the KV
-        # figure are server-wide, so both must be scaled by it - scaling only
-        # the weights made the one-card view under-report the model and let the
-        # (server-wide) KV claim the whole card.
-        share = 1.0
-        total_resident = self._llm_resident_total or 0
-        if total_resident and len(self.groups) > 1:
-            share = min(1.0, (proc.get("vram_bytes") or 0) / total_resident)
         if weights_on_card is None and inputs.get("plan"):
             # Exact allocation from the tensor table; the measured per-card
             # resident block still distributes it when the model spans cards.
             weights_on_card = inputs["plan"]["gpu"] * share
-        if kv_on_card is None and inputs["kv_offload"]:
-            kv_on_card = (inputs["kv_used"] or 0.0) * share
         tiles = measured_model_tiles(
             weights_total=inputs["weights_bytes"],
             vision_total=inputs["vision_bytes"],
             draft_total=inputs["draft_bytes"],
             weights_cpu=inputs["weights_cpu"],
             vision_cpu=inputs["vision_cpu"],
-            kv_used=inputs["kv_used"],
+            kv_used=kv_used_card,
             kv_in_vram=inputs["kv_offload"],
-            kv_pool=inputs["kv_pool"] or 0,
+            kv_pool=(inputs["kv_pool"] or 0.0) * share,
             vram_bytes=proc.get("vram_bytes") or 0,
             shared_bytes=proc.get("shared_bytes") or 0,
             weights_card_total=self._llm_resident_total or None,
@@ -4289,8 +4291,16 @@ class MainWindow(QMainWindow):
         if inputs["vision_bytes"] > 0:
             caption += f"  ·  {gb(inputs['vision_bytes'])} vision"
         if inputs["kv_pool"]:
-            caption += (f"  ·  KV cache {gb(inputs['kv_used'])} of "
-                        f"{gb(inputs['kv_pool'])} in use")
+            if share < 1.0:
+                # The bars are this card's; say so, or a server-wide "13.47 GB
+                # in use" reads as a contradiction next to a 5.70 GB slice.
+                caption += (f"  ·  KV cache {gb((inputs['kv_used'] or 0.0) * share)}"
+                            f" of {gb(inputs['kv_pool'] * share)} on this card"
+                            f" ({gb(inputs['kv_used'])} of {gb(inputs['kv_pool'])}"
+                            " server-wide)")
+            else:
+                caption += (f"  ·  KV cache {gb(inputs['kv_used'])} of "
+                            f"{gb(inputs['kv_pool'])} in use")
         if inputs["kv_offload"] is False:
             caption += "  ·  KV cache on CPU"
         if inputs["weights_cpu"] > 512 * MIB:
@@ -4613,11 +4623,16 @@ class MainWindow(QMainWindow):
         set_label_text(self.model_sub, "   ·   ".join(sub_bits))
 
         # Placement needs the live occupancy, which the worker payload does not
-        # carry: without it the whole reserved pool would count as used.
+        # carry: without it the whole reserved pool would count as used. The
+        # probe reports the *server's* cache, so scale it to this card the same
+        # way the map does - the resident and shared blocks here are one card's.
         live = self.last_payload.get("llm_live") or {}
         kv_per_token = llm.get("kv_bytes_per_token")
         tokens = live.get("tokens_cached")
-        kv_used = (kv_per_token * tokens) if (kv_per_token and tokens) else None
+        share = frame_share(proc.get("vram_bytes") or 0,
+                            self._llm_resident_total or 0)
+        kv_used = ((kv_per_token * tokens * share)
+                   if (kv_per_token and tokens) else None)
         segments = llm_segments(llm, proc.get("vram_bytes"), proc.get("shared_bytes"),
                                 kv_used_bytes=kv_used)
         vision = llm.get("vision") or {}

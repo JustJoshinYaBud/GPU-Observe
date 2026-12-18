@@ -34,7 +34,7 @@ LibreHardwareMonitor assembly is PE32+.
 * Quick health check: `dist\GPU-Observe.exe --once --out snap.json`
 * Render any tab headless: `... --shot out.png --tab 0..2`
 * Gate before any push: `py -3.13 tools/preflight.py` (also `--release`, `--ci`)
-* Tests: `py -3.13 -m pytest tests -q` — 233, none need a GPU
+* Tests: `py -3.13 -m pytest tests -q` — 235, none need a GPU
 * Every build is stamped `<APP_VERSION>.<build>`: CI uses `github.run_number`, local
   builds increment `.build-number` (`tools/version.py --next-build`)
 * **Never push unless the user asks.** The pre-push hook refuses anything without
@@ -61,7 +61,7 @@ checklist to hand to whoever tests a build.
 ## Cold start
 
 1. `py -3.13 tools/preflight.py --ci` - the gate: the structural checks plus the
-   233 tests. Green, or stop and read the named files.
+   235 tests. Green, or stop and read the named files.
 2. `Run GPU-Observe.bat` - the real window. On this machine it opens on the
    discrete card with live numbers in ~2 s.
 3. `dist\GPU-Observe.exe --once --out snap.json` (after a build) - `adapters`,
@@ -90,8 +90,19 @@ CHANGELOG section). In-app updates from 1.1.29+ work normally; 1.1.28 and older
 need one manual start after the known DLL error (see the auto-update notes
 below).
 
-## Where things stand (2026-12-16)
+## Where things stand (2026-12-18)
 
+* **Single-card KV attribution (2026-12-18, uncommitted):** a single card's
+  map painted its whole host block as **KV cache** while *All GPUs* called the
+  same bytes model/mmproj. `_model_map()` scaled the weights plan and the KV
+  plan to the card but not the cache in use, so `kv_host = kv_used - kv_vram`
+  was the *other* card's resident share, capped only by this card's
+  `shared_bytes`; the green Vision block vanished with it. `frame_share()` /
+  `frame_kv()` now convert every server-wide figure to the frame before
+  `measured_model_tiles()` (and `_render_model()`'s segments). Live 27B Q4 at
+  250k ctx, `--tensor-split 53,47`: 7800 XT `5.70 KV + 5.78 model` on the card
+  and `2.32 model (0.87 vision + 1.45 text)` in RAM, no KV; 6900 XT
+  `7.77 + 7.88`, RAM `1.23` - and *All GPUs* unchanged. 235 tests.
 * **Published (2026-12-16):** `v1.1.38` (tag `38749d5`, built 1.1.38) is the
   latest GitHub release; CI green, and it attaches `GPU-Observe-1.1.38.exe`
   (39,429,218 bytes), `install.ps1` and `LICENSE`. `main` == `origin/main`.
@@ -431,8 +442,12 @@ DATA {"time":ms,
   `card - max(named parts, measured dedicated)`, never `card - named parts`:
   the old form let a saturated card sum to 8.26 GB on an 8 GB bar and quote
   2.57 GB of free space on a 96%-full card.
-* **The host share is measured, not derived.** When `shared_bytes` is known the
-  drawn split is `kv_host = min(shared - weights_cpu, kv_used)` and
+* **The host share is measured, not derived - and it belongs to one frame.**
+  One process's VRAM spans every card the model is on, so a single-card map
+  must convert every server-wide figure (the `/slots` cache in use, the layer
+  plan) with `frame_share()`/`frame_kv()` before `measured_model_tiles` sees
+  it. When `shared_bytes` is known the drawn split is
+  `kv_host = min(shared - weights_cpu, kv_used)` and
   `kv_vram = min(kv_used - kv_host, room)` - the correction works in both
   directions, so a KV estimate that over-reports (slots sharing a cached
   prefix, `--ctx-checkpoints`, a reserved rather than filled pool) can no
@@ -573,7 +588,11 @@ If a case does not fit the rule, the input is wrong (see 2), not the rule.
 
 `kv_used` comes from `/slots` (tokens x KV/token) and is a **server-wide**
 number: it spans VRAM **and** system RAM. Never treat it as a GPU-only figure -
-that is precisely what `min(kv_used, resident)` did.
+that is precisely what `min(kv_used, resident)` did. On a single card, scale it
+to that frame **first** (`frame_share()` / `frame_kv()` in
+`modules/memorymap.py`, as `_model_map()` does): a card-local `kv_vram`
+subtracted from a server-wide `kv_used` leaves the *other* card's share, which
+`kv_host` then paints as host-backed cache (1.1.38 shipped exactly that).
 
 ### 3. Invariants (in `tests/test_placement_invariants.py`)
 
@@ -587,7 +606,7 @@ that is precisely what `min(kv_used, resident)` did.
 6. with `--no-kv-offload`, `kv_vram == 0` and the cache is on the RAM row.
 
 All three input paths are swept against all six, over a grid of
-weights x cache x resident x shared sizes. 233 tests total.
+weights x cache x resident x shared sizes. 235 tests total.
 
 ### 4. Change protocol (this is the anti-whack-a-mole part)
 
@@ -1096,7 +1115,7 @@ untested code guarding tested code.
 
 ## Verifying a change
 
-1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 233 tests
+1. `py -3.13 tools/preflight.py` — the gate runs pyflakes and the 235 tests
    itself, so one command replaces the old two. Use the 64-bit interpreter:
    the 32-bit one on `PATH` has no PyQt6.
 2. `Run GPU-Observe.bat` (or `py -3.13 gpu_observe.py`) → opens on the discrete
@@ -1116,7 +1135,7 @@ untested code guarding tested code.
 
 ### Before handing a build to a tester
 
-- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 233 tests, EXE version)
+- [ ] `py -3.13 tools/preflight.py --artifacts` green (pyflakes, 235 tests, EXE version)
 - [ ] helper + app rebuilt; `dist\GPU-Observe.exe` timestamp matches the source
 - [ ] `--once` returns adapters, processes and sensors
 - [ ] all three tabs render (`--shot --tab 0..2`)

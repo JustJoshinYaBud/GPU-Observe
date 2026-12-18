@@ -1948,6 +1948,58 @@ def test_weights_card_total_never_invents_bytes_on_a_full_card():
     assert abs(big["vram_runtime"] - 2.0 * G) < 1e-9
 
 
+def test_frame_share_is_one_unless_the_server_spans_cards():
+    """A server-wide figure is this card's only in proportion to its block."""
+    G = gpu_observe.GIB
+    assert gpu_observe.frame_share(10 * G, 0) == 1.0      # nothing to split
+    assert gpu_observe.frame_share(10 * G, 10 * G) == 1.0  # one card holds it
+    assert gpu_observe.frame_share(0, 10 * G) == 0.0       # not on this card
+    assert abs(gpu_observe.frame_share(3 * G, 12 * G) - 0.25) < 1e-12
+    # the cache plan is capped by this card's own buffer when a report has one
+    assert gpu_observe.frame_kv(12 * G, 3 * G, 12 * G, 2 * G) == (3 * G, 2 * G)
+    assert gpu_observe.frame_kv(None, 3 * G, 12 * G) == (0.0, 0.0)
+
+
+def test_a_single_card_frame_does_not_blame_the_other_cards_cache_on_ram():
+    """The live 27B shape: one card's host block was painted as KV cache.
+
+    ``/slots`` reports the server's cache in use (13.47 GB) and the layer plan
+    is the server's too, but a card's map is drawn from that card's resident
+    and shared blocks. Scaling only the weights left ``kv_host = kv_used -
+    kv_vram`` equal to the *other* card's share, capped only by this card's
+    host block - so the SYSTEM RAM row showed 2.32 GB of "KV cache" on a card
+    whose host bytes are the model and the mmproj, and the green Vision block
+    disappeared entirely. Both views must agree that this is model spill.
+    """
+    G = gpu_observe.GIB
+    server_total = 27.13 * G
+    weights = 16.53 * G            # text 15.66 + mmproj 0.87
+    kv_used = 13.47 * G            # /slots, server-wide
+    resident, host = 11.48 * G, 2.32 * G
+    share = gpu_observe.frame_share(resident, server_total)
+    kv_used_card, kv_on_card = gpu_observe.frame_kv(
+        kv_used, resident, server_total)
+    tiles = gpu_observe.measured_model_tiles(
+        weights_total=weights, vision_total=0.87 * G,
+        weights_cpu=0.87 * G, vision_cpu=0.87 * G,
+        kv_used=kv_used_card, kv_pool=33.0 * G * share,
+        vram_bytes=resident, shared_bytes=host,
+        weights_card_total=server_total,
+        weights_gpu=15.66 * G * share, kv_gpu=kv_on_card,
+        vram_used=resident, vram_total=16.0 * G,
+        ram_used=25.0 * G, ram_total=64.0 * G, spill_label="KV cache")
+    # the cache on this card is resident here; the other card's share is not
+    # host memory, so no cache may appear on the RAM row
+    assert tiles["kv_host"] < 1.0
+    assert abs(tiles["kv_vram"] - kv_used_card) < 1.0
+    # and the host block is what it really is: the model (green vision + text)
+    assert abs(tiles["ram_weights"] - host) < 1.0
+    assert abs(tiles["ram_vision"] - 0.87 * G) < 1.0
+    assert tiles["ram_text"] > 1.0 * G
+    assert (tiles["text_vram"] + tiles["kv_vram"] + tiles["vram_runtime"]
+            <= resident + 1)
+
+
 # ---------------------------------------------------------------------------
 # Process-table sorting (VRAM Insights)
 # ---------------------------------------------------------------------------

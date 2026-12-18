@@ -110,6 +110,43 @@ def normalize_process_vram(processes: list, adapter_used) -> tuple[list, bool]:
         corrected = True
     return rows, corrected
 
+def frame_share(resident, server_total) -> float:
+    """This card's measured share of a server-wide total (1.0 = the whole thing).
+
+    One process's VRAM spans every card the model is on. ``/slots`` reports the
+    KV cache in use for the *server*, and the GGUF layer plan is the server's
+    too, while a process row's ``vram_bytes`` / ``shared_bytes`` are one
+    adapter's. Every server-wide figure must go through this before it can be
+    drawn on a single card's map.
+
+    Skipping it on the cache alone is what put the *other* card's KV on this
+    card's SYSTEM RAM row: ``kv_host = kv_used - kv_vram`` mixed a server-wide
+    total with a card-local slice, and the leftover - a resident allocation on
+    the other GPU - was capped only by this card's measured host block, which
+    the model and the mmproj were actually using.
+    """
+    resident = max(0.0, float(resident or 0.0))
+    server_total = max(0.0, float(server_total or 0.0))
+    if server_total <= 0.0 or resident >= server_total:
+        return 1.0
+    return resident / server_total
+
+
+def frame_kv(kv_used, resident, server_total, kv_buffer=None):
+    """The KV cache in use on one card, and the cache plan for its map.
+
+    ``kv_used`` (from ``/slots``) and ``kv_buffer`` (the load report's per-device
+    KV buffer size) describe the server. ``resident`` is this card's measured
+    block and ``server_total`` the process's resident total across every card.
+    Both outputs are this frame's, ready for ``measured_model_tiles``.
+    """
+    share = frame_share(resident, server_total)
+    used = max(0.0, float(kv_used or 0.0)) * share
+    if kv_buffer is None:
+        return used, used
+    return used, min(used, max(0.0, float(kv_buffer)))
+
+
 def measured_model_tiles(*, weights_total=0.0, vision_total=0.0, draft_total=0.0,
                          weights_cpu=0.0, vision_cpu=0.0, kv_used=0.0,
                          kv_in_vram=True,
