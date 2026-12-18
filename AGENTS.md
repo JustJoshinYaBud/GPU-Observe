@@ -92,17 +92,20 @@ below).
 
 ## Where things stand (2026-12-18)
 
-* **Single-card KV attribution (2026-12-18, uncommitted):** a single card's
-  map painted its whole host block as **KV cache** while *All GPUs* called the
-  same bytes model/mmproj. `_model_map()` scaled the weights plan and the KV
-  plan to the card but not the cache in use, so `kv_host = kv_used - kv_vram`
-  was the *other* card's resident share, capped only by this card's
-  `shared_bytes`; the green Vision block vanished with it. `frame_share()` /
-  `frame_kv()` now convert every server-wide figure to the frame before
-  `measured_model_tiles()` (and `_render_model()`'s segments). Live 27B Q4 at
-  250k ctx, `--tensor-split 53,47`: 7800 XT `5.70 KV + 5.78 model` on the card
-  and `2.32 model (0.87 vision + 1.45 text)` in RAM, no KV; 6900 XT
-  `7.77 + 7.88`, RAM `1.23` - and *All GPUs* unchanged. 235 tests.
+* **Single-card KV attribution (2026-12-18, `99f4cd9`, build 39):** a single
+  card's map painted its whole host block as **KV cache** while *All GPUs*
+  called the same bytes model/mmproj. `_model_map()` scaled the weights plan
+  and the KV plan to the card but not the cache in use, so `kv_host =
+  kv_used - kv_vram` was the *other* card's resident share, capped only by
+  this card's `shared_bytes`; the green Vision block vanished with it.
+  `frame_share()` / `frame_kv()` now convert every server-wide figure to the
+  frame before `measured_model_tiles()` (and `_render_model()`'s segments).
+  Live 27B Q4 at 250k ctx, `--tensor-split 53,47`: 7800 XT `5.70 KV + 5.78
+  model` on the card and `2.32 model (0.87 vision + 1.45 text)` in RAM, no KV;
+  6900 XT `7.77 + 7.88`, RAM `1.23` - and *All GPUs* unchanged. 235 tests.
+  `dist\GPU-Observe.exe` + `dist\GPU-Observe-1.1.39-Setup.exe` both report
+  1.1.39; preflight `--artifacts` green. `.build-number` is 39, so the next
+  local build is 40.
 * **Published (2026-12-16):** `v1.1.38` (tag `38749d5`, built 1.1.38) is the
   latest GitHub release; CI green, and it attaches `GPU-Observe-1.1.38.exe`
   (39,429,218 bytes), `install.ps1` and `LICENSE`. `main` == `origin/main`.
@@ -133,7 +136,7 @@ below).
   the map reads `Qwen4-35B-A3B 12.76 GB + KV + free 2.76 GB` identically on both
   tabs, the GGUF details panel is full (`/slots` live, Q4_K, 41 layers),
   `assets/` is in the PyInstaller TOC, and no `sensor-host.exe` is left behind.
-  `.build-number` is 38 (the staged build), so the next local build is 39.
+  `.build-number` is 39, so the next local build is 40.
 * **Docs/screenshots (2026-12-09):** `docs/info-tab.png`,
   `docs/vram-insights.png`, `docs/llm-insights.png` were retaken from the
   1.1.37 EXE with the model under load; the three stale PNGs
@@ -169,10 +172,10 @@ below).
   The ICO itself is fine (9 frames, 16-256 px). Shipped in build 36: the
   PyInstaller TOC now lists `assets/gpu-observe.ico`.
 * **Version:** release line `1.1`, latest published **`v1.1.38`** (tag
-  `38749d5`); the local build is **`1.1.38` (build 38)** -
-  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.38-Setup.exe` both report
-  1.1.38.
-  `.build-number` is 38, so the next local build is 39.
+  `38749d5`); the local build is **`1.1.39` (build 39)** -
+  `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.39-Setup.exe` both report
+  1.1.39.
+  `.build-number` is 39, so the next local build is 40.
   `CHANGELOG.md` `## [Unreleased]` is empty; the 1.1-line notes (including the
   **Hotfix 1.1.30** blockquote) live in `## [1.1]`, which is the release body a
   `v1.1.<build>` tag reuses. (Build 21 was burned by a build that lost the
