@@ -84,16 +84,21 @@ Tab order for `--shot out.png --tab N`: 0 Info, 1 VRAM Insights, 2 LLM Insights;
 `--shot` grabs the window in-process and never steals focus. Close the
 interactive app first: the single-instance mutex refuses `--shot` while it runs.
 
-Current release: **v1.1.38** (one versioned EXE; tag at `38749d5`, CI green,
-release notes = "Build 1.1.38 of the 1.1 release line" + the `## [1.1]`
+Current release: **v1.1.39** (one versioned EXE; tag at `7f29452`, CI green,
+release notes = "Build 1.1.39 of the 1.1 release line" + the `## [1.1]`
 CHANGELOG section). In-app updates from 1.1.29+ work normally; 1.1.28 and older
 need one manual start after the known DLL error (see the auto-update notes
 below).
 
 ## Where things stand (2026-12-18)
 
-* **Single-card KV attribution (2026-12-18, `99f4cd9`, build 39):** a single
-  card's map painted its whole host block as **KV cache** while *All GPUs*
+* **Published (2026-12-18):** `v1.1.39` (tag `7f29452`, built 1.1.39) is the
+  latest GitHub release; CI green, and it attaches `GPU-Observe-1.1.39.exe`
+  (39,429,286 bytes), `install.ps1` and `LICENSE`. `main` == `origin/main`
+  (pushed as `38749d5..7f29452`). It carries the single-card KV fix below
+  (code in `99f4cd9`) plus the CHANGELOG fold (`7f29452`).
+* **Single-card KV attribution (2026-12-18, `99f4cd9`, in v1.1.39):** a
+  single card's map painted its whole host block as **KV cache** while *All GPUs*
   called the same bytes model/mmproj. `_model_map()` scaled the weights plan
   and the KV plan to the card but not the cache in use, so `kv_host =
   kv_used - kv_vram` was the *other* card's resident share, capped only by
@@ -106,12 +111,11 @@ below).
   `dist\GPU-Observe.exe` + `dist\GPU-Observe-1.1.39-Setup.exe` both report
   1.1.39; preflight `--artifacts` green. `.build-number` is 39, so the next
   local build is 40.
-* **Published (2026-12-16):** `v1.1.38` (tag `38749d5`, built 1.1.38) is the
-  latest GitHub release; CI green, and it attaches `GPU-Observe-1.1.38.exe`
-  (39,429,218 bytes), `install.ps1` and `LICENSE`. `main` == `origin/main`.
-  The three fixes: continuous LLM timelines, per-layer KV geometry, and the
+* **Previous release (2026-12-16):** `v1.1.38` (tag `38749d5`, built 1.1.38)
+  is the build before this one; it attaches `GPU-Observe-1.1.38.exe`
+  (39,429,218 bytes), `install.ps1` and `LICENSE`. The three fixes: continuous LLM timelines, per-layer KV geometry, and the
   one-card share. Commits: `ae1fb35` (code) and `38749d5` (release notes).
-* **Previous release:** `v1.1.37` (tag `01abb35`, built 1.1.37, published
+* **Earlier release:** `v1.1.37` (tag `01abb35`, built 1.1.37, published
   2026-12-09) attaches exactly `GPU-Observe-1.1.37.exe`, `install.ps1` and
   `LICENSE`. Builds 31-36 were local-only test builds, superseded by 37.
 * **Module extraction (done, `76df0ab`):** GGUF parsing moved to
@@ -171,8 +175,8 @@ below).
   a frozen build because `assets/` was never bundled, so it returned `None`.
   The ICO itself is fine (9 frames, 16-256 px). Shipped in build 36: the
   PyInstaller TOC now lists `assets/gpu-observe.ico`.
-* **Version:** release line `1.1`, latest published **`v1.1.38`** (tag
-  `38749d5`); the local build is **`1.1.39` (build 39)** -
+* **Version:** release line `1.1`, latest published **`v1.1.39`** (tag
+  `7f29452`); the local build is **`1.1.39` (build 39)** -
   `dist\GPU-Observe.exe` and `dist\GPU-Observe-1.1.39-Setup.exe` both report
   1.1.39.
   `.build-number` is 39, so the next local build is 40.
