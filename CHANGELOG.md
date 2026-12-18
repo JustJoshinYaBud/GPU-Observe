@@ -5,15 +5,6 @@ for people using the app, not how it is built.
 
 ## [Unreleased]
 
-### Fixed
-- **A single card's view no longer blames the other card for KV cache spill.**
-  With a model split across two GPUs, selecting one card drew that card's host
-  memory as the KV cache: the cache in use is a server-wide number, so
-  subtracting this card's share left the *other* card's share over, and it was
-  painted on the SYSTEM RAM row - hiding the model and the green vision encoder
-  that were really there. Every server-wide figure is now scaled to the card
-  being drawn, so the single-card rows agree with *All GPUs*.
-
 ## [1.1] - 2026-12-01
 
 > **Hotfix 1.1.30.** The update window now shows real progress, the VRAM
@@ -93,6 +84,13 @@ for people using the app, not how it is built.
   into `modules/` (no behaviour change).
 
 ### Fixed
+- **A single card's SYSTEM RAM row no longer claims the other card's KV cache.**
+  With a model split across two GPUs, selecting one card drew that card's host
+  memory as the KV cache - the cache in use is a server-wide number, so the
+  leftover was the *other* card's share - and the model and the green vision
+  encoder that were really there disappeared from the row. Every server-wide
+  figure is now scaled to the card being drawn, so a single card's rows agree
+  with *All GPUs*.
 - **The LLM timelines stay continuous.** KV-cache pool usage, generation speed
   and prompt processing no longer tear a gap in the graph whenever the server
   missed a reading (a long prompt keeping the GPU busy, a model reload). The
